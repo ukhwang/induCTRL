@@ -294,7 +294,7 @@ function init(root) {
 
   const syncVisibility = () => {
     const page = location.hash.slice(1);
-    const hiddenPage = page === 'compare' || page === 'replay';
+    const hiddenPage = page === 'compare' || page === 'replay' || page === 'sensors';
     if (hiddenPage) hide();
     else if (state.mode && state.mode !== 'sim_only') show();
     else if (!state.mode) hide();

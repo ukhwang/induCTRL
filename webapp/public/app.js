@@ -10,6 +10,31 @@ const metrics = {
   turbidity_bottom: { label: '하부 탁도', unit: 'NTU', precision: 1, mark: '↓', detail: '모의 탁도 센서' },
 };
 const micMetrics = ['rpm', 'conductivity', 'turbidity_top', 'turbidity_bottom'];
+const sensorChannels = [
+  { key: 'turbidity_top', label: '탁도', input: 'ADAM AI0', wiring: '센서 OUT → 0+ · 센서 GND → 0−', precision: 3 },
+  { key: 'conductivity', label: '전도도', input: 'ADAM AI2', wiring: '센서 OUT → 2+ · 센서 GND → 2−', precision: 3 },
+  { key: 'rpm', label: '회전수', input: 'ADAM DI0', wiring: '회전센서 OUT → DI0 · 전원 0V → DI GND', unit: 'RPM', precision: 1 },
+  { key: 'temp_c', label: '온도', input: '우노 D2', wiring: 'DS18B20 DATA → D2 · 우노 → MIC USB', unit: '°C', precision: 1, awaiting: '수집 경로 미확인' },
+  { key: 'power_w', label: '전력', input: '드라이버 DC 입력', wiring: '전력계 → MIC 입력 방식 확인 필요', unit: 'W', precision: 2, awaiting: '수집 경로 미확인' },
+];
+const sensorStatuses = {
+  READ_ERROR: ['읽기 오류', 'error'],
+  SKIPPED_BUDGET: ['수집 주기 초과', 'delayed'],
+  UNMAPPED: ['주소 미설정', 'waiting'],
+  DECODE_ERROR: ['값 해석 오류', 'error'],
+  OUT_OF_RANGE: ['측정 범위 초과', 'error'],
+  STALE: ['갱신 지연', 'delayed'],
+  COUNTER_RESET: ['카운터 초기화', 'delayed'],
+  COUNTER_GAP: ['펄스 수신 누락', 'delayed'],
+  INSUFFICIENT_WINDOW: ['펄스 수집 중', 'waiting'],
+  ENDPOINT_INVALID: ['펄스 값 확인 필요', 'error'],
+  RPM_UNCONFIGURED: ['RPM 설정 필요', 'waiting'],
+};
+const staleAfterMs = 8000;
+const sensorTime = new Intl.DateTimeFormat('ko-KR', {
+  timeZone: 'Asia/Seoul', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+});
 const statuses = {
   RUNNING: '수집 중',
   AUTO_STOP_CONFIRMED: '정지 확인',
@@ -272,7 +297,7 @@ function updateLive() {
   const codes = new Set(live.events.map((event) => event.code));
   const complete = isMock() ? live.state === 'complete' : live.final_status === 'AUTO_STOP_CONFIRMED' || codes.has('stop_confirmed');
   const stale = !isMock() && live.final_status === 'RUNNING' &&
-    Date.now() - Date.parse(live.last_reading_at ?? live.created_at) > 8000;
+    Date.now() - Date.parse(live.last_reading_at ?? live.created_at) > staleAfterMs;
   const freshness = document.querySelector('#freshness');
   const timestamp = received_at ? new Date(received_at).toLocaleTimeString('ko-KR', { hour12: false }) : '—';
   const freshnessLabel = snapshot.mode === 'neon' ? '마지막 업로드' : '마지막 수신';
@@ -522,6 +547,63 @@ function refreshChart() {
     { key: metricKey, unit: metric.unit, min, max, formatTime, cursor });
 }
 
+function renderSensors() {
+  main.innerHTML = `${header('센서 테스트', '채널별 최신 측정값과 읽기 상태를 확인합니다.')}
+    <div class="sensor-context" role="status" id="sensor-context"></div>
+    <div class="sensor-grid" id="sensor-grid">
+      ${sensorChannels.map(({ key, label, input, wiring }) => `<article class="card sensor-card" data-sensor="${key}">
+        <div>
+          <div class="sensor-card-head"><h2>${label}</h2><span class="sensor-input">${input}</span></div>
+          <p class="sensor-wiring">${wiring}</p>
+        </div>
+        <div class="sensor-reading"><b data-reading>—</b><span class="unit" data-unit></span></div>
+        <div class="sensor-card-foot"><span class="sensor-state" data-state="waiting"></span><time class="sensor-time"></time></div>
+      </article>`).join('')}
+    </div>`;
+  updateSensors();
+}
+
+function updateSensors() {
+  const live = snapshot?.live;
+  const unavailable = offline || snapshot?.degraded;
+  const mock = isMock() || live?.mode === 'mock';
+  const active = live?.final_status === 'RUNNING';
+  const source = mock ? '모의 데이터' : 'MIC 센서 데이터';
+  const context = main.querySelector('#sensor-context');
+  let message = '센서 연결 확인 중';
+  if (unavailable) message = '센서 데이터를 가져오지 못했습니다';
+  else if (snapshot?.mode === 'sim_only') message = '센서 DB 미연결';
+  else if (live) message = `${source} · ${live.id}`;
+  else if (snapshot) message = '첫 센서 측정값 대기 중';
+  if (context.textContent !== message) context.textContent = message;
+
+  const now = Date.now();
+  for (const channel of sensorChannels) {
+    const card = main.querySelector(`[data-sensor="${channel.key}"]`);
+    const reading = live?.latest?.[channel.key];
+    const timestamp = Date.parse(reading?.collected_at_utc);
+    const hasTimestamp = Number.isFinite(timestamp);
+    const unit = live?.units?.[channel.key] || channel.unit || '';
+    const valid = reading?.status === 'OK' && Number.isFinite(reading.value);
+    card.querySelector('[data-reading]').textContent = valid ? valueText(reading.value, channel) : '—';
+    card.querySelector('[data-unit]').textContent = unit === 'rpm' ? 'RPM' : unit;
+
+    const time = card.querySelector('time');
+    time.textContent = hasTimestamp ? sensorTime.format(timestamp) : '수신 시각 —';
+    if (hasTimestamp) time.dateTime = reading.collected_at_utc;
+    else time.removeAttribute('datetime');
+
+    const state = card.querySelector('.sensor-state');
+    let status = [channel.awaiting ?? '수신 대기', 'waiting'];
+    if (unavailable) status = [reading ? '조회 오류 · 이전 기록' : '조회 오류', 'error'];
+    else if (reading && !valid) status = sensorStatuses[reading.status] ?? ['측정값 없음', 'waiting'];
+    else if (valid && (!active || !hasTimestamp)) status = ['최근 기록', 'waiting'];
+    else if (valid && now - timestamp > staleAfterMs) status = ['갱신 지연', 'delayed'];
+    else if (valid) status = [mock ? '모의 수신' : '수신 정상', 'ok'];
+    [state.textContent, state.dataset.state] = status;
+  }
+}
+
 function renderPage() {
   const requested = location.hash.slice(1);
   page = tabs.some(({ dataset }) => dataset.page === requested) ? requested : 'home';
@@ -530,8 +612,11 @@ function renderPage() {
     else tab.removeAttribute('aria-current');
   }
   positionNavInk();
-  if (!snapshot) return;
-  if (page === 'compare') renderCompare();
+  if (page === 'sensors') renderSensors();
+  else if (!snapshot) {
+    main.innerHTML = '<p class="placeholder" role="status">교반 데이터를 불러오는 중입니다.</p>';
+    return;
+  } else if (page === 'compare') renderCompare();
   else if (page === 'replay') renderReplay();
   else renderLive();
   enterPage();
@@ -651,7 +736,8 @@ async function poll() {
     offline = false;
     failures = 0;
     main.setAttribute('aria-busy', 'false');
-    if (first) renderPage();
+    if (page === 'sensors') updateSensors();
+    else if (first) renderPage();
     else if (page === 'home' || page === 'live') {
       if (newBatch) renderPage();
       else updateLive();
@@ -660,7 +746,10 @@ async function poll() {
   } catch {
     offline = true;
     failures += 1;
-    if (!snapshot) {
+    if (page === 'sensors') {
+      main.setAttribute('aria-busy', 'false');
+      updateSensors();
+    } else if (!snapshot) {
       main.setAttribute('aria-busy', 'false');
       main.innerHTML = failures > 1
         ? `<p class="placeholder" role="status">이 주소는 조회 API 없이 배포된 화면입니다. 위쪽 <b>실시간 실험</b>에서 실험을 실행하면 이 자리 대신 결과가 쌓입니다.

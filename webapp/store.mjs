@@ -181,7 +181,8 @@ function simRunView(run) {
 async function getRun(rows, batch, cloud) {
   const filters = { batch_id: batch.batch_id };
   const readings = await rows('readings', 'channel, collected_at_utc, elapsed_s, value, unit, status',
-    filters, "AND channel IN ('rpm', 'conductivity', 'turbidity_top', 'turbidity_bottom') ORDER BY elapsed_s, id");
+    filters, `AND channel IN ('rpm', 'conductivity', 'turbidity_top', 'turbidity_bottom',
+      'rotation_counter', 'temp_c', 'power_w') ORDER BY elapsed_s, id`);
   const events = await rows('events', 'event_type, at_utc, elapsed_s, detail_json', filters, 'ORDER BY id');
   const decisions = await rows('decision_log', 'elapsed_s, state, rpm, hold_s, verified, reasons_json',
     filters, 'ORDER BY seq DESC, id DESC LIMIT 1');
@@ -198,10 +199,15 @@ async function getRun(rows, batch, cloud) {
   let lastReadingAt = null;
   for (const reading of readings) {
     const value = reading.status === 'OK' && Number.isFinite(reading.value) ? reading.value : null;
-    samples.push({ elapsed_s: reading.elapsed_s, [reading.channel]: value });
-    latest[reading.channel] = { value, status: reading.status };
-    units[reading.channel] = reading.unit || units[reading.channel] || '';
     const timestamp = new Date(reading.collected_at_utc).getTime();
+    latest[reading.channel] = {
+      value,
+      status: reading.status,
+      collected_at_utc: Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null,
+    };
+    units[reading.channel] = reading.unit || units[reading.channel] || '';
+    if (!displayChannels.includes(reading.channel)) continue;
+    samples.push({ elapsed_s: reading.elapsed_s, [reading.channel]: value });
     if (Number.isFinite(timestamp) && (lastReadingAt === null || lastReadingAt < timestamp)) lastReadingAt = timestamp;
   }
   const metrics = displayChannels.filter((key) => Object.hasOwn(latest, key));

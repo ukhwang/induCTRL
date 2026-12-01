@@ -566,10 +566,10 @@ function init() {
     }
   }
 
-  /* 앱이 해시로 페이지를 바꾸면 비교/재생 화면에서는 시뮬레이터를 숨깁니다. */
+  /* 시뮬레이터는 홈과 실시간 화면에 표시합니다. */
   const syncVisibility = () => {
     const page = location.hash.slice(1);
-    const hide = page === 'compare' || page === 'replay';
+    const hide = page === 'compare' || page === 'replay' || page === 'sensors';
     if (root.hidden !== hide) root.hidden = hide;
     // display:none → block 으로 돌아오면 캔버스 크기를 다시 읽고 프레임을 재개합니다.
     requestAnimationFrame(() => tank.refresh());

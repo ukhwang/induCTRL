@@ -23,7 +23,10 @@ test('preserves a valid zero, masks a failed reading, and keeps the MIC event ti
     INSERT INTO readings VALUES
       (1,'test','rpm','2026-01-01T00:00:00Z',0,NULL,'rpm','INSUFFICIENT_WINDOW'),
       (2,'test','conductivity','2026-01-01T00:00:01Z',1.15,44,'mS/cm','STALE'),
-      (3,'test','rpm','2026-01-01T00:00:02Z',2.11,0,'rpm','OK');
+      (3,'test','rpm','2026-01-01T00:00:02Z',2.11,0,'rpm','OK'),
+      (4,'test','rotation_counter','2026-01-01T00:00:02Z',2.11,42,'count','OK'),
+      (5,'test','temp_c','2026-01-01T00:00:02Z',2.11,22.4,'°C','OK'),
+      (6,'test','power_w','2026-01-01T00:00:02Z',2.11,0,'W','OK');
     INSERT INTO events VALUES
       (1,'test','candidate','2026-01-01T00:00:01Z',1.1,'{"verified":false}'),
       (2,'test','stop_confirmed','2026-01-01T00:00:02Z',2.1,'{"method":"rpm"}');
@@ -42,7 +45,17 @@ test('preserves a valid zero, masks a failed reading, and keeps the MIC event ti
     { elapsed_s: 1.15, conductivity: null },
     { elapsed_s: 2.11, rpm: 0 },
   ]);
-  assert.deepEqual(snapshot.live.latest.conductivity, { value: null, status: 'STALE' });
+  assert.deepEqual(snapshot.live.latest.conductivity, {
+    value: null, status: 'STALE', collected_at_utc: '2026-01-01T00:00:01.000Z',
+  });
+  assert.deepEqual(snapshot.live.latest.rotation_counter, {
+    value: 42, status: 'OK', collected_at_utc: '2026-01-01T00:00:02.000Z',
+  });
+  assert.equal(snapshot.live.units.rotation_counter, 'count');
+  assert.equal(snapshot.live.latest.temp_c.value, 22.4);
+  assert.equal(snapshot.live.latest.power_w.value, 0);
+  assert.equal(snapshot.live.units.temp_c, '°C');
+  assert.equal(snapshot.live.units.power_w, 'W');
   assert.equal(snapshot.live.events[0].detail, '미검증 판정입니다.');
   assert.equal(snapshot.live.events[1].code, 'stop_confirmed');
   assert.equal(snapshot.live.elapsed_s, 2.15);

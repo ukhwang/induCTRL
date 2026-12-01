@@ -70,6 +70,21 @@ progress::-moz-progress-bar { background: #4e775f; }
 .card b { display: inline-block; margin-top: 9px; font-size: clamp(22px, 3.6vw, 35px); letter-spacing: -.055em; line-height: 1.15; font-variant-numeric: tabular-nums; }
 .unit { padding-left: 5px; color: var(--muted); font-size: 13px; letter-spacing: 0; }
 .card small { display: block; margin-top: 8px; color: var(--muted); font-size: 11px; }
+.sensor-context { margin-bottom: 16px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.sensor-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; }
+.sensor-card { display: grid; gap: 14px; }
+.sensor-card-head, .sensor-card-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.sensor-card-head h2 { font-size: 16px; }
+.sensor-input { color: var(--green); font: 700 11px ui-monospace, monospace; }
+.sensor-wiring { margin-top: 6px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.sensor-reading b { margin-top: 0; }
+.sensor-card-foot { padding-top: 11px; border-top: 1px solid var(--line); }
+.sensor-state { display: inline-flex; align-items: center; gap: 5px; border-radius: 99px; padding: 4px 8px; color: var(--muted); background: var(--bg); font-size: 12px; font-weight: 700; }
+.sensor-state::before { content: ''; width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: currentColor; }
+.sensor-state[data-state="ok"] { color: #216448; background: #e4f3e8; }
+.sensor-state[data-state="delayed"] { color: #755100; background: #ffefb5; }
+.sensor-state[data-state="error"] { color: #a02a36; background: #fbe5e8; }
+.sensor-time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .metric-mark { color: var(--green); font: 700 15px ui-monospace, monospace; }
 .dashboard { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr); gap: 14px; }
 .panel { min-width: 0; padding: 21px 22px; }
@@ -301,8 +316,8 @@ tr:last-child td { border: 0; }
   .top-inner { display: grid; grid-template-columns: 1fr auto; gap: 3px 12px; padding-top: 11px; }
   .brand { font-size: 21px; }
   .mode { grid-area: 1 / 2; }
-  nav { grid-column: 1 / -1; justify-content: space-between; gap: 8px; }
-  nav a { padding-inline: 4px; }
+  nav { grid-column: 1 / -1; justify-content: space-between; gap: 4px; }
+  nav a { padding-inline: 3px; font-size: 13px; }
   main.shell { padding-top: 26px; }
   .hero { flex-direction: column; align-items: start; gap: 11px; margin-bottom: 17px; }
   .run-bar { grid-template-columns: 1fr auto; gap: 14px; padding: 16px; }
