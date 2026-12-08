@@ -144,10 +144,10 @@ export function sensorState({ reading, now, running = true }) {
 
   const ageMs = Math.max(0, now - stamp);
   const age = relativeAge(ageMs);
-  const suffix = running ? '' : ' · 교반 종료 후';
-  if (ageMs <= NORMAL_MS) return { state: 'ok', label: STATE_LABELS.ok, memo: `2초 이내 수신${suffix}`, ageMs, stale: false };
-  if (ageMs <= DELAYED_MS) return { state: 'delayed', label: STATE_LABELS.delayed, memo: `${age} 수신${suffix}`, ageMs, stale: false };
-  return { state: 'down', label: STATE_LABELS.down, memo: `${age} 이후 수신 없음${suffix}`, ageMs, stale: true };
+  const suffix = running ? '' : '교반 종료 · ';
+  if (ageMs <= NORMAL_MS) return { state: 'ok', label: STATE_LABELS.ok, memo: `2초 이내 수신${running ? '' : ' · 교반 종료 후'}`, ageMs, stale: false };
+  if (ageMs <= DELAYED_MS) return { state: 'delayed', label: STATE_LABELS.delayed, memo: `${suffix}${age} 수신`, ageMs, stale: false };
+  return { state: 'down', label: STATE_LABELS.down, memo: `${suffix}${age}부터 수신 없음`, ageMs, stale: true };
 }
 
 /** 카드 하단 메모: 정상 범위와 현재 판정 사유를 한 줄로 붙입니다. */

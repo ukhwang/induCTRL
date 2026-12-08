@@ -48,7 +48,7 @@ test('a receive error is a red broken line, a skipped cycle is yellow', () => {
 test('a finished run keeps the last value but says why nothing arrives', () => {
   const state = sensorState({ reading: reading(90), now: T0, running: false });
   assert.equal(state.state, 'down');
-  assert.match(state.memo, /교반 종료 후/);
+  assert.match(state.memo, /교반 종료/);
 });
 
 test('the turbidity card reads bottom first and falls back to the old top field', () => {
