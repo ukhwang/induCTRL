@@ -70,21 +70,41 @@ progress::-moz-progress-bar { background: #4e775f; }
 .card b { display: inline-block; margin-top: 9px; font-size: clamp(22px, 3.6vw, 35px); letter-spacing: -.055em; line-height: 1.15; font-variant-numeric: tabular-nums; }
 .unit { padding-left: 5px; color: var(--muted); font-size: 13px; letter-spacing: 0; }
 .card small { display: block; margin-top: 8px; color: var(--muted); font-size: 11px; }
-.sensor-context { margin-bottom: 16px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
-.sensor-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; }
-.sensor-card { display: grid; gap: 14px; }
+.sensor-context { margin-bottom: 12px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.sensor-legend { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 16px; padding: 0; list-style: none; }
+.sensor-legend li { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px 5px 8px; border: 1px solid var(--line); border-radius: 99px; background: var(--panel); color: var(--muted); font-size: 11.5px; font-weight: 650; }
+.sensor-legend li::before { content: ''; width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: currentColor; }
+.sensor-legend li[data-state="ok"] { color: #216448; }
+.sensor-legend li[data-state="delayed"] { color: #8a6100; }
+.sensor-legend li[data-state="down"] { color: #a02a36; }
+.sensor-legend li[data-state="waiting"] { color: #77817a; }
+.sensor-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 12px; }
+@media (min-width: 1080px) { .sensor-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
+@media (min-width: 700px) and (max-width: 1079px) { .sensor-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.sensor-card { display: grid; gap: 12px; align-content: start; border-left: 3px solid var(--line); transition: border-color .3s ease, background-color .3s ease; }
+.sensor-card[data-state="ok"] { border-left-color: #3f8455; }
+.sensor-card[data-state="delayed"] { border-left-color: #d3a12a; }
+.sensor-card[data-state="down"] { border-left-color: #bd3f48; }
+.sensor-card[data-state="waiting"] { border-left-color: #c3c9bf; }
 .sensor-card-head, .sensor-card-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .sensor-card-head h2 { font-size: 16px; }
-.sensor-input { color: var(--green); font: 700 11px ui-monospace, monospace; }
-.sensor-wiring { margin-top: 6px; color: var(--muted); font-size: 12px; line-height: 1.5; }
-.sensor-reading b { margin-top: 0; }
-.sensor-card-foot { padding-top: 11px; border-top: 1px solid var(--line); }
-.sensor-state { display: inline-flex; align-items: center; gap: 5px; border-radius: 99px; padding: 4px 8px; color: var(--muted); background: var(--bg); font-size: 12px; font-weight: 700; }
+.sensor-input { color: var(--green); font: 700 11px ui-monospace, monospace; white-space: nowrap; }
+.sensor-wiring { margin-top: 2px; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.sensor-reading { display: flex; align-items: baseline; gap: 4px; }
+.sensor-reading b { margin: 0; font-size: clamp(30px, 5.2vw, 42px); letter-spacing: -.06em; line-height: 1.05; font-variant-numeric: tabular-nums; }
+.sensor-card[data-state="waiting"] .sensor-reading b { color: #9aa39c; }
+.sensor-reading .unit { padding-left: 3px; font-size: 14px; }
+.sensor-card-foot { padding-top: 10px; border-top: 1px solid var(--line); }
+.sensor-state { display: inline-flex; align-items: center; gap: 6px; border-radius: 99px; padding: 4px 9px; color: #6c756e; background: var(--bg); font-size: 12px; font-weight: 750; }
 .sensor-state::before { content: ''; width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: currentColor; }
+.sensor-state b { margin: 0; font: inherit; }
 .sensor-state[data-state="ok"] { color: #216448; background: #e4f3e8; }
 .sensor-state[data-state="delayed"] { color: #755100; background: #ffefb5; }
-.sensor-state[data-state="error"] { color: #a02a36; background: #fbe5e8; }
-.sensor-time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.sensor-state[data-state="down"] { color: #a02a36; background: #fbe5e8; }
+.sensor-state[data-state="down"]::before { animation: sim-pulse 1.6s ease-in-out infinite; }
+.sensor-state[data-state="waiting"] { color: #6c756e; background: #eff1ec; }
+.sensor-age { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sensor-memo { color: var(--muted); font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
 .metric-mark { color: var(--green); font: 700 15px ui-monospace, monospace; }
 .dashboard { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr); gap: 14px; }
 .panel { min-width: 0; padding: 21px 22px; }
@@ -146,6 +166,15 @@ tr:last-child td { border: 0; }
 /* ── 전시장 실제 교반기 제어 ───────────────────────────────────────── */
 .live-panel { padding-block: 30px 4px; }
 .live-panel[hidden] { display: none; }
+.live-panel.is-folded { padding-block: 18px 0; }
+.live-panel.is-folded .live-head { margin-bottom: 0; }
+.live-panel.is-folded .live-title { font-size: 15px; letter-spacing: -.02em; margin-top: 4px; }
+.live-panel.is-folded .live-grid { display: none; }
+.live-fold-note { margin-top: 8px; color: #8a4b16; font-size: 12px; line-height: 1.55; }
+.live-fold-note[hidden] { display: none; }
+.live-head-actions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.live-fold { min-height: 34px; padding-inline: 12px; color: var(--green); border-color: #cfdbd0; background: #f2f6ef; }
+.live-fold[hidden] { display: none; }
 .live-head { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 16px; flex-wrap: wrap; }
 .live-title { margin: 6px 0 0; font-size: clamp(20px, 2.6vw, 27px); letter-spacing: -.045em; }
 .live-device { display: inline-flex; align-items: center; gap: 8px; padding: 8px 13px; border-radius: 99px; background: #eceee8; color: #4d584f; font-size: 12.5px; font-weight: 750; white-space: nowrap; }
@@ -285,6 +314,14 @@ tr:last-child td { border: 0; }
 .sim-result-grid dd { margin: 3px 0 0; font-weight: 700; font-size: 14px; font-variant-numeric: tabular-nums; }
 .sim-result-note { color: var(--muted); font-size: 11.5px; line-height: 1.6; }
 .sim-result-actions { display: flex; align-items: center; gap: 14px; margin-top: 14px; }
+
+@media (max-width: 760px) {
+  /* MIC 가 꺼져 있을 때 시뮬레이터의 '실험 시작'이 첫 화면 안에 들어오도록
+     좁은 화면에서는 조작 패널을 교반조 그림보다 위에 둡니다. */
+  .sim-grid { display: flex; flex-direction: column; }
+  .sim-form { order: -1; }
+  .sensor-reading b { font-size: 34px; }
+}
 
 @media (max-width: 900px) {
   .sim-grid { grid-template-columns: minmax(0, 1fr); }

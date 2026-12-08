@@ -10,6 +10,12 @@ async function sqlite() {
 
 const { Pool } = pg;
 const displayChannels = ['rpm', 'conductivity', 'turbidity_top', 'turbidity_bottom'];
+// 상부 탁도는 2026-12-03 결정으로 쓰지 않지만, 예전 배치·예전 수집기 기록을 위해
+// API는 두 필드를 모두 내려줍니다. 화면은 `turbidity_bottom` 을 우선 읽고,
+// 하부 값이 없는 배치에서만 `turbidity_top` 으로 대신합니다.
+const statChannels = ['rpm', 'conductivity', 'turbidity_top', 'turbidity_bottom', 'temp_c', 'power_w'];
+const readingChannels = ['rpm', 'conductivity', 'turbidity_top', 'turbidity_bottom',
+  'rotation_counter', 'temp_c', 'power_w'];
 const labels = {
   run_started: '수집 시작',
   batch_started: '교반 시작',
@@ -181,8 +187,8 @@ function simRunView(run) {
 async function getRun(rows, batch, cloud) {
   const filters = { batch_id: batch.batch_id };
   const readings = await rows('readings', 'channel, collected_at_utc, elapsed_s, value, unit, status',
-    filters, `AND channel IN ('rpm', 'conductivity', 'turbidity_top', 'turbidity_bottom',
-      'rotation_counter', 'temp_c', 'power_w') ORDER BY elapsed_s, id`);
+    filters, `AND channel IN (${readingChannels.map((channel) => `'${channel}'`).join(', ')})
+      ORDER BY elapsed_s, id`);
   const events = await rows('events', 'event_type, at_utc, elapsed_s, detail_json', filters, 'ORDER BY id');
   const decisions = await rows('decision_log', 'elapsed_s, state, rpm, hold_s, verified, reasons_json',
     filters, 'ORDER BY seq DESC, id DESC LIMIT 1');
@@ -210,7 +216,12 @@ async function getRun(rows, batch, cloud) {
     samples.push({ elapsed_s: reading.elapsed_s, [reading.channel]: value });
     if (Number.isFinite(timestamp) && (lastReadingAt === null || lastReadingAt < timestamp)) lastReadingAt = timestamp;
   }
-  const metrics = displayChannels.filter((key) => Object.hasOwn(latest, key));
+  // 하부 탁도 카드가 빈칸이 되지 않도록, 하부 기록이 없는 배치만 상부 값으로 채웁니다.
+  if (!latest.turbidity_bottom && latest.turbidity_top) {
+    latest.turbidity_bottom = { ...latest.turbidity_top, alias_of: 'turbidity_top' };
+    units.turbidity_bottom = units.turbidity_top ?? '';
+  }
+  const metrics = statChannels.filter((key) => Object.hasOwn(latest, key));
   const lastEventTime = events.reduce((latest, row) => Math.max(latest, row.elapsed_s ?? 0), 0);
   const elapsed = Math.max(0, decisions[0]?.elapsed_s ?? 0, samples.at(-1)?.elapsed_s ?? 0, lastEventTime);
   return {

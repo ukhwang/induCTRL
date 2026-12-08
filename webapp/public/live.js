@@ -41,6 +41,9 @@ function init(root) {
     pin: root.querySelector('#live-pin'),
     start: root.querySelector('#live-start'),
     stop: root.querySelector('#live-stop'),
+    fold: root.querySelector('#live-fold'),
+    foldNote: root.querySelector('#live-fold-note'),
+    title: root.querySelector('.live-title'),
     note: root.querySelector('#live-note'),
     state: root.querySelector('#live-state'),
     stateText: root.querySelector('#live-state-text'),
@@ -57,10 +60,12 @@ function init(root) {
     timer: null,
     pinRequired: false,
     noteKind: '',
+    expanded: false,
     runStartedAt: null,
     detailText: '',
   };
   let elapsedTimer = null;
+  const liveTitle = el.title?.textContent ?? '';
 
   const fmtTime = (value) => (value ? new Date(value).toLocaleTimeString('ko-KR', { hour12: false }) : '—');
   const fmtAge = (seconds) => {
@@ -117,6 +122,11 @@ function init(root) {
 
   el.form.addEventListener('input', syncOutputs);
   el.form.addEventListener('change', syncOutputs);
+  // MIC 가 꺼져 있으면 패널을 접어 두고, 필요할 때 직접 펼쳐 볼 수 있게 합니다.
+  el.fold?.addEventListener('click', () => {
+    state.expanded = !state.expanded;
+    paint();
+  });
   el.mode.addEventListener('click', (event) => {
     const button = event.target.closest('button');
     if (!button || button.disabled) return;
@@ -222,6 +232,23 @@ function init(root) {
     el.state.dataset.kind = kind;
 
     if (el.pinField.hidden === state.pinRequired) el.pinField.hidden = !state.pinRequired;
+
+    // MIC 오프라인·미확인 상태에서는 패널을 컴팩트 배지로 접어
+    // 모바일 첫 화면에 SIMULATOR 가 바로 보이게 합니다(11-30 지적).
+    const foldable = !online && !running;
+    if (online) state.expanded = false;
+    const folded = foldable && !state.expanded;
+    root.classList.toggle('is-folded', folded);
+    if (el.fold) {
+      el.fold.hidden = !foldable;
+      el.fold.textContent = folded ? '제어 패널 펼치기' : '제어 패널 접기';
+      el.fold.setAttribute('aria-expanded', String(!folded));
+    }
+    if (el.foldNote) el.foldNote.hidden = !folded;
+    if (el.title) {
+      const title = folded ? 'MIC가 연결되면 실제 교반을 시작할 수 있습니다' : liveTitle;
+      if (el.title.textContent !== title) el.title.textContent = title;
+    }
 
     el.start.disabled = state.busy || !online || running || !mic;
     el.stop.disabled = state.busy;

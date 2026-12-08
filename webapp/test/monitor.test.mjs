@@ -62,6 +62,34 @@ test('preserves a valid zero, masks a failed reading, and keeps the MIC event ti
   assert.deepEqual(readFileSync(path), original);
 });
 
+test('serves a legacy top turbidity reading as the bottom card and counts temp/power tiles', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'stir-monitor-alias-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, 'recordings.sqlite');
+  const db = new DatabaseSync(path);
+  db.exec(`
+    CREATE TABLE batches (batch_id, material, mode, scenario, created_at_utc, finished_at_utc, final_status);
+    CREATE TABLE readings (id, batch_id, channel, collected_at_utc, elapsed_s, value, unit, status);
+    CREATE TABLE events (id, batch_id, event_type, at_utc, elapsed_s, detail_json);
+    CREATE TABLE decision_log (id, batch_id, seq, elapsed_s, state, rpm, hold_s, verified, reasons_json);
+    CREATE TABLE manual_entries (id, batch_id, kind, position, metric, value, unit, passed, measured_at_utc, note);
+
+    INSERT INTO batches VALUES ('legacy','caco3','mock','normal','2026-01-01T00:00:00Z',NULL,'RUNNING');
+    INSERT INTO readings VALUES
+      (1,'legacy','turbidity_top','2026-01-01T00:00:01Z',1,42.6,'NTU','OK'),
+      (2,'legacy','temp_c','2026-01-01T00:00:01Z',1,22.4,'°C','OK'),
+      (3,'legacy','power_w','2026-01-01T00:00:01Z',1,3.5,'W','OK');
+  `);
+  db.close();
+
+  const store = createStore({ path });
+  const snapshot = await store.snapshot();
+  assert.equal(snapshot.live.latest.turbidity_bottom.value, 42.6);
+  assert.equal(snapshot.live.latest.turbidity_bottom.alias_of, 'turbidity_top');
+  assert.equal(snapshot.live.units.turbidity_bottom, 'NTU');
+  assert.deepEqual(snapshot.live.metrics, ['turbidity_top', 'turbidity_bottom', 'temp_c', 'power_w']);
+});
+
 test('accepts zero as a sample and limits web entries to records', () => {
   const entry = {
     id: 'aa292fb8-ec32-4005-89dd-2bea53b213f9',

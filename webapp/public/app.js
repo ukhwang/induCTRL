@@ -1,4 +1,5 @@
 import { drawChart } from './chart.js';
+import { SENSOR_CHANNELS, pickReading, relativeAge, sensorMemo, sensorState } from './sensors.js';
 import { prefersReducedMotion, tweenNumber } from './ui.js';
 
 const main = document.querySelector('#main');
@@ -8,32 +9,17 @@ const metrics = {
   conductivity: { label: '전도도', unit: 'mS/cm', precision: 2, mark: '∿', detail: '모의 전도도 센서' },
   turbidity_top: { label: '상부 탁도', unit: 'NTU', precision: 1, mark: '↑', detail: '모의 탁도 센서' },
   turbidity_bottom: { label: '하부 탁도', unit: 'NTU', precision: 1, mark: '↓', detail: '모의 탁도 센서' },
+  temp_c: { label: '용액 온도', unit: '°C', precision: 1, mark: '♨', detail: '온도 센서 기록' },
+  power_w: { label: '모터 전력', unit: 'W', precision: 2, mark: '⚡', detail: '모터 소비전력 기록' },
 };
 const micMetrics = ['rpm', 'conductivity', 'turbidity_top', 'turbidity_bottom'];
-const sensorChannels = [
-  { key: 'turbidity_top', label: '탁도', input: 'ADAM AI0', wiring: '센서 OUT → 0+ · 센서 GND → 0−', precision: 3 },
-  { key: 'conductivity', label: '전도도', input: 'ADAM AI2', wiring: '센서 OUT → 2+ · 센서 GND → 2−', precision: 3 },
-  { key: 'rpm', label: '회전수', input: 'ADAM DI0', wiring: '회전센서 OUT → DI0 · 전원 0V → DI GND', unit: 'RPM', precision: 1 },
-  { key: 'temp_c', label: '온도', input: '우노 D2', wiring: 'DS18B20 DATA → D2 · 우노 → MIC USB', unit: '°C', precision: 1, awaiting: '수집 경로 미확인' },
-  { key: 'power_w', label: '전력', input: '드라이버 DC 입력', wiring: '전력계 → MIC 입력 방식 확인 필요', unit: 'W', precision: 2, awaiting: '수집 경로 미확인' },
-];
-const sensorStatuses = {
-  READ_ERROR: ['읽기 오류', 'error'],
-  SKIPPED_BUDGET: ['수집 주기 초과', 'delayed'],
-  UNMAPPED: ['주소 미설정', 'waiting'],
-  DECODE_ERROR: ['값 해석 오류', 'error'],
-  OUT_OF_RANGE: ['측정 범위 초과', 'error'],
-  STALE: ['갱신 지연', 'delayed'],
-  COUNTER_RESET: ['카운터 초기화', 'delayed'],
-  COUNTER_GAP: ['펄스 수신 누락', 'delayed'],
-  INSUFFICIENT_WINDOW: ['펄스 수집 중', 'waiting'],
-  ENDPOINT_INVALID: ['펄스 값 확인 필요', 'error'],
-  RPM_UNCONFIGURED: ['RPM 설정 필요', 'waiting'],
-};
 const staleAfterMs = 8000;
 const sensorTime = new Intl.DateTimeFormat('ko-KR', {
   timeZone: 'Asia/Seoul', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+});
+const sensorClock = new Intl.DateTimeFormat('ko-KR', {
+  timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 });
 const statuses = {
   RUNNING: '수집 중',
@@ -547,64 +533,115 @@ function refreshChart() {
     { key: metricKey, unit: metric.unit, min, max, formatTime, cursor });
 }
 
+function sensorCard(channel) {
+  return `<article class="card sensor-card" data-sensor="${channel.key}" data-state="waiting">
+    <div class="sensor-card-head"><h2>${channel.label}</h2><span class="sensor-input">${channel.path}</span></div>
+    <p class="sensor-wiring">${channel.wiring}</p>
+    <div class="sensor-reading"><b data-reading>--</b><span class="unit" data-unit>${channel.unit ?? ''}</span></div>
+    <div class="sensor-card-foot">
+      <span class="sensor-state" data-state="waiting"><b data-state-label>대기</b></span>
+      <time class="sensor-age" data-age>수신 시각 —</time>
+    </div>
+    <p class="sensor-memo" data-memo>${channel.range} · 수신 이력 없음</p>
+  </article>`;
+}
+
 function renderSensors() {
-  main.innerHTML = `${header('센서 테스트', '채널별 최신 측정값과 읽기 상태를 확인합니다.')}
+  main.innerHTML = `${header('센서 테스트', '5종 센서의 최신 측정값과 수신 상태를 1초마다 다시 확인합니다.')}
     <div class="sensor-context" role="status" id="sensor-context"></div>
-    <div class="sensor-grid" id="sensor-grid">
-      ${sensorChannels.map(({ key, label, input, wiring }) => `<article class="card sensor-card" data-sensor="${key}">
-        <div>
-          <div class="sensor-card-head"><h2>${label}</h2><span class="sensor-input">${input}</span></div>
-          <p class="sensor-wiring">${wiring}</p>
-        </div>
-        <div class="sensor-reading"><b data-reading>—</b><span class="unit" data-unit></span></div>
-        <div class="sensor-card-foot"><span class="sensor-state" data-state="waiting"></span><time class="sensor-time"></time></div>
-      </article>`).join('')}
-    </div>`;
+    <ul class="sensor-legend" aria-label="수신 상태 기준">
+      <li data-state="ok">정상 · 2초 이내</li>
+      <li data-state="delayed">지연 · 2~5초</li>
+      <li data-state="down">끊김 · 5초 초과·오류</li>
+      <li data-state="waiting">대기 · 수신 이력 없음</li>
+    </ul>
+    <div class="sensor-grid" id="sensor-grid">${SENSOR_CHANNELS.map(sensorCard).join('')}</div>`;
   updateSensors();
+  startSensorTicker();
+}
+
+let sensorTicker;
+
+/** 수신 시각 표시는 폴링과 별개로 1초마다 다시 써서 '12초 전'처럼 올라가게 합니다. */
+function startSensorTicker() {
+  if (sensorTicker) return;
+  sensorTicker = setInterval(() => {
+    if (document.hidden || page !== 'sensors') return;
+    updateSensors();
+  }, 1000);
+}
+
+function stopSensorTicker() {
+  if (!sensorTicker) return;
+  clearInterval(sensorTicker);
+  sensorTicker = undefined;
 }
 
 function updateSensors() {
   const live = snapshot?.live;
-  const unavailable = offline || snapshot?.degraded;
+  const unreachable = Boolean(offline || snapshot?.degraded);
   const mock = isMock() || live?.mode === 'mock';
-  const active = live?.final_status === 'RUNNING';
-  const source = mock ? '모의 데이터' : 'MIC 센서 데이터';
-  const context = main.querySelector('#sensor-context');
-  let message = '센서 연결 확인 중';
-  if (unavailable) message = '센서 데이터를 가져오지 못했습니다';
-  else if (snapshot?.mode === 'sim_only') message = '센서 DB 미연결';
-  else if (live) message = `${source} · ${live.id}`;
-  else if (snapshot) message = '첫 센서 측정값 대기 중';
-  if (context.textContent !== message) context.textContent = message;
-
+  const running = !live || live.final_status === 'RUNNING';
   const now = Date.now();
-  for (const channel of sensorChannels) {
+
+  const context = main.querySelector('#sensor-context');
+  if (context) {
+    let message = '센서 연결 확인 중';
+    if (unreachable) message = '센서 데이터를 가져오지 못했습니다';
+    else if (snapshot?.mode === 'sim_only') message = '센서 DB 미연결';
+    else if (live) {
+      const stateText = running ? '교반 중' : statuses[live.final_status] ?? live.final_status;
+      message = `${mock ? '모의 데이터' : 'MIC 센서 데이터'} · ${live.id} · ${stateText}`;
+    } else if (snapshot) message = '첫 센서 측정값 대기 중';
+    if (context.textContent !== message) context.textContent = message;
+  }
+
+  for (const channel of SENSOR_CHANNELS) {
     const card = main.querySelector(`[data-sensor="${channel.key}"]`);
-    const reading = live?.latest?.[channel.key];
-    const timestamp = Date.parse(reading?.collected_at_utc);
-    const hasTimestamp = Number.isFinite(timestamp);
-    const unit = live?.units?.[channel.key] || channel.unit || '';
-    const valid = reading?.status === 'OK' && Number.isFinite(reading.value);
-    card.querySelector('[data-reading]').textContent = valid ? valueText(reading.value, channel) : '—';
+    if (!card) continue;
+    const { field, reading, aliased } = pickReading(channel, live?.latest);
+    const unit = (field && live?.units?.[field]) || channel.unit || '';
+    const valid = Boolean(reading) && reading.status === 'OK' && Number.isFinite(reading.value);
+
+    const valueNode = card.querySelector('[data-reading]');
+    if (valid) tweenNumber(valueNode, reading.value, { digits: channel.precision });
+    else {
+      valueNode.textContent = '--';
+      valueNode.removeAttribute('data-value');
+    }
     card.querySelector('[data-unit]').textContent = unit === 'rpm' ? 'RPM' : unit;
 
-    const time = card.querySelector('time');
-    time.textContent = hasTimestamp ? sensorTime.format(timestamp) : '수신 시각 —';
-    if (hasTimestamp) time.dateTime = reading.collected_at_utc;
-    else time.removeAttribute('datetime');
+    const state = unreachable
+      ? { state: 'down', label: '끊김', memo: reading ? '조회 오류 · 마지막 기록 표시' : '조회 오류', ageMs: null }
+      : sensorState({ reading, now, running });
 
-    const state = card.querySelector('.sensor-state');
-    let status = [channel.awaiting ?? '수신 대기', 'waiting'];
-    if (unavailable) status = [reading ? '조회 오류 · 이전 기록' : '조회 오류', 'error'];
-    else if (reading && !valid) status = sensorStatuses[reading.status] ?? ['측정값 없음', 'waiting'];
-    else if (valid && (!active || !hasTimestamp)) status = ['최근 기록', 'waiting'];
-    else if (valid && now - timestamp > staleAfterMs) status = ['갱신 지연', 'delayed'];
-    else if (valid) status = [mock ? '모의 수신' : '수신 정상', 'ok'];
-    [state.textContent, state.dataset.state] = status;
+    const age = card.querySelector('[data-age]');
+    const stamp = Date.parse(reading?.collected_at_utc);
+    if (Number.isFinite(stamp)) {
+      age.textContent = `마지막 수신 ${relativeAge(state.ageMs ?? now - stamp)}`;
+      age.dateTime = reading.collected_at_utc;
+      age.title = sensorTime.format(stamp);
+    } else {
+      age.textContent = '수신 시각 —';
+      age.removeAttribute('datetime');
+      age.removeAttribute('title');
+    }
+
+    card.dataset.state = state.state;
+    const badge = card.querySelector('.sensor-state');
+    badge.dataset.state = state.state;
+    badge.querySelector('[data-state-label]').textContent = state.label;
+
+    const exact = Number.isFinite(stamp) ? ` · ${sensorClock.format(stamp)} 수신` : '';
+    const aliasNote = aliased ? ' · 예전 상부 탁도 기록 표시' : '';
+    const memo = `${sensorMemo(channel, state)}${aliasNote}${exact}`;
+    const memoNode = card.querySelector('[data-memo]');
+    if (memoNode.textContent !== memo) memoNode.textContent = memo;
   }
 }
 
 function renderPage() {
+  stopSensorTicker();
   const requested = location.hash.slice(1);
   page = tabs.some(({ dataset }) => dataset.page === requested) ? requested : 'home';
   for (const tab of tabs) {

@@ -21,6 +21,7 @@ const files = new Map([
   ['/chart.js', ['chart.js', 'text/javascript; charset=utf-8']],
   ['/sim.js', ['sim.js', 'text/javascript; charset=utf-8']],
   ['/live.js', ['live.js', 'text/javascript; charset=utf-8']],
+  ['/sensors.js', ['sensors.js', 'text/javascript; charset=utf-8']],
   ['/engine.js', ['engine.js', 'text/javascript; charset=utf-8']],
   ['/ui.js', ['ui.js', 'text/javascript; charset=utf-8']],
 ]);
