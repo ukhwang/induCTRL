@@ -58,9 +58,11 @@ let manualId;
 let failures = 0;
 
 const isMock = () => snapshot?.mode === 'mock';
+/** 모의 배치가 남긴 'NTU(mock)' 같은 단위 표기를 화면에서는 'NTU' 로 보여 줍니다. */
+const cleanUnit = (unit) => String(unit ?? '').replace(/\s*\(mock\)\s*/gi, '').trim();
 const displayMetric = (key, run) => ({
   ...metrics[key],
-  unit: isMock() ? metrics[key].unit : run?.units?.[key] ?? '',
+  unit: isMock() ? metrics[key].unit : cleanUnit(run?.units?.[key]) || '',
 });
 
 function archive(index) {
@@ -600,7 +602,7 @@ function updateSensors() {
     const card = main.querySelector(`[data-sensor="${channel.key}"]`);
     if (!card) continue;
     const { field, reading, aliased } = pickReading(channel, live?.latest);
-    const unit = (field && live?.units?.[field]) || channel.unit || '';
+    const unit = cleanUnit((field && live?.units?.[field]) || channel.unit || '');
     const valid = Boolean(reading) && reading.status === 'OK' && Number.isFinite(reading.value);
 
     const valueNode = card.querySelector('[data-reading]');

@@ -72,7 +72,9 @@ function init(root) {
     if (!Number.isFinite(seconds)) return '—';
     if (seconds < 1) return '방금';
     if (seconds < 60) return `${Math.round(seconds)}초 전`;
-    return `${Math.round(seconds / 60)}분 전`;
+    if (seconds < 3600) return `${Math.round(seconds / 60)}분 전`;
+    if (seconds < 86400) return `${Math.round(seconds / 3600)}시간 전`;
+    return `${Math.round(seconds / 86400)}일 전`;
   };
   const clock = (seconds) => {
     const value = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
