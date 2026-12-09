@@ -97,13 +97,17 @@ class BatchDb:
             pass
 
     def add_temp(self, batch_id: str, seq: int, elapsed_s: float, value: float, raw: str) -> None:
+        self.add_reading(batch_id, seq, elapsed_s, "temp_c", value, "°C", raw)
+
+    def add_reading(self, batch_id: str, seq: int, elapsed_s: float, channel: str, value: float,
+                    unit: str, raw: Any = None) -> None:
         try:
             with closing(self._connect()) as con, con:
                 con.execute("INSERT INTO readings (batch_id, seq, channel, collected_at_utc, monotonic_s, elapsed_s, "
                             "raw_json, value, unit, status, error_detail) "
-                            "VALUES (?, ?, 'temp_c', ?, ?, ?, ?, ?, '°C', 'OK', NULL)",
-                            (batch_id, seq, utc_now_iso(), time.monotonic(), round(elapsed_s, 3),
-                             json.dumps(raw), value))
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OK', NULL)",
+                            (batch_id, seq, channel, utc_now_iso(), time.monotonic(), round(elapsed_s, 3),
+                             json.dumps(raw), value, unit))
         except sqlite3.Error:
             pass
 
@@ -203,6 +207,11 @@ class AutoControl:
             self.last_seq = seq
             self.last_seq_change = now
         self._record_temp(seq)
+        # 모터 칸(웹 센서 테스트): RPM 센서가 없어 MIC 가 보낸 켜기/끄기 상태를 기록합니다.
+        add_reading = getattr(self.db, "add_reading", None)
+        if add_reading is not None:
+            add_reading(self.batch_id, seq or 0, now - self.started, "motor_on",
+                        0.0 if self.stop_sent else 1.0, "")
 
         if self.stop_sent:
             if now - (self.stopped_at or now) >= float(self.s["after_stop_record_s"]):

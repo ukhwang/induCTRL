@@ -226,7 +226,8 @@ class LocalQueue:
 DISPLAY_CHANNELS = ("rpm", "conductivity", "turbidity_top", "turbidity_bottom")
 STAT_CHANNELS = ("rpm", "conductivity", "turbidity_top", "turbidity_bottom", "temp_c", "power_w")
 READING_CHANNELS = ("rpm", "conductivity", "turbidity_top", "turbidity_bottom", "rotation_counter",
-                    "temp_c", "power_w")
+                    "temp_c", "power_w", "motor_on")
+HIDDEN_STATUSES = ("UNMAPPED", "RPM_UNCONFIGURED")   # 쓰지 않는 채널(상부 탁도·RPM)은 화면에서 뺌
 LABELS = {
     "run_started": "수집 시작", "batch_started": "교반 시작", "warning": "경고", "overrun": "수집 주기 초과",
     "COUNTER_RESET": "회전 카운터 초기화", "counter_gap": "회전 카운터 데이터 누락",
@@ -299,6 +300,8 @@ class LocalStore:
         units = {}  # type: Dict[str, str]
         last_at = None  # type: Optional[str]
         for r in readings:
+            if r["status"] in HIDDEN_STATUSES:
+                continue
             value = r["value"] if r["status"] == "OK" and r["value"] is not None else None
             at = _iso(r["collected_at_utc"])
             latest[r["channel"]] = {"value": value, "status": r["status"], "collected_at_utc": at}
