@@ -409,6 +409,13 @@ class AdamDoDriver:
         return self._client
 
     def _write(self, value: bool) -> bool:
+        # ADAM 은 한동안 쓰지 않은 연결을 끊습니다. 끊긴 연결에 쓰면 한 번 실패하므로
+        # 새로 연결해서 한 번 더 보냅니다(같은 값을 두 번 써도 결과는 같습니다).
+        if self._write_once(value):
+            return True
+        return self._write_once(value)
+
+    def _write_once(self, value: bool) -> bool:
         try:
             client = self._ensure()
             if not client.connect():
@@ -417,6 +424,10 @@ class AdamDoDriver:
             resp = client.write_coil(self.coil, value, slave=self.unit)
             if resp is None or isinstance(resp, Exception) or resp.isError():
                 raise RuntimeError("오류 응답: {}".format(resp))
+            try:
+                client.close()                 # 다음 쓰기는 새 연결로(오래된 연결 끊김 방지)
+            except Exception:
+                pass
             return True
         except Exception as error:
             self._log("ADAM DO 쓰기 실패({}): {}: {}".format("켜기" if value == self.on_value else "끄기",
