@@ -296,6 +296,12 @@ def _validate_decision(dec: Dict[str, Any]) -> List[str]:
     _num(errors, dec, "running_rpm_min", p, True, 0)
     _num(errors, dec, "running_confirm_seconds", p, False, 0)
     _bool(errors, dec, "thresholds_verified", p)
+    if dec.get("running_signal", "rpm") not in ("rpm", "pwm"):
+        errors.append("decision.running_signal 은 rpm 또는 pwm 이어야 합니다")
+    ignored = dec.get("ignore_channels", [])
+    if not isinstance(ignored, list) or any(c not in ANALOG_CHANNELS for c in ignored):
+        errors.append("decision.ignore_channels 는 {} 중에서 고른 목록이어야 합니다".format(
+            ", ".join(ANALOG_CHANNELS)))
     if _is_number(dec.get("interval_seconds")) and _is_number(dec.get("window_seconds")):
         if dec["window_seconds"] < dec["interval_seconds"]:
             errors.append("decision.window_seconds 는 interval_seconds 이상이어야 합니다")

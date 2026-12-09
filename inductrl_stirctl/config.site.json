@@ -1,0 +1,148 @@
+{
+  "_note": "전시장 실물 설정 (ADAM-3600 192.168.1.100). 워드 순서(word_order)는 아직 확인 전입니다: python3 stirctl.py probe --config config.site.json 으로 '전압처럼 보임' 표시를 보고 맞추세요. 임계값은 실험 전 임시값이라 thresholds_verified=false (판정은 '미검증'으로 표시).",
+  "database": "data/inductrl_readings.sqlite3",
+  "host": "192.168.1.100",
+  "port": 502,
+  "unit_id": 1,
+  "read_timeout_s": 0.15,
+  "write_timeout_s": 1.0,
+  "cycle_budget_s": 0.4,
+  "function_code": 4,
+  "address_zero_based": null,
+  "register_count": 2,
+  "mapping_verified": false,
+  "interval_seconds": 1.0,
+  "channels": {
+    "turbidity_top": {
+      "address_zero_based": null,
+      "register_type": null,
+      "data_type": null,
+      "word_order": null,
+      "scale": null,
+      "offset": null,
+      "unit": null,
+      "valid_min": null,
+      "valid_max": null,
+      "stale_seconds": 2.0,
+      "mapping_verified": false
+    },
+    "turbidity_bottom": {
+      "address_zero_based": 0,
+      "register_type": "input",
+      "data_type": "float32",
+      "word_order": "big",
+      "scale": 1.0,
+      "offset": 0.0,
+      "unit": "V",
+      "valid_min": -0.5,
+      "valid_max": 12.0,
+      "stale_seconds": 3.0,
+      "mapping_verified": true,
+      "_note": "AI_0 = 30001 (0부터 세면 0). 읽기만 하는 값이라 true 로 둬야 수집됩니다. word_order 는 probe 로 확인"
+    },
+    "conductivity": {
+      "address_zero_based": 2,
+      "register_type": "input",
+      "data_type": "float32",
+      "word_order": "big",
+      "scale": 1.0,
+      "offset": 0.0,
+      "unit": "V",
+      "valid_min": -0.5,
+      "valid_max": 12.0,
+      "stale_seconds": 3.0,
+      "mapping_verified": true,
+      "_note": "AI_2 = 30003 (0부터 세면 2). 읽기만 하는 값이라 true 로 둬야 수집됩니다. word_order 는 probe 로 확인"
+    },
+    "rotation_counter": {
+      "address_zero_based": null,
+      "register_type": null,
+      "data_type": null,
+      "word_order": null,
+      "scale": null,
+      "offset": null,
+      "unit": "count",
+      "valid_min": null,
+      "valid_max": null,
+      "stale_seconds": 2.0,
+      "mapping_verified": false,
+      "pulses_per_rev": null,
+      "counter_bits": null,
+      "rpm_window_seconds": 2.0,
+      "max_rpm": null
+    }
+  },
+  "decision": {
+    "interval_seconds": 0.5,
+    "window_seconds": 10.0,
+    "min_stir_seconds": 30.0,
+    "hold_seconds": 3.0,
+    "min_coverage": 0.9,
+    "running_rpm_min": null,
+    "running_confirm_seconds": 2.0,
+    "thresholds_verified": false,
+    "saltwater": {
+      "conductivity_min": null,
+      "conductivity_max": null,
+      "conductivity_max_range": 0.05
+    },
+    "caco3": {
+      "turbidity_top_min": null,
+      "turbidity_top_max": null,
+      "turbidity_bottom_min": null,
+      "turbidity_bottom_max": null,
+      "turbidity_max_range": 0.05,
+      "top_bottom_max_diff": null
+    },
+    "running_signal": "pwm",
+    "ignore_channels": [
+      "turbidity_top"
+    ],
+    "_note": "running_signal=pwm: RPM 센서 대신 '우노에 속도 명령이 나간 상태'를 가동 신호로 씁니다. ignore_channels: 상부 탁도는 쓰지 않습니다. *_max_range: 10초 동안 값 흔들림이 이보다 작으면 '다 섞임'."
+  },
+  "actuator": {
+    "live_enabled": false,
+    "stop_coil_address": null,
+    "stop_value": null,
+    "stop_confirm_timeout_s": 10.0,
+    "stopped_rpm_max": null,
+    "stop_hold_seconds": 2.0,
+    "verified": false
+  },
+  "stop_feedback": {
+    "register_type": null,
+    "address": null,
+    "stopped_value": null,
+    "verified": false
+  },
+  "_arduino_pwm_note": "선택 항목입니다. 아두이노 우노(PWM 속도 제어)를 쓰지 않으면 enabled=false 로 두세요. 포트는 현장에서 ls /dev/ttyACM* 로 확인해 채웁니다.",
+  "arduino_pwm": {
+    "enabled": false,
+    "port": "/dev/ttyACM0",
+    "baud": 115200,
+    "command_timeout_s": 1.0,
+    "reset_wait_s": 2.0,
+    "ramp_step_pct": 5,
+    "ramp_interval_s": 0.25
+  },
+  "_motor_do_note": "모터 전원이 ADAM DO_0 에 연결된 경우(에이전트 --motor-do). coil_address 는 ADAM 설정 화면의 DO_0 '모드버스 주소'에서 0xxxx 의 앞 0 을 떼고 1 을 뺀 값입니다(예: 00017 → 16, 00001 → 0). on_value=true 면 켜짐=모터 ON. 확인 전에는 --motor-test 3 으로 3초만 돌려 보세요.",
+  "motor_do": {
+    "coil_address": null,
+    "on_value": true
+  },
+  "_control_note": "MIC 에이전트 --auto-control 전용. ai: high_pct 로 boost_seconds 동안 → cruise_pct(Njs 근처) → 완료 판정에 정지. max_run_seconds 가 지나거나 판정 기록이 stale_decision_s 동안 멈추면 무조건 정지.",
+  "control": {
+    "high_pct": 90,
+    "cruise_pct": 50,
+    "boost_seconds": 20,
+    "max_run_seconds": 600,
+    "stale_decision_s": 15,
+    "after_stop_record_s": 5,
+    "stop_on_unverified": true
+  },
+  "temperature": {
+    "port": "/dev/ttyUSB0",
+    "baud": 115200,
+    "_note": "ESP32(DS18B20) USB 포트. ls /dev/ttyUSB* /dev/ttyACM* 로 확인"
+  }
+}
