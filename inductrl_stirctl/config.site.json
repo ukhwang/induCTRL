@@ -127,7 +127,7 @@
   },
   "_motor_do_note": "모터 전원이 ADAM DO_0 에 연결된 경우(에이전트 --motor-do). coil_address 는 ADAM 설정 화면의 DO_0 '모드버스 주소'에서 0xxxx 의 앞 0 을 떼고 1 을 뺀 값입니다(예: 00017 → 16, 00001 → 0). on_value=true 면 켜짐=모터 ON. 확인 전에는 --motor-test 3 으로 3초만 돌려 보세요.",
   "motor_do": {
-    "coil_address": null,
+    "coil_address": 2,
     "on_value": true
   },
   "_control_note": "MIC 에이전트 --auto-control 전용. ai: high_pct 로 boost_seconds 동안 → cruise_pct(Njs 근처) → 완료 판정에 정지. max_run_seconds 가 지나거나 판정 기록이 stale_decision_s 동안 멈추면 무조건 정지.",
