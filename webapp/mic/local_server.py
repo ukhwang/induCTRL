@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""인터넷 없이 MIC 한 대로 전시를 돌리는 로컬 서버 (파이썬 표준 라이브러리만).
+
+한 프로그램이 두 가지를 합니다.
+  1) 현장 에이전트: ADAM 값 수집(stirctl observe) + 모터 켜기/끄기 + 다 섞이면 자동 정지
+  2) 웹 화면: 같은 웹앱(webapp/public)을 http://localhost:8080 으로 보여 줌
+     공유기가 있으면 같은 와이파이의 폰에서도 http://<MIC 주소>:8080 으로 접속
+
+Neon/Vercel 은 쓰지 않습니다(인터넷이 생기면 --with-upload 로 함께 올릴 수 있음).
+FIXED / RULE / AI 비교 시뮬레이터는 브라우저 안에서 돌아갑니다(인터넷 필요 없음).
+
+실행 (MIC)
+    python3 webapp/mic/local_server.py --config inductrl_stirctl/config.site.json --motor-do
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sqlite3
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from agent import Agent, PwmDriver, StirRunner, UploaderChild  # noqa: E402
+
+LOGGER = logging.getLogger("stir-local")
+PUBLIC = HERE.parent / "public"
+DEFAULT_SOURCE_ID = "mic-01"
+MATERIALS = ("saltwater", "caco3")
+CONTROL_MODES = ("fixed", "rule", "ai")
+MIC_ONLINE_SECONDS = 20.0
+STATIC = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/chart.js": ("chart.js", "text/javascript; charset=utf-8"),
+    "/sim.js": ("sim.js", "text/javascript; charset=utf-8"),
+    "/live.js": ("live.js", "text/javascript; charset=utf-8"),
+    "/sensors.js": ("sensors.js", "text/javascript; charset=utf-8"),
+    "/engine.js": ("engine.js", "text/javascript; charset=utf-8"),
+    "/ui.js": ("ui.js", "text/javascript; charset=utf-8"),
+}
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+# --------------------------------------------------------------------------- #
+# 명령 큐 (Neon 대신 메모리) — agent.Agent 가 NeonQueue 처럼 씁니다.
+# --------------------------------------------------------------------------- #
+def _number(value: Any, low: float, high: float) -> Optional[float]:
+    if isinstance(value, str) and value.strip():
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or not low <= value <= high:
+        return None
+    return float(value)
+
+
+def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
+    """webapp/commands.mjs normalizeCommand 와 같은 규칙."""
+    if not isinstance(data, dict):
+        return None
+    action = str(data.get("action") or "").strip().upper()
+    if action == "STOP":
+        return {"action": "STOP", "payload": {}}
+    if action != "START":
+        return None
+    material = data.get("material")
+    control = data.get("control_mode", data.get("controlMode", "rule"))
+    if material not in MATERIALS or control not in CONTROL_MODES:
+        return None
+    water = _number(data.get("water_l", data.get("waterL", 10)), 2, 30)
+    solute = _number(data.get("solute_g", data.get("soluteG", 500)), 50, 2000)
+    rpm = _number(data.get("target_rpm_pct", data.get("targetRpmPct", 60)), 10, 100)
+    if water is None or solute is None or rpm is None:
+        return None
+    return {"action": "START", "payload": {"material": material, "water_l": water, "solute_g": solute,
+                                           "control_mode": control, "target_rpm_pct": int(round(rpm))}}
+
+
+class LocalQueue:
+    def __init__(self, source: str = DEFAULT_SOURCE_ID, pin: str = "",
+                 clock: Any = time.monotonic) -> None:
+        self.source = source
+        self.pin = pin
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._seq = 0
+        self.commands = []  # type: List[Dict[str, Any]]
+        self.mic = None  # type: Optional[Dict[str, Any]]
+        self._mic_seen = None  # type: Optional[float]
+
+    # --- 에이전트 쪽 (NeonQueue 와 같은 이름) ---
+    def claim(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            pending = [c for c in self.commands if c["status"] == "PENDING"]
+            if not pending:
+                return None
+            pending.sort(key=lambda c: (c["action"] != "STOP", c["id"]))
+            command = pending[0]
+            command.update(status="RUNNING", updated_at=now_iso(), started_at=now_iso())
+            return {"id": command["id"], "action": command["action"], "payload": dict(command["payload"]),
+                    "created_at": command["created_at"]}
+
+    def finish(self, command_id: int, status: str, error: Optional[str] = None,
+               result: Optional[Dict[str, Any]] = None) -> None:
+        with self._lock:
+            for command in self.commands:
+                if command["id"] == command_id:
+                    command.update(status=status, error_message=error, result=result or {},
+                                   updated_at=now_iso(), finished_at=now_iso())
+
+    def heartbeat(self, **fields: Any) -> None:
+        with self._lock:
+            self._mic_seen = self._clock()
+            self.mic = {
+                "id": self.source,
+                "state": fields.get("state", "idle"),
+                "stirctl_mode": fields.get("mode"),
+                "active_batch_id": fields.get("batch_id"),
+                "current_command_id": fields.get("command_id"),
+                "last_seen_at": now_iso(),
+                "detail": fields.get("detail") or {},
+            }
+
+    def cancel_pending_starts(self, reason: str) -> int:
+        count = 0
+        with self._lock:
+            for command in self.commands:
+                if command["action"] == "START" and command["status"] == "PENDING":
+                    command.update(status="CANCELED", error_message=reason, updated_at=now_iso())
+                    count += 1
+        return count
+
+    def recover(self, max_age_s: float = 120.0) -> Dict[str, int]:
+        return {"failed": 0, "stale": 0, "stops": 0}
+
+    def close(self) -> None:
+        return None
+
+    # --- 웹 쪽 ---
+    def _mic_view(self) -> Optional[Dict[str, Any]]:
+        if self.mic is None or self._mic_seen is None:
+            return None
+        age = max(0.0, self._clock() - self._mic_seen)
+        view = {k: v for k, v in self.mic.items() if k != "detail"}
+        view["age_s"] = round(age, 1)
+        view["online"] = age <= MIC_ONLINE_SECONDS and self.mic.get("state") != "stopped"
+        return view
+
+    @staticmethod
+    def _view(command: Dict[str, Any]) -> Dict[str, Any]:
+        return {k: command.get(k) for k in ("id", "action", "status", "payload", "created_at", "updated_at",
+                                            "started_at", "finished_at", "error_message")}
+
+    def status(self, batch: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        with self._lock:
+            active = next((c for c in reversed(self.commands)
+                           if c["action"] == "START" and c["status"] in ("PENDING", "RUNNING")), None)
+            stop = next((c for c in reversed(self.commands)
+                         if c["action"] == "STOP" and c["status"] in ("PENDING", "RUNNING")), None)
+            recent = [{k: c.get(k) for k in ("id", "action", "status", "created_at", "updated_at", "error_message")}
+                      for c in reversed(self.commands[-5:])]
+            return {
+                "mode": "mic_local",
+                "pin_required": bool(self.pin),
+                "mic_online_seconds": MIC_ONLINE_SECONDS,
+                "server_time": now_iso(),
+                "mic": self._mic_view(),
+                "active": self._view(active) if active else None,
+                "stop": {k: stop.get(k) for k in ("id", "status", "created_at", "updated_at", "error_message")}
+                if stop else None,
+                "recent": recent,
+                "batch": batch,
+                "running": active is not None,
+            }
+
+    def send(self, data: Any, pin: Optional[str] = None) -> Tuple[int, Dict[str, Any]]:
+        command = normalize_command(data)
+        if command is None:
+            return 400, {"ok": False, "error": "invalid", "message": "명령 형식이 올바르지 않습니다."}
+        if self.pin and str(pin if pin is not None else (data or {}).get("pin", "")) != self.pin:
+            return 401, {"ok": False, "error": "pin", "message": "운영 PIN 이 필요합니다."}
+        with self._lock:
+            if command["action"] == "START":
+                mic = self._mic_view()
+                if not (mic and mic["online"]):
+                    return 503, {"ok": False, "error": "mic_offline", "mic": mic,
+                                 "message": "MIC 에이전트가 응답하지 않습니다. 프로그램을 다시 켜 주세요."}
+                busy = next((c for c in self.commands
+                             if c["action"] == "START" and c["status"] in ("PENDING", "RUNNING")), None)
+                if busy is not None:
+                    return 409, {"ok": False, "error": "conflict", "active": self._view(busy),
+                                 "message": "지금 교반이 진행 중입니다. 끝나거나 정지한 뒤에 시작할 수 있습니다."}
+            self._seq += 1
+            row = {"id": self._seq, "action": command["action"], "payload": command["payload"],
+                   "status": "PENDING", "created_at": now_iso(), "updated_at": now_iso(),
+                   "started_at": None, "finished_at": None, "error_message": None}
+            self.commands.append(row)
+            del self.commands[:-50]
+        return 202, {"ok": True,
+                     "command": {"id": row["id"], "action": row["action"], "status": "PENDING",
+                                 "created_at": row["created_at"]},
+                     "message": "시작 명령을 보냈습니다." if command["action"] == "START" else "정지 명령을 보냈습니다."}
+
+
+# --------------------------------------------------------------------------- #
+# SQLite 읽기 — webapp/store.mjs 와 같은 응답 모양
+# --------------------------------------------------------------------------- #
+DISPLAY_CHANNELS = ("rpm", "conductivity", "turbidity_top", "turbidity_bottom")
+STAT_CHANNELS = ("rpm", "conductivity", "turbidity_top", "turbidity_bottom", "temp_c", "power_w")
+READING_CHANNELS = ("rpm", "conductivity", "turbidity_top", "turbidity_bottom", "rotation_counter",
+                    "temp_c", "power_w")
+LABELS = {
+    "run_started": "수집 시작", "batch_started": "교반 시작", "warning": "경고", "overrun": "수집 주기 초과",
+    "COUNTER_RESET": "회전 카운터 초기화", "counter_gap": "회전 카운터 데이터 누락",
+    "hold_reset": "유지시간 초기화", "candidate": "교반 완료 후보", "stop_blocked": "정지 요청 차단",
+    "stop_requested": "MIC 정지 요청 기록", "modbus_response": "정지 요청 응답 기록",
+    "stop_confirmed": "정지 확인", "stop_unconfirmed": "정지 미확인", "stop_observed": "정지 관측",
+    "run_finished": "수집 종료", "error": "수집 오류", "speed_change": "속도 변경",
+}
+BATCH_COLUMNS = "batch_id, material, mode, scenario, created_at_utc, finished_at_utc, final_status"
+
+
+def _iso(text: Any) -> Optional[str]:
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _event_detail(event_type: str, detail_json: Optional[str]) -> str:
+    try:
+        detail = json.loads(detail_json or "{}") or {}
+    except ValueError:
+        detail = {}
+    if event_type == "candidate":
+        return "검증된 판정 기준을 충족했습니다." if detail.get("verified") is True else "미검증 판정입니다."
+    if event_type == "stop_confirmed":
+        return "회전수로 정지를 확인했습니다." if detail.get("method") == "rpm" else "MIC에서 정지를 확인했습니다."
+    if event_type in ("stop_requested", "stop_unconfirmed"):
+        reason = {"mix_complete": "다 섞임 판정", "max_run_time": "최대 운전 시간", "sensor_stale": "센서 기록 끊김",
+                  "pwm_stop_failed": "모터 정지 응답 없음"}.get(detail.get("reason"), "")
+        return reason
+    return ""
+
+
+class LocalStore:
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    def _connect(self) -> Optional[sqlite3.Connection]:
+        if not os.path.exists(self.path):
+            return None
+        con = sqlite3.connect("file:{}?mode=ro".format(Path(self.path).as_posix()), uri=True, timeout=1.5)
+        con.row_factory = sqlite3.Row
+        return con
+
+    @staticmethod
+    def _base(row: sqlite3.Row) -> Dict[str, Any]:
+        return {"id": row["batch_id"], "material": row["material"], "mode": row["mode"],
+                "scenario": row["scenario"], "created_at": row["created_at_utc"], "final_status": row["final_status"]}
+
+    def _run(self, con: sqlite3.Connection, batch: sqlite3.Row) -> Dict[str, Any]:
+        bid = batch["batch_id"]
+        marks = ",".join("'{}'".format(c) for c in READING_CHANNELS)
+        readings = con.execute(
+            "SELECT channel, collected_at_utc, elapsed_s, value, unit, status FROM readings "
+            "WHERE batch_id = ? AND channel IN ({}) ORDER BY elapsed_s, id".format(marks), (bid,)).fetchall()
+        events = con.execute("SELECT event_type, at_utc, elapsed_s, detail_json FROM events WHERE batch_id = ? "
+                             "ORDER BY id", (bid,)).fetchall()
+        decision = con.execute("SELECT elapsed_s, state, rpm, hold_s, verified, reasons_json FROM decision_log "
+                               "WHERE batch_id = ? ORDER BY seq DESC, id DESC LIMIT 1", (bid,)).fetchone()
+        entries = con.execute("SELECT id, kind, position, metric, value, unit, passed, measured_at_utc, note "
+                              "FROM manual_entries WHERE batch_id = ? ORDER BY id DESC LIMIT 100", (bid,)).fetchall()
+        samples = []  # type: List[Dict[str, Any]]
+        latest = {}  # type: Dict[str, Any]
+        units = {}  # type: Dict[str, str]
+        last_at = None  # type: Optional[str]
+        for r in readings:
+            value = r["value"] if r["status"] == "OK" and r["value"] is not None else None
+            at = _iso(r["collected_at_utc"])
+            latest[r["channel"]] = {"value": value, "status": r["status"], "collected_at_utc": at}
+            units[r["channel"]] = r["unit"] or units.get(r["channel"], "")
+            if r["channel"] not in DISPLAY_CHANNELS:
+                continue
+            samples.append({"elapsed_s": r["elapsed_s"], r["channel"]: value})
+            if at and (last_at is None or at > last_at):
+                last_at = at
+        if "turbidity_bottom" not in latest and "turbidity_top" in latest:
+            latest["turbidity_bottom"] = dict(latest["turbidity_top"], alias_of="turbidity_top")
+            units["turbidity_bottom"] = units.get("turbidity_top", "")
+        last_event = max([e["elapsed_s"] or 0 for e in events] or [0])
+        elapsed = max(0.0, (decision["elapsed_s"] if decision else 0) or 0,
+                      samples[-1]["elapsed_s"] if samples else 0, last_event)
+        run = self._base(batch)
+        run.update({
+            "elapsed_s": elapsed,
+            "duration_s": elapsed,
+            "current_decision": dict(decision) if decision else None,
+            "metrics": [k for k in STAT_CHANNELS if k in latest],
+            "latest": latest,
+            "units": units,
+            "sim": None,
+            "last_reading_at": last_at,
+            "samples": samples,
+            "events": [{"code": e["event_type"], "elapsed_s": e["elapsed_s"],
+                        "title": LABELS.get(e["event_type"], e["event_type"]),
+                        "detail": _event_detail(e["event_type"], e["detail_json"])} for e in events],
+            "entries": [dict(e, source="MIC") for e in entries],
+        })
+        return run
+
+    def snapshot(self) -> Dict[str, Any]:
+        con = self._connect()
+        if con is None:
+            return {"mode": "sqlite", "received_at": None, "manual_enabled": False, "live": None, "recordings": []}
+        try:
+            batches = con.execute("SELECT {} FROM batches ORDER BY created_at_utc DESC, batch_id DESC LIMIT 9"
+                                  .format(BATCH_COLUMNS)).fetchall()
+            live = self._run(con, batches[0]) if batches else None
+            return {"mode": "sqlite", "received_at": live["last_reading_at"] if live else None,
+                    "manual_enabled": False, "live": live,
+                    "recordings": [self._base(b) for b in batches if b["finished_at_utc"] is not None][:8]}
+        except sqlite3.Error:
+            return {"mode": "sqlite", "received_at": None, "manual_enabled": False, "live": None, "recordings": []}
+        finally:
+            con.close()
+
+    def batch(self, batch_id: str) -> Optional[Dict[str, Any]]:
+        con = self._connect()
+        if con is None:
+            return None
+        try:
+            row = con.execute("SELECT {} FROM batches WHERE batch_id = ?".format(BATCH_COLUMNS),
+                              (batch_id,)).fetchone()
+            return self._run(con, row) if row else None
+        except sqlite3.Error:
+            return None
+        finally:
+            con.close()
+
+    def latest_batch(self) -> Optional[Dict[str, Any]]:
+        con = self._connect()
+        if con is None:
+            return None
+        try:
+            b = con.execute("SELECT {} FROM batches ORDER BY created_at_utc DESC, batch_id DESC LIMIT 1"
+                            .format(BATCH_COLUMNS)).fetchone()
+            return {"id": b["batch_id"], "material": b["material"], "mode": b["mode"], "status": b["final_status"],
+                    "created_at": b["created_at_utc"], "finished_at": b["finished_at_utc"]} if b else None
+        except sqlite3.Error:
+            return None
+        finally:
+            con.close()
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+def make_handler(queue: LocalQueue, store: LocalStore) -> type:
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "InduCTRL-local"
+
+        def log_message(self, fmt: str, *args: Any) -> None:  # 조용히
+            LOGGER.debug("%s " + fmt, self.address_string(), *args)
+
+        def _json(self, status: int, body: Any) -> None:
+            data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        def _body(self) -> Any:
+            if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
+                return None
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > 4096:
+                return None
+            try:
+                return json.loads(self.rfile.read(length).decode("utf-8"))
+            except ValueError:
+                return None
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self.do_GET()
+
+        def do_GET(self) -> None:  # noqa: N802
+            url = urlparse(self.path)
+            route = url.path
+            if route in ("/api/snapshot", "/api/live"):
+                snap = store.snapshot()
+                snap.update(sim_enabled=False, sim_running=False, sim_config=None, sim_batch=None,
+                            control_enabled=True, pin_required=bool(queue.pin))
+                self._json(200, snap)
+            elif route == "/api/batch":
+                bid = (parse_qs(url.query).get("id") or [""])[0]
+                batch = store.batch(bid) if bid and len(bid) <= 250 else None
+                self._json(200 if batch else 404, batch)
+            elif route == "/api/command/status":
+                self._json(200, queue.status(store.latest_batch()))
+            elif route == "/api/sim/status":
+                self._json(200, {"enabled": False, "running": False, "batch": None})
+            elif route in STATIC:
+                name, ctype = STATIC[route]
+                try:
+                    data = (PUBLIC / name).read_bytes()
+                except OSError:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+            else:
+                self.send_error(404)
+
+        def do_POST(self) -> None:  # noqa: N802
+            route = urlparse(self.path).path
+            if route == "/api/command":
+                body = self._body()
+                if body is None:
+                    self._json(400, {"ok": False, "error": "invalid", "message": "JSON 본문이 필요합니다."})
+                    return
+                status, result = queue.send(body, pin=self.headers.get("x-exhibition-pin"))
+                self._json(status, result)
+            elif route in ("/api/sim/start", "/api/sim/stop"):
+                # 비교 시뮬레이터는 브라우저 엔진(engine.js)으로 돌립니다.
+                self._json(503, {"ok": False, "error": "sim_disabled"})
+            else:
+                self.send_error(405)
+
+    return Handler
+
+
+# --------------------------------------------------------------------------- #
+# 실행
+# --------------------------------------------------------------------------- #
+def lan_addresses() -> List[str]:
+    import socket
+    found = []  # type: List[str]
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127.") and ip not in found:
+                found.append(ip)
+    except OSError:
+        pass
+    return found
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--config", required=True, help="inductrl_stirctl/config.site.json")
+    p.add_argument("--db", default=str(Path.home() / "stir" / "data.sqlite3"), help="기록 SQLite 경로")
+    p.add_argument("--port", type=int, default=8080, help="웹 포트 (기본 8080)")
+    p.add_argument("--motor-do", action="store_true", help="ADAM 디지털 출력(motor_do.coil_address)으로 모터 켜기/끄기")
+    p.add_argument("--pwm-port", default=None, help="우노 PWM 포트(속도 조절, --motor-do 대신)")
+    p.add_argument("--temp-port", default=None, help="ESP32 온도 포트 (기본: config temperature.port)")
+    p.add_argument("--pin", default=os.environ.get("EXHIBITION_PIN", ""), help="웹 시작/정지 PIN (선택)")
+    p.add_argument("--source", default=os.environ.get("MIC_SOURCE_ID") or DEFAULT_SOURCE_ID)
+    p.add_argument("--with-upload", action="store_true", help="인터넷이 있을 때 Neon 업로드도 함께(NEON_UPLOAD_URL 필요)")
+    p.add_argument("--upload-state", default=str(Path.home() / "stir" / "upload-checkpoint.json"))
+    p.add_argument("--verbose", action="store_true")
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    stirctl_dir = HERE.parent.parent / "inductrl_stirctl"
+    config = str(Path(args.config).resolve())
+    Path(args.db).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+    db = str(Path(args.db).expanduser().resolve())
+
+    from autoctl import AdamDoDriver, AutoControl, BatchDb, TempReader, control_settings
+    pwm = PwmDriver(stirctl_dir=str(stirctl_dir), config=config, port=args.pwm_port)  # type: Any
+    cfg = pwm._config()
+    if not cfg:
+        LOGGER.error("설정 파일을 읽지 못했습니다: %s", config)
+        return 2
+    if args.motor_do:
+        try:
+            pwm = AdamDoDriver.from_config(cfg, stirctl_dir=str(stirctl_dir), log=LOGGER.info)
+        except (ValueError, KeyError) as error:
+            LOGGER.error("ADAM 모터 설정 오류: %s", error)
+            return 2
+    elif not args.pwm_port:
+        LOGGER.error("모터 연결 방식을 골라 주세요: --motor-do (ADAM DO) 또는 --pwm-port /dev/ttyACM0 (우노)")
+        return 2
+
+    temp_block = cfg.get("temperature") if isinstance(cfg.get("temperature"), dict) else {}
+    temp_port = args.temp_port or temp_block.get("port")
+    temp = TempReader(temp_port, int(temp_block.get("baud") or 115200), log=LOGGER.info).start() if temp_port else None
+
+    queue = LocalQueue(source=args.source, pin=args.pin)
+    store = LocalStore(db)
+    runner = StirRunner(python=sys.executable, cwd=str(stirctl_dir), db=db, mode="observe", config=config)
+    control = AutoControl(pwm=pwm, db=BatchDb(db), settings=control_settings(cfg), temp=temp, log=LOGGER.info)
+    agent = Agent(queue=queue, runner=runner, pwm=pwm, source=args.source, mode="observe", db_path=db,
+                  control=control)
+    uploader = None
+    if args.with_upload:
+        Path(args.upload_state).parent.mkdir(parents=True, exist_ok=True)
+        uploader = UploaderChild(python=sys.executable, script=HERE / "upload.py", db=db,
+                                 state=Path(args.upload_state))
+
+    server = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(queue, store))
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, name="web", daemon=True).start()
+    LOGGER.info("웹 화면: http://localhost:%d", args.port)
+    for ip in lan_addresses():
+        LOGGER.info("같은 와이파이의 폰: http://%s:%d", ip, args.port)
+
+    def on_term(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    import signal
+    signal.signal(signal.SIGTERM, on_term)
+    try:
+        agent.start()
+        while not agent.stopping:
+            if uploader is not None:
+                uploader.ensure()
+            try:
+                agent.tick()
+            except Exception as error:
+                agent.last_error = "{}: {}".format(type(error).__name__, error)
+                LOGGER.warning("주기 오류: %s", agent.last_error)
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        LOGGER.info("Ctrl+C — 모터를 끄고 종료합니다.")
+    finally:
+        agent.shutdown()
+        if uploader is not None:
+            uploader.close()
+        if temp is not None:
+            temp.close()
+        server.shutdown()
+        LOGGER.info("종료")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

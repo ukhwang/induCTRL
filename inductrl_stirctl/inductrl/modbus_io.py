@@ -21,8 +21,10 @@ def create_tcp_client(host: str, port: int, timeout_s: float) -> Any:
     """읽기용 pymodbus 클라이언트. 요청 1건당 timeout_s 가 상한이 되도록 재시도를 끕니다."""
     try:
         from pymodbus.client import ModbusTcpClient
-    except ImportError as exc:
-        raise RuntimeError("pymodbus==3.6.9 를 설치하세요 (pip install -r requirements.txt)") from exc
+    except ImportError:
+        # 인터넷이 없어 pymodbus 를 못 깐 MIC: 표준 라이브러리 클라이언트로 대신합니다.
+        from .mbtcp import SimpleModbusTcpClient
+        return SimpleModbusTcpClient(host, int(port), float(timeout_s))
     return ModbusTcpClient(host, port=int(port), timeout=float(timeout_s), retries=0,
                            retry_on_empty=False, retry_on_invalid=False, reconnect_delay=0)
 

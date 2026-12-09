@@ -253,6 +253,49 @@ def parse_temp_line(line: str) -> Optional[float]:
     return value
 
 
+class StdlibSerial:
+    """pyserial 이 없는 리눅스(MIC)용: termios 로 포트를 열어 줄 단위로 읽습니다."""
+
+    def __init__(self, port: str, baud: int = 115200) -> None:
+        import os
+        import termios
+        speed = getattr(termios, "B{}".format(int(baud)), None)
+        if speed is None:
+            raise ValueError("지원하지 않는 속도: {}".format(baud))
+        self._os = os
+        self.fd = os.open(port, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        attrs = termios.tcgetattr(self.fd)
+        attrs[0] = 0                                   # iflag
+        attrs[1] = 0                                   # oflag
+        attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+        attrs[3] = 0                                   # lflag: raw
+        attrs[4] = attrs[5] = speed
+        termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+        self._buf = b""
+
+    def readline(self, timeout_s: float = 1.0) -> bytes:
+        import select
+        deadline = time.monotonic() + timeout_s
+        while b"\n" not in self._buf:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return b""
+            ready, _, _ = select.select([self.fd], [], [], left)
+            if ready:
+                chunk = self._os.read(self.fd, 256)
+                if not chunk:
+                    raise OSError("포트가 닫혔습니다")
+                self._buf += chunk
+        line, _, self._buf = self._buf.partition(b"\n")
+        return line + b"\n"
+
+    def close(self) -> None:
+        try:
+            self._os.close(self.fd)
+        except OSError:
+            pass
+
+
 class TempReader:
     """별도 스레드에서 ESP32 줄을 읽어 마지막 값만 보관합니다. 실패해도 교반은 계속합니다."""
 
@@ -270,8 +313,11 @@ class TempReader:
     def _serial(self) -> Any:
         if self._open is not None:
             return self._open()
-        import serial  # pyserial
-        return serial.Serial(self.port, self.baud, timeout=1.0)
+        try:
+            import serial  # pyserial (있으면 사용)
+            return serial.Serial(self.port, self.baud, timeout=1.0)
+        except ImportError:
+            return StdlibSerial(self.port, self.baud)
 
     def feed(self, line: str) -> None:
         value = parse_temp_line(line)
@@ -287,16 +333,21 @@ class TempReader:
         return item
 
     def _loop(self) -> None:
+        last_error = None
         while not self._stop.is_set():
             try:
                 handle = self._serial()
                 self._log("온도 포트 연결됨: {}".format(self.port))
+                last_error = None
                 while not self._stop.is_set():
                     raw = handle.readline()
                     if raw:
                         self.feed(raw.decode("ascii", "replace"))
             except Exception as error:
-                self._log("온도 포트 오류(5초 뒤 재시도): {}: {}".format(type(error).__name__, error))
+                text = "{}: {}".format(type(error).__name__, error)
+                if text != last_error:           # 같은 오류는 한 번만 알립니다
+                    self._log("온도 포트 오류(5초마다 다시 시도): " + text)
+                    last_error = text
                 self._stop.wait(5.0)
 
     def start(self) -> "TempReader":
