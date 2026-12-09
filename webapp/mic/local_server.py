@@ -32,6 +32,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from agent import Agent, PwmDriver, StirRunner, UploaderChild  # noqa: E402
+import results  # noqa: E402
 
 LOGGER = logging.getLogger("stir-local")
 PUBLIC = HERE.parent / "public"
@@ -90,8 +91,12 @@ def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
     rpm = _number(data.get("target_rpm_pct", data.get("targetRpmPct", 60)), 10, 100)
     if water is None or solute is None or rpm is None:
         return None
-    return {"action": "START", "payload": {"material": material, "water_l": water, "solute_g": solute,
-                                           "control_mode": control, "target_rpm_pct": int(round(rpm))}}
+    label = str(data.get("label") or "").strip()[:40]
+    payload = {"material": material, "water_l": water, "solute_g": solute,
+               "control_mode": control, "target_rpm_pct": int(round(rpm))}
+    if label:
+        payload["label"] = label
+    return {"action": "START", "payload": payload}
 
 
 class LocalQueue:
@@ -398,7 +403,26 @@ class NoMotor:
 # --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
-def make_handler(queue: LocalQueue, store: LocalStore) -> type:
+NAV_LINK = '<a href="/results">실험 결과</a>\n        <span class="nav-ink"'
+
+
+class ResultsContext:
+    """/results 화면이 쓰는 경로들."""
+
+    def __init__(self, db_path: str, config_path: str, stirctl_dir: str, demo: bool = False) -> None:
+        self.db_path = db_path
+        self.config_path = config_path
+        self.validator = results.stirctl_validator(stirctl_dir)
+        self.demo = demo
+
+    def settings(self) -> Dict[str, Any]:
+        try:
+            return results.current_settings(self.config_path)
+        except (OSError, ValueError):
+            return {}
+
+
+def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsContext] = None) -> type:
     class Handler(BaseHTTPRequestHandler):
         server_version = "InduCTRL-local"
 
@@ -414,6 +438,22 @@ def make_handler(queue: LocalQueue, store: LocalStore) -> type:
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(data)
+
+        def _send(self, status: int, data: bytes, ctype: str, extra: Optional[Dict[str, str]] = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            for key, value in (extra or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        def _results_page(self, message: str = "", ok: bool = True) -> None:
+            assert ctx is not None
+            page = results.render_page(results.list_runs(ctx.db_path), ctx.settings(), message, ok)
+            self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
 
         def _body(self) -> Any:
             if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
@@ -443,6 +483,20 @@ def make_handler(queue: LocalQueue, store: LocalStore) -> type:
                 self._json(200 if batch else 404, batch)
             elif route == "/api/command/status":
                 self._json(200, queue.status(store.latest_batch()))
+            elif route == "/results" and ctx is not None:
+                self._results_page()
+            elif route == "/api/results" and ctx is not None:
+                runs = results.list_runs(ctx.db_path)
+                self._json(200, {"runs": runs, "compare": results.compare(runs), "settings": ctx.settings()})
+            elif route == "/api/csv" and ctx is not None:
+                bid = (parse_qs(url.query).get("id") or [""])[0]
+                text = results.batch_csv(ctx.db_path, bid) if bid and len(bid) <= 250 else None
+                if text is None:
+                    self._json(404, {"ok": False, "error": "not_found"})
+                    return
+                safe = "".join(ch for ch in bid if ch.isalnum() or ch in "-_")[:80] or "batch"
+                self._send(200, text.encode("utf-8"), "text/csv; charset=utf-8",
+                           {"Content-Disposition": 'attachment; filename="{}.csv"'.format(safe)})
             elif route == "/api/sim/status":
                 self._json(200, {"enabled": False, "running": False, "batch": None})
             elif route in STATIC:
@@ -452,6 +506,8 @@ def make_handler(queue: LocalQueue, store: LocalStore) -> type:
                 except OSError:
                     self.send_error(404)
                     return
+                if route == "/" and ctx is not None:   # 위 메뉴에 '실험 결과' 링크
+                    data = data.decode("utf-8").replace('<span class="nav-ink"', NAV_LINK, 1).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Cache-Control", "no-cache")
@@ -471,6 +527,30 @@ def make_handler(queue: LocalQueue, store: LocalStore) -> type:
                     return
                 status, result = queue.send(body, pin=self.headers.get("x-exhibition-pin"))
                 self._json(status, result)
+            elif route == "/api/settings" and ctx is not None:
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0 or length > 4096:
+                    self._json(400, {"ok": False, "message": "본문이 비었거나 너무 깁니다."})
+                    return
+                raw = self.rfile.read(length).decode("utf-8", "replace")
+                is_json = ctype.startswith("application/json")
+                try:
+                    form = json.loads(raw) if is_json else {k: v[0] for k, v in parse_qs(raw).items()}
+                except ValueError:
+                    form = None
+                if not isinstance(form, dict):
+                    self._json(400, {"ok": False, "message": "형식이 잘못됐습니다."})
+                    return
+                try:
+                    ok, message = results.save_settings(ctx.config_path, form, ctx.validator)
+                except (OSError, ValueError) as error:
+                    ok, message = False, "저장 실패: {}".format(error)
+                LOGGER.info("설정 변경: %s", message)
+                if is_json:
+                    self._json(200 if ok else 400, {"ok": ok, "message": message, "settings": ctx.settings()})
+                else:
+                    self._results_page(message, ok)
             elif route in ("/api/sim/start", "/api/sim/stop"):
                 # 비교 시뮬레이터는 브라우저 엔진(engine.js)으로 돌립니다.
                 self._json(503, {"ok": False, "error": "sim_disabled"})
@@ -509,8 +589,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--source", default=os.environ.get("MIC_SOURCE_ID") or DEFAULT_SOURCE_ID)
     p.add_argument("--with-upload", action="store_true", help="인터넷이 있을 때 Neon 업로드도 함께(NEON_UPLOAD_URL 필요)")
     p.add_argument("--upload-state", default=str(Path.home() / "stir" / "upload-checkpoint.json"))
+    p.add_argument("--demo", action="store_true", help="리허설: 가짜 ADAM·가짜 온도로 전체 흐름 연습(하드웨어 필요 없음)")
+    p.add_argument("--demo-port", type=int, default=5020, help="가짜 ADAM 포트 (기본 5020)")
     p.add_argument("--verbose", action="store_true")
     return p
+
+
+def prepare_demo(config: str, folder: Path, port: int) -> str:
+    """진짜 설정을 복사해 ADAM 주소만 가짜(127.0.0.1)로 바꾼 demo 설정을 만듭니다(있으면 그대로 씀)."""
+    path = folder / "demo-config.json"
+    if not path.exists():
+        with open(config, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        cfg["host"] = "127.0.0.1"
+        cfg["port"] = port
+        cfg.setdefault("motor_do", {})
+        if cfg["motor_do"].get("coil_address") is None:
+            cfg["motor_do"]["coil_address"] = 0
+        cfg.setdefault("temperature", {})["port"] = "demo"
+        cfg["_demo_note"] = "리허설용 복사본. 진짜 설정은 inductrl_stirctl/config.site.json"
+        with open(str(path), "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, ensure_ascii=False, indent=2)
+    else:
+        with open(str(path), encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        if cfg.get("port") != port:
+            cfg["port"] = port
+            with open(str(path), "w", encoding="utf-8") as fh:
+                json.dump(cfg, fh, ensure_ascii=False, indent=2)
+    return str(path)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -519,8 +626,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                         format="%(asctime)s %(levelname)s %(message)s")
     stirctl_dir = HERE.parent.parent / "inductrl_stirctl"
     config = str(Path(args.config).resolve())
+    if args.demo and args.db == str(Path.home() / "stir" / "data.sqlite3"):
+        args.db = str(Path.home() / "stir" / "demo.sqlite3")      # 연습 기록은 따로
     Path(args.db).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
     db = str(Path(args.db).expanduser().resolve())
+    demo_server = None
+    if args.demo:
+        import fake_adam
+        try:
+            _plant, demo_server = fake_adam.start_background("127.0.0.1", args.demo_port)
+        except OSError as error:
+            LOGGER.error("가짜 ADAM 을 %d 포트에 못 띄웠습니다(이미 켜져 있나요?): %s", args.demo_port, error)
+            return 2
+        config = prepare_demo(config, Path(db).parent, args.demo_port)
+        args.motor_do, args.no_motor, args.pwm_port = True, False, None
+        LOGGER.info("리허설 모드: 가짜 ADAM 127.0.0.1:%d, 기록 %s", args.demo_port, db)
 
     from autoctl import AdamDoDriver, AutoControl, BatchDb, TempReader, control_settings
     pwm = PwmDriver(stirctl_dir=str(stirctl_dir), config=config, port=args.pwm_port)  # type: Any
@@ -543,13 +663,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     temp_block = cfg.get("temperature") if isinstance(cfg.get("temperature"), dict) else {}
-    temp_port = args.temp_port or temp_block.get("port")
-    temp = TempReader(temp_port, int(temp_block.get("baud") or 115200), log=LOGGER.info).start() if temp_port else None
+    temp_port = args.temp_port or temp_block.get("port") or "auto"
+    temp = None  # type: Any
+    if args.demo:
+        import fake_adam
+        temp = fake_adam.FakeTemp()
+    elif str(temp_port).lower() not in ("off", "none", "no"):
+        temp = TempReader(temp_port, int(temp_block.get("baud") or 115200), log=LOGGER.info).start()
 
     queue = LocalQueue(source=args.source, pin=args.pin)
     store = LocalStore(db)
     runner = StirRunner(python=sys.executable, cwd=str(stirctl_dir), db=db, mode="observe", config=config)
-    control = AutoControl(pwm=pwm, db=BatchDb(db), settings=control_settings(cfg), temp=temp, log=LOGGER.info)
+    def load_settings() -> Dict[str, Any]:
+        with open(config, encoding="utf-8") as fh:
+            return control_settings(json.load(fh))
+
+    control = AutoControl(pwm=pwm, db=BatchDb(db), settings=control_settings(cfg), temp=temp, log=LOGGER.info,
+                          settings_loader=load_settings)
     agent = Agent(queue=queue, runner=runner, pwm=pwm, source=args.source, mode="observe", db_path=db,
                   control=control)
     uploader = None
@@ -558,10 +688,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         uploader = UploaderChild(python=sys.executable, script=HERE / "upload.py", db=db,
                                  state=Path(args.upload_state))
 
-    server = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(queue, store))
+    server = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(queue, store, ResultsContext(db, config, str(stirctl_dir), demo=args.demo)))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, name="web", daemon=True).start()
-    LOGGER.info("웹 화면: http://localhost:%d", args.port)
+    LOGGER.info("웹 화면: http://localhost:%d   (실험 결과: http://localhost:%d/results)", args.port, args.port)
     for ip in lan_addresses():
         LOGGER.info("같은 와이파이의 폰: http://%s:%d", ip, args.port)
 
@@ -570,6 +700,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     import signal
     signal.signal(signal.SIGTERM, on_term)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, on_term)   # 터미널 창을 닫아도 모터를 끄고 종료
     try:
         agent.start()
         while not agent.stopping:
@@ -582,7 +714,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 LOGGER.warning("주기 오류: %s", agent.last_error)
             time.sleep(1.0)
     except KeyboardInterrupt:
-        LOGGER.info("Ctrl+C — 모터를 끄고 종료합니다.")
+        LOGGER.info("종료 신호(Ctrl+C 또는 창 닫힘) — 모터를 끄고 종료합니다.")
     finally:
         agent.shutdown()
         if uploader is not None:
@@ -590,7 +722,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         if temp is not None:
             temp.close()
         server.shutdown()
-        LOGGER.info("종료")
+        if demo_server is not None:
+            demo_server.shutdown()
+        LOGGER.info("종료 (모터 꺼짐)")
     return 0
 
 

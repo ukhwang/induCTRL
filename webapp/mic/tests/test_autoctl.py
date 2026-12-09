@@ -138,7 +138,49 @@ class AutoControlTests(unittest.TestCase):
         self.assertEqual(pwm.stops, 0)
         advance(agent, clock, db, 210)
         self.assertEqual(pwm.stops, 1)
-        self.assertEqual(queue.finished[-1]["result"]["auto_stop"]["reason"], "max_run_time")
+        self.assertEqual(queue.finished[-1]["result"]["auto_stop"]["reason"], "fixed_time")
+
+    def test_fixed_stops_at_fixed_seconds_and_writes_summary(self):
+        agent, clock, db, pwm, queue, _ = build("fixed")
+        db.candidate = {"verified": True}             # 다 섞여도 FIXED 는 시간까지 돎
+        advance(agent, clock, db, 118)
+        self.assertEqual(pwm.stops, 0)
+        advance(agent, clock, db, 12)
+        self.assertEqual(pwm.stops, 1)
+        summary = [d for e, d in db.events if e == "run_summary"]
+        self.assertEqual(len(summary), 1)
+        self.assertEqual(summary[0]["control_mode"], "fixed")
+        self.assertEqual(summary[0]["stop_reason"], "fixed_time")
+        self.assertAlmostEqual(summary[0]["on_s"], 120, delta=1.5)
+        self.assertAlmostEqual(summary[0]["energy_wh"], 24.0 * summary[0]["on_s"] / 3600, places=3)
+        self.assertIsNotNone(summary[0]["decided_at_s"])
+
+    def test_rule_summary_records_decision_time(self):
+        agent, clock, db, pwm, queue, _ = build("rule")
+        advance(agent, clock, db, 40)
+        db.candidate = {"verified": True}
+        advance(agent, clock, db, 10)
+        summary = [d for e, d in db.events if e == "run_summary"]
+        self.assertEqual(len(summary), 1)
+        self.assertEqual(summary[0]["stop_reason"], "mix_complete")
+        self.assertLess(summary[0]["on_s"], 45)
+
+    def test_web_stop_still_writes_summary(self):
+        agent, clock, db, pwm, queue, _ = build("rule")
+        advance(agent, clock, db, 20)
+        queue.commands.append({"id": 8, "action": "STOP", "payload": {}})
+        advance(agent, clock, db, 2)
+        summary = [d for e, d in db.events if e == "run_summary"]
+        self.assertEqual(len(summary), 1)
+        self.assertEqual(summary[0]["stop_reason"], "manual_or_exit")
+
+    def test_settings_loader_applies_from_next_batch(self):
+        clock = Clock()
+        loaded = dict(SETTINGS, fixed_seconds=7)
+        control = AutoControl(pwm=Pwm(), db=FakeDb(), settings=SETTINGS, clock=clock, log=lambda _m: None,
+                              settings_loader=lambda: loaded)
+        control.begin("b1", {"control_mode": "fixed", "material": "saltwater"})
+        self.assertEqual(control.s["fixed_seconds"], 7)
 
     def test_sensor_stale_stops_motor(self):
         agent, clock, db, pwm, queue, _ = build("rule")

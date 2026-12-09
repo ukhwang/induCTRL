@@ -469,6 +469,11 @@ class Agent:
         self._stopping = True
         self.pwm.stop()
         self.runner.stop()
+        if self.active_command is not None:
+            try:   # 실행 중에 꺼져도 배치 요약(켜진 시간·에너지)은 남깁니다.
+                self._finish_active({"code": None, "signal": "SHUTDOWN", "stopped": True}, motor_stopped=True)
+            except Exception as error:
+                self._log("종료 중 배치 정리 실패: {}".format(error))
         self.state = "stopped"
         try:
             self.queue.cancel_pending_starts(reason)
@@ -570,6 +575,12 @@ class Agent:
         self.batch_id = None
         auto = exit_info.get("auto")
         if self.control is not None and self.control.active:
+            if not self.control.stop_sent:
+                self.control.stopped_at = self.control._clock()   # 웹 정지·종료 시각 = 꺼진 시각
+            try:
+                self.control.write_summary()
+            except Exception as error:
+                self._log("배치 요약 기록 실패: {}".format(error))
             status_after = self.control.final_status()
             if status_after and batch_id:
                 self.control.db.set_final_status(batch_id, status_after)  # stirctl 종료 뒤 덮어씀

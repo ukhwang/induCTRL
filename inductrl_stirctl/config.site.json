@@ -138,11 +138,14 @@
     "max_run_seconds": 600,
     "stale_decision_s": 15,
     "after_stop_record_s": 5,
-    "stop_on_unverified": true
+    "stop_on_unverified": true,
+    "fixed_seconds": 120,
+    "motor_rated_w": 24,
+    "_note_energy": "전력 센서가 없어서 에너지 = motor_rated_w(모터 정격 W) × 켜진 시간. 모터 라벨의 W 값으로 바꾸세요. fixed_seconds = FIXED(고정 시간) 모드에서 돌리는 초."
   },
   "temperature": {
-    "port": "/dev/ttyUSB0",
+    "port": "auto",
     "baud": 115200,
-    "_note": "ESP32(DS18B20) USB 포트. ls /dev/ttyUSB* /dev/ttyACM* 로 확인"
+    "_note": "auto = /dev/ttyUSB*, /dev/ttyACM* 중 'TEMP' 를 보내는 포트를 자동으로 찾음"
   }
 }

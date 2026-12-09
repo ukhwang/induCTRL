@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 DEFAULT_CONTROL = {
+    "fixed_seconds": 120.0,     # fixed: 이 시간 동안 돌리고 정지(비교 기준)
+    "motor_rated_w": 24.0,      # 전력 센서가 없어 에너지 = 정격 전력 × 켜진 시간 으로 추정
     "high_pct": 90,             # ai: 처음 빠르게
     "cruise_pct": 50,           # ai: Njs 근처로 감속
     "boost_seconds": 20.0,      # ai: 빠르게 도는 최대 시간
@@ -39,6 +41,7 @@ EV_STOP_REQUESTED = "stop_requested"
 EV_STOP_CONFIRMED = "stop_confirmed"
 EV_STOP_UNCONFIRMED = "stop_unconfirmed"
 EV_SPEED_CHANGE = "speed_change"
+EV_RUN_SUMMARY = "run_summary"
 FS_AUTO_STOP_CONFIRMED = "AUTO_STOP_CONFIRMED"
 FS_STOP_UNCONFIRMED = "STOP_UNCONFIRMED"
 
@@ -123,7 +126,9 @@ class AutoControl:
     """배치 하나의 속도 계획과 자동 정지. step() 을 에이전트 주기마다 부릅니다."""
 
     def __init__(self, *, pwm: Any, db: Any, settings: Dict[str, Any], temp: Any = None,
-                 clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = print) -> None:
+                 clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = print,
+                 settings_loader: Optional[Callable[[], Dict[str, Any]]] = None) -> None:
+        self.settings_loader = settings_loader   # 배치마다 설정을 다시 읽음(화면에서 바꾼 값 반영)
         self.pwm = pwm
         self.db = db
         self.s = settings
@@ -144,6 +149,10 @@ class AutoControl:
         self.last_seq = None  # type: Optional[int]
         self.last_seq_change = 0.0
         self.last_temp_t = None  # type: Optional[float]
+        self.material = None  # type: Optional[str]
+        self.candidate_at = None  # type: Optional[float]
+        self.summary_written = False
+        self.payload = {}  # type: Dict[str, Any]
 
     # 시작 세기: ai 는 빠르게, 나머지는 웹에서 고른 값
     def start_pct(self, payload: Dict[str, Any]) -> Any:
@@ -155,6 +164,13 @@ class AutoControl:
         self.reset()
         self.batch_id = batch_id
         self.mode = payload.get("control_mode", "rule")
+        self.material = payload.get("material")
+        self.payload = dict(payload)
+        if self.settings_loader is not None:
+            try:
+                self.s = self.settings_loader()
+            except Exception as error:  # 설정 파일이 잠깐 깨져도 직전 값으로 계속
+                self._log("설정 다시 읽기 실패(이전 값 사용): {}".format(error))
         self.started = self._clock()
         self.last_seq_change = self.started
 
@@ -220,7 +236,11 @@ class AutoControl:
 
         elapsed = now - self.started
         cand = info.get("candidate")
-        if cand is not None and self.mode in ("rule", "ai") and (
+        if cand is not None and self.candidate_at is None:
+            self.candidate_at = elapsed          # 판정 시각(FIXED 에서도 기록만)
+        if self.mode == "fixed" and elapsed >= float(self.s["fixed_seconds"]):
+            self._stop("fixed_time", {"fixed_s": self.s["fixed_seconds"]})
+        elif cand is not None and self.mode in ("rule", "ai") and (
                 cand.get("verified") or self.s["stop_on_unverified"]):
             self._stop("mix_complete", {"verified": bool(cand.get("verified")),
                                         "since_t0_s": cand.get("since_t0_s")})
@@ -238,6 +258,34 @@ class AutoControl:
                 else "nearly_mixed"})
             self._log("감속 {}% → {}%".format(self.s["high_pct"], self.s["cruise_pct"]))
         return None
+
+    def summary(self) -> Dict[str, Any]:
+        end = self.stopped_at if self.stopped_at is not None else self._clock()
+        on_s = max(0.0, end - self.started)
+        rated = float(self.s.get("motor_rated_w") or 0.0)
+        return {
+            "control_mode": self.mode,
+            "material": self.material,
+            "on_s": round(on_s, 1),
+            "decided_at_s": None if self.candidate_at is None else round(self.candidate_at, 1),
+            "stop_reason": self.stop_reason or "manual_or_exit",
+            "motor_rated_w": rated,
+            "energy_wh": round(rated * on_s / 3600.0, 4),
+            "energy_note": "정격 전력 × 켜진 시간 추정",
+            "label": self.payload.get("label") or "",
+            "water_l": self.payload.get("water_l"),
+            "solute_g": self.payload.get("solute_g"),
+            "fixed_s": self.s.get("fixed_seconds") if self.mode == "fixed" else None,
+        }
+
+    def write_summary(self) -> Optional[Dict[str, Any]]:
+        """배치가 끝날 때 한 번: 모드·켜진 시간·추정 에너지·판정 시각을 events 에 남깁니다."""
+        if not self.active or self.summary_written:
+            return None
+        self.summary_written = True
+        data = self.summary()
+        self.db.add_event(self.batch_id, EV_RUN_SUMMARY, self._elapsed(), data)
+        return data
 
     def final_status(self) -> Optional[str]:
         if not self.stop_sent:
@@ -318,15 +366,55 @@ class TempReader:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None  # type: Optional[threading.Thread]
+        self.found_port = None  # type: Optional[str]
 
-    def _serial(self) -> Any:
+    @property
+    def auto(self) -> bool:
+        return not self.port or str(self.port).lower() == "auto"
+
+    @staticmethod
+    def candidates() -> list:
+        import glob
+        found = []
+        for pattern in ("/dev/ttyUSB*", "/dev/ttyACM*"):
+            found.extend(sorted(glob.glob(pattern)))
+        return found
+
+    def _open_port(self, port: str) -> Any:
         if self._open is not None:
             return self._open()
         try:
             import serial  # pyserial (있으면 사용)
-            return serial.Serial(self.port, self.baud, timeout=1.0)
+            return serial.Serial(port, self.baud, timeout=1.0)
         except ImportError:
-            return StdlibSerial(self.port, self.baud)
+            return StdlibSerial(port, self.baud)
+
+    def _serial(self) -> Any:
+        """고정 포트면 그대로, auto 면 USB 포트를 하나씩 열어 온도 줄이 나오는 포트를 고릅니다."""
+        if not self.auto or self._open is not None:
+            self.found_port = self.port
+            return self._open_port(self.port)
+        for port in self.candidates():
+            try:
+                handle = self._open_port(port)
+            except Exception:
+                continue
+            deadline = time.monotonic() + 6.0          # 포트를 열면 ESP32 가 재부팅됩니다
+            while time.monotonic() < deadline:
+                try:
+                    raw = handle.readline()
+                except Exception:
+                    break
+                if raw and parse_temp_line(raw.decode("ascii", "replace")) is not None:
+                    self.found_port = port
+                    self._log("온도 센서(ESP32) 포트 자동 발견: {}".format(port))
+                    self.feed(raw.decode("ascii", "replace"))
+                    return handle
+            try:
+                handle.close()
+            except Exception:
+                pass
+        raise FileNotFoundError("온도 줄을 보내는 USB 포트가 없습니다 (ESP32 연결·스케치 확인)")
 
     def feed(self, line: str) -> None:
         value = parse_temp_line(line)
@@ -346,7 +434,8 @@ class TempReader:
         while not self._stop.is_set():
             try:
                 handle = self._serial()
-                self._log("온도 포트 연결됨: {}".format(self.port))
+                if not self.auto:
+                    self._log("온도 포트 연결됨: {}".format(self.port))
                 last_error = None
                 while not self._stop.is_set():
                     raw = handle.readline()

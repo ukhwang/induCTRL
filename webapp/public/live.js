@@ -108,6 +108,8 @@ function init(root) {
     control_mode: [...el.mode.querySelectorAll('button')]
       .find((button) => button.getAttribute('aria-pressed') === 'true')?.dataset.mode ?? 'rule',
     target_rpm_pct: Number(el.rpm.value),
+    ...(document.getElementById('live-label')?.value.trim()
+      ? { label: document.getElementById('live-label').value.trim().slice(0, 40) } : {}),
   });
 
   const syncOutputs = () => {
