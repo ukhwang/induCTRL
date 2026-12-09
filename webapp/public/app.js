@@ -606,7 +606,10 @@ function updateSensors() {
     const valid = Boolean(reading) && reading.status === 'OK' && Number.isFinite(reading.value);
 
     const valueNode = card.querySelector('[data-reading]');
-    if (valid) tweenNumber(valueNode, reading.value, { digits: channel.precision });
+    if (valid && channel.text) {
+      valueNode.textContent = channel.text[Math.round(reading.value)] ?? String(reading.value);
+      valueNode.removeAttribute('data-value');
+    } else if (valid) tweenNumber(valueNode, reading.value, { digits: channel.precision });
     else {
       valueNode.textContent = '--';
       valueNode.removeAttribute('data-value');

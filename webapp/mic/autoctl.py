@@ -1,0 +1,565 @@
+"""실물 교반기 자동 제어 (MIC 에이전트 전용).
+
+stirctl(observe 모드)이 ADAM 값을 읽고 '섞임 완료' 판정을 SQLite 에 적으면,
+이 모듈이 그 기록을 보고 우노 PWM 으로 모터 속도를 바꾸거나 세웁니다.
+우노 시리얼 포트는 에이전트 하나만 열기 때문에 제어도 여기서 합니다.
+
+    rule : 웹에서 고른 세기로 돌리다가 완료 판정이 나오면 정지
+    ai   : 빠르게(high_pct) 돌려 가루를 띄운 뒤 → 천천히(cruise_pct, Njs 근처) → 완료 판정에 정지
+    fixed: 웹에서 고른 세기로 계속(비교 기준). 안전 시간(max_run_seconds)이 되면 정지
+
+안전 규칙
+  · 자동 정지(STOP)는 배치당 한 번만 보냅니다. 실패하면 에이전트가 배치를 끝낼 때 한 번 더 세웁니다.
+  · 완료 판정이 안 나와도 max_run_seconds 가 지나면 무조건 세웁니다(센서·통신이 끊긴 경우 포함).
+  · 판정 기록(decision_log)이 stale_decision_s 동안 안 늘면 통신 끊김으로 보고 세웁니다.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional
+
+DEFAULT_CONTROL = {
+    "fixed_seconds": 120.0,     # fixed: 이 시간 동안 돌리고 정지(비교 기준)
+    "motor_rated_w": 24.0,      # 전력 센서가 없어 에너지 = 정격 전력 × 켜진 시간 으로 추정
+    "high_pct": 90,             # ai: 처음 빠르게
+    "cruise_pct": 50,           # ai: Njs 근처로 감속
+    "boost_seconds": 20.0,      # ai: 빠르게 도는 최대 시간
+    "max_run_seconds": 600.0,   # 어떤 모드든 이 시간이 지나면 정지
+    "stale_decision_s": 15.0,   # 판정 기록이 이만큼 멈추면 정지(ADAM 통신 끊김 등)
+    "after_stop_record_s": 5.0, # 정지 후 센서 기록을 조금 더 남기는 시간
+    "stop_on_unverified": True, # 임계값 미검증 판정이어도 정지(전시용)
+}
+
+EV_STOP_REQUESTED = "stop_requested"
+EV_STOP_CONFIRMED = "stop_confirmed"
+EV_STOP_UNCONFIRMED = "stop_unconfirmed"
+EV_SPEED_CHANGE = "speed_change"
+EV_RUN_SUMMARY = "run_summary"
+FS_AUTO_STOP_CONFIRMED = "AUTO_STOP_CONFIRMED"
+FS_STOP_UNCONFIRMED = "STOP_UNCONFIRMED"
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def control_settings(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    merged = dict(DEFAULT_CONTROL)
+    block = (cfg or {}).get("control")
+    if isinstance(block, dict):
+        merged.update({k: v for k, v in block.items() if k in DEFAULT_CONTROL and v is not None})
+    for key in ("high_pct", "cruise_pct"):
+        merged[key] = max(10, min(100, int(merged[key])))
+    return merged
+
+
+class BatchDb:
+    """stirctl 이 쓰는 SQLite 에 짧게 붙었다 떨어집니다(WAL 이라 동시 접근 가능)."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    def _connect(self) -> sqlite3.Connection:
+        con = sqlite3.connect(str(Path(self.path)), timeout=3)
+        con.execute("PRAGMA busy_timeout=3000")
+        return con
+
+    def progress(self, batch_id: str) -> Dict[str, Any]:
+        """최근 판정 상태, 판정 줄 수, 완료 후보(있으면 verified)."""
+        try:
+            with closing(self._connect()) as con, con:
+                row = con.execute("SELECT state, seq FROM decision_log WHERE batch_id = ? "
+                                  "ORDER BY id DESC LIMIT 1", (batch_id,)).fetchone()
+                cand = con.execute("SELECT detail_json FROM events WHERE batch_id = ? AND event_type = 'candidate' "
+                                   "ORDER BY id LIMIT 1", (batch_id,)).fetchone()
+        except sqlite3.Error:
+            return {"state": None, "seq": None, "candidate": None}
+        candidate = None
+        if cand is not None:
+            try:
+                candidate = json.loads(cand[0] or "{}")
+            except ValueError:
+                candidate = {}
+        return {"state": row[0] if row else None, "seq": row[1] if row else None, "candidate": candidate}
+
+    def add_event(self, batch_id: str, event_type: str, elapsed_s: float, detail: Dict[str, Any]) -> None:
+        try:
+            with closing(self._connect()) as con, con:
+                con.execute("INSERT INTO events (batch_id, event_type, at_utc, monotonic_s, elapsed_s, detail_json) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (batch_id, event_type, utc_now_iso(), time.monotonic(), round(elapsed_s, 3),
+                             json.dumps(detail, ensure_ascii=False)))
+        except sqlite3.Error:
+            pass
+
+    def add_temp(self, batch_id: str, seq: int, elapsed_s: float, value: float, raw: str) -> None:
+        self.add_reading(batch_id, seq, elapsed_s, "temp_c", value, "°C", raw)
+
+    def add_reading(self, batch_id: str, seq: int, elapsed_s: float, channel: str, value: float,
+                    unit: str, raw: Any = None) -> None:
+        try:
+            with closing(self._connect()) as con, con:
+                con.execute("INSERT INTO readings (batch_id, seq, channel, collected_at_utc, monotonic_s, elapsed_s, "
+                            "raw_json, value, unit, status, error_detail) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OK', NULL)",
+                            (batch_id, seq, channel, utc_now_iso(), time.monotonic(), round(elapsed_s, 3),
+                             json.dumps(raw), value, unit))
+        except sqlite3.Error:
+            pass
+
+    def set_final_status(self, batch_id: str, status: str) -> None:
+        try:
+            with closing(self._connect()) as con, con:
+                con.execute("UPDATE batches SET final_status = ? WHERE batch_id = ?", (status, batch_id))
+        except sqlite3.Error:
+            pass
+
+
+class AutoControl:
+    """배치 하나의 속도 계획과 자동 정지. step() 을 에이전트 주기마다 부릅니다."""
+
+    def __init__(self, *, pwm: Any, db: Any, settings: Dict[str, Any], temp: Any = None,
+                 clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = print,
+                 settings_loader: Optional[Callable[[], Dict[str, Any]]] = None) -> None:
+        self.settings_loader = settings_loader   # 배치마다 설정을 다시 읽음(화면에서 바꾼 값 반영)
+        self.pwm = pwm
+        self.db = db
+        self.s = settings
+        self.temp = temp
+        self._clock = clock
+        self._log = log
+        self.reset()
+
+    def reset(self) -> None:
+        self.batch_id = None  # type: Optional[str]
+        self.mode = "rule"
+        self.started = 0.0
+        self.slowed = False
+        self.stop_sent = False
+        self.stop_ok = False
+        self.stop_reason = None  # type: Optional[str]
+        self.stopped_at = None  # type: Optional[float]
+        self.last_seq = None  # type: Optional[int]
+        self.last_seq_change = 0.0
+        self.last_temp_t = None  # type: Optional[float]
+        self.material = None  # type: Optional[str]
+        self.candidate_at = None  # type: Optional[float]
+        self.summary_written = False
+        self.payload = {}  # type: Dict[str, Any]
+
+    # 시작 세기: ai 는 빠르게, 나머지는 웹에서 고른 값
+    def start_pct(self, payload: Dict[str, Any]) -> Any:
+        if payload.get("control_mode") == "ai":
+            return self.s["high_pct"]
+        return payload.get("target_rpm_pct", 60)
+
+    def begin(self, batch_id: str, payload: Dict[str, Any]) -> None:
+        self.reset()
+        self.batch_id = batch_id
+        self.mode = payload.get("control_mode", "rule")
+        self.material = payload.get("material")
+        self.payload = dict(payload)
+        if self.settings_loader is not None:
+            try:
+                self.s = self.settings_loader()
+            except Exception as error:  # 설정 파일이 잠깐 깨져도 직전 값으로 계속
+                self._log("설정 다시 읽기 실패(이전 값 사용): {}".format(error))
+        self.started = self._clock()
+        self.last_seq_change = self.started
+
+    @property
+    def active(self) -> bool:
+        return self.batch_id is not None
+
+    def _elapsed(self) -> float:
+        return self._clock() - self.started
+
+    def _stop(self, reason: str, detail: Dict[str, Any]) -> None:
+        if self.stop_sent:
+            return
+        self.stop_sent = True                      # 배치당 한 번
+        self.stop_reason = reason
+        self.stopped_at = self._clock()
+        elapsed = self._elapsed()
+        self.db.add_event(self.batch_id, EV_STOP_REQUESTED, elapsed,
+                          dict(detail, reason=reason, actuator="arduino_pwm", mode=self.mode))
+        self.stop_ok = bool(self.pwm.stop())
+        if self.stop_ok:
+            self.db.add_event(self.batch_id, EV_STOP_CONFIRMED, elapsed,
+                              {"method": "pwm_ack", "reason": reason})
+        else:
+            self.db.add_event(self.batch_id, EV_STOP_UNCONFIRMED, elapsed,
+                              {"reason": "pwm_stop_failed",
+                               "message": "우노가 정지 응답을 주지 않았습니다. 모터 전원을 직접 확인하세요."})
+        self._log("자동 정지({}) → {}".format(reason, "확인" if self.stop_ok else "응답 없음"))
+
+    def _record_temp(self, seq: Optional[int]) -> None:
+        if self.temp is None:
+            return
+        latest = self.temp.latest()
+        if latest is None:
+            return
+        value, at, raw = latest
+        if self.last_temp_t is not None and at <= self.last_temp_t:
+            return
+        self.last_temp_t = at
+        self.db.add_temp(self.batch_id, seq or 0, self._elapsed(), value, raw)
+
+    def step(self) -> Optional[Dict[str, Any]]:
+        """배치를 끝낼 때가 되면 결과 dict 를, 아니면 None 을 돌려줍니다."""
+        if not self.active:
+            return None
+        now = self._clock()
+        info = self.db.progress(self.batch_id)
+        seq = info.get("seq")
+        if seq != self.last_seq:
+            self.last_seq = seq
+            self.last_seq_change = now
+        self._record_temp(seq)
+        # 모터 칸(웹 센서 테스트): RPM 센서가 없어 MIC 가 보낸 켜기/끄기 상태를 기록합니다.
+        add_reading = getattr(self.db, "add_reading", None)
+        if add_reading is not None:
+            add_reading(self.batch_id, seq or 0, now - self.started, "motor_on",
+                        0.0 if self.stop_sent else 1.0, "")
+
+        if self.stop_sent:
+            if now - (self.stopped_at or now) >= float(self.s["after_stop_record_s"]):
+                return {"auto_stop": True, "reason": self.stop_reason, "stop_ok": self.stop_ok}
+            return None
+
+        elapsed = now - self.started
+        cand = info.get("candidate")
+        if cand is not None and self.candidate_at is None:
+            self.candidate_at = elapsed          # 판정 시각(FIXED 에서도 기록만)
+        if self.mode == "fixed" and elapsed >= float(self.s["fixed_seconds"]):
+            self._stop("fixed_time", {"fixed_s": self.s["fixed_seconds"]})
+        elif cand is not None and self.mode in ("rule", "ai") and (
+                cand.get("verified") or self.s["stop_on_unverified"]):
+            self._stop("mix_complete", {"verified": bool(cand.get("verified")),
+                                        "since_t0_s": cand.get("since_t0_s")})
+        elif elapsed >= float(self.s["max_run_seconds"]):
+            self._stop("max_run_time", {"limit_s": self.s["max_run_seconds"]})
+        elif now - self.last_seq_change >= float(self.s["stale_decision_s"]):
+            self._stop("sensor_stale", {"no_decision_s": round(now - self.last_seq_change, 1)})
+        elif self.mode == "ai" and not self.slowed and getattr(self.pwm, "can_vary_speed", True) and (
+                elapsed >= float(self.s["boost_seconds"]) or info.get("state") == "HOLDING"):
+            self.slowed = True
+            applied = self.pwm.set_speed(self.s["cruise_pct"])
+            self.db.add_event(self.batch_id, EV_SPEED_CHANGE, elapsed, {
+                "from_pct": self.s["high_pct"], "to_pct": self.s["cruise_pct"],
+                "ok": applied is not None, "reason": "boost_done" if elapsed >= float(self.s["boost_seconds"])
+                else "nearly_mixed"})
+            self._log("감속 {}% → {}%".format(self.s["high_pct"], self.s["cruise_pct"]))
+        return None
+
+    def summary(self) -> Dict[str, Any]:
+        end = self.stopped_at if self.stopped_at is not None else self._clock()
+        on_s = max(0.0, end - self.started)
+        rated = float(self.s.get("motor_rated_w") or 0.0)
+        return {
+            "control_mode": self.mode,
+            "material": self.material,
+            "on_s": round(on_s, 1),
+            "decided_at_s": None if self.candidate_at is None else round(self.candidate_at, 1),
+            "stop_reason": self.stop_reason or "manual_or_exit",
+            "motor_rated_w": rated,
+            "energy_wh": round(rated * on_s / 3600.0, 4),
+            "energy_note": "정격 전력 × 켜진 시간 추정",
+            "label": self.payload.get("label") or "",
+            "water_l": self.payload.get("water_l"),
+            "solute_g": self.payload.get("solute_g"),
+            "fixed_s": self.s.get("fixed_seconds") if self.mode == "fixed" else None,
+        }
+
+    def write_summary(self) -> Optional[Dict[str, Any]]:
+        """배치가 끝날 때 한 번: 모드·켜진 시간·추정 에너지·판정 시각을 events 에 남깁니다."""
+        if not self.active or self.summary_written:
+            return None
+        self.summary_written = True
+        data = self.summary()
+        self.db.add_event(self.batch_id, EV_RUN_SUMMARY, self._elapsed(), data)
+        return data
+
+    def final_status(self) -> Optional[str]:
+        if not self.stop_sent:
+            return None
+        return FS_AUTO_STOP_CONFIRMED if self.stop_ok else FS_STOP_UNCONFIRMED
+
+
+# --------------------------------------------------------------------------- #
+# ESP32 온도 (DS18B20) — USB 시리얼 한 줄에 숫자 하나
+# --------------------------------------------------------------------------- #
+_NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def parse_temp_line(line: str) -> Optional[float]:
+    """'TEMP 23.50', 'T=23.5', '23.50' 등에서 섭씨 값을 꺼냅니다. 센서 오류값은 버립니다."""
+    match = _NUMBER.search(line or "")
+    if match is None:
+        return None
+    value = float(match.group(0))
+    if value in (-127.0, 85.0) or not -55.0 <= value <= 125.0:   # DS18B20 오류/전원 리셋 값
+        return None
+    return value
+
+
+class StdlibSerial:
+    """pyserial 이 없는 리눅스(MIC)용: termios 로 포트를 열어 줄 단위로 읽습니다."""
+
+    def __init__(self, port: str, baud: int = 115200) -> None:
+        import os
+        import termios
+        speed = getattr(termios, "B{}".format(int(baud)), None)
+        if speed is None:
+            raise ValueError("지원하지 않는 속도: {}".format(baud))
+        self._os = os
+        self.fd = os.open(port, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        attrs = termios.tcgetattr(self.fd)
+        attrs[0] = 0                                   # iflag
+        attrs[1] = 0                                   # oflag
+        attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+        attrs[3] = 0                                   # lflag: raw
+        attrs[4] = attrs[5] = speed
+        termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+        self._buf = b""
+
+    def readline(self, timeout_s: float = 1.0) -> bytes:
+        import select
+        deadline = time.monotonic() + timeout_s
+        while b"\n" not in self._buf:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return b""
+            ready, _, _ = select.select([self.fd], [], [], left)
+            if ready:
+                chunk = self._os.read(self.fd, 256)
+                if not chunk:
+                    raise OSError("포트가 닫혔습니다")
+                self._buf += chunk
+        line, _, self._buf = self._buf.partition(b"\n")
+        return line + b"\n"
+
+    def close(self) -> None:
+        try:
+            self._os.close(self.fd)
+        except OSError:
+            pass
+
+
+class TempReader:
+    """별도 스레드에서 ESP32 줄을 읽어 마지막 값만 보관합니다. 실패해도 교반은 계속합니다."""
+
+    def __init__(self, port: str, baud: int = 115200, log: Callable[[str], None] = print,
+                 open_serial: Optional[Callable[[], Any]] = None) -> None:
+        self.port = port
+        self.baud = baud
+        self._log = log
+        self._open = open_serial
+        self._latest = None  # type: Optional[tuple]
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None  # type: Optional[threading.Thread]
+        self.found_port = None  # type: Optional[str]
+
+    @property
+    def auto(self) -> bool:
+        return not self.port or str(self.port).lower() == "auto"
+
+    @staticmethod
+    def candidates() -> list:
+        import glob
+        found = []
+        for pattern in ("/dev/ttyUSB*", "/dev/ttyACM*"):
+            found.extend(sorted(glob.glob(pattern)))
+        return found
+
+    def _open_port(self, port: str) -> Any:
+        if self._open is not None:
+            return self._open()
+        try:
+            import serial  # pyserial (있으면 사용)
+            return serial.Serial(port, self.baud, timeout=1.0)
+        except ImportError:
+            return StdlibSerial(port, self.baud)
+
+    def _serial(self) -> Any:
+        """고정 포트면 그대로, auto 면 USB 포트를 하나씩 열어 온도 줄이 나오는 포트를 고릅니다."""
+        if not self.auto or self._open is not None:
+            self.found_port = self.port
+            return self._open_port(self.port)
+        for port in self.candidates():
+            try:
+                handle = self._open_port(port)
+            except Exception:
+                continue
+            deadline = time.monotonic() + 6.0          # 포트를 열면 ESP32 가 재부팅됩니다
+            while time.monotonic() < deadline:
+                try:
+                    raw = handle.readline()
+                except Exception:
+                    break
+                if raw and parse_temp_line(raw.decode("ascii", "replace")) is not None:
+                    self.found_port = port
+                    self._log("온도 센서(ESP32) 포트 자동 발견: {}".format(port))
+                    self.feed(raw.decode("ascii", "replace"))
+                    return handle
+            try:
+                handle.close()
+            except Exception:
+                pass
+        raise FileNotFoundError("온도 줄을 보내는 USB 포트가 없습니다 (ESP32 연결·스케치 확인)")
+
+    def feed(self, line: str) -> None:
+        value = parse_temp_line(line)
+        if value is not None:
+            with self._lock:
+                self._latest = (value, time.monotonic(), line.strip())
+
+    def latest(self, max_age_s: float = 10.0) -> Optional[tuple]:
+        with self._lock:
+            item = self._latest
+        if item is None or time.monotonic() - item[1] > max_age_s:
+            return None
+        return item
+
+    def _loop(self) -> None:
+        last_error = None
+        while not self._stop.is_set():
+            try:
+                handle = self._serial()
+                if not self.auto:
+                    self._log("온도 포트 연결됨: {}".format(self.port))
+                last_error = None
+                while not self._stop.is_set():
+                    raw = handle.readline()
+                    if raw:
+                        self.feed(raw.decode("ascii", "replace"))
+            except Exception as error:
+                text = "{}: {}".format(type(error).__name__, error)
+                if text != last_error:           # 같은 오류는 한 번만 알립니다
+                    self._log("온도 포트 오류(5초마다 다시 시도): " + text)
+                    last_error = text
+                self._stop.wait(5.0)
+
+    def start(self) -> "TempReader":
+        self._thread = threading.Thread(target=self._loop, name="temp-reader", daemon=True)
+        self._thread.start()
+        return self
+
+    def close(self) -> None:
+        self._stop.set()
+
+
+# --------------------------------------------------------------------------- #
+# ADAM DO_0 모터 스위치 (우노 없이 켜기/끄기만)
+# --------------------------------------------------------------------------- #
+class AdamDoDriver:
+    """PwmDriver 와 같은 모양(set_speed / stop / close)으로 ADAM 디지털 출력을 켜고 끕니다.
+
+    속도 조절은 없습니다: set_speed(0 초과) = 켜기, stop() = 끄기.
+    쓰기 클라이언트는 stirctl 의 것(재시도 0회)을 그대로 씁니다.
+    끄기는 실패하면 한 번 더 보냅니다(끄기를 두 번 보내도 결과는 같습니다).
+    """
+
+    enabled = True
+    can_vary_speed = False   # 켜기/끄기만 됩니다(ai 감속 단계는 건너뜀)
+
+    def __init__(self, *, host: str, port: int, unit: int, coil: int, on_value: bool = True,
+                 timeout_s: float = 1.0, stirctl_dir: Optional[str] = None,
+                 client_factory: Optional[Callable[[], Any]] = None,
+                 log: Callable[[str], None] = print) -> None:
+        self.host, self.port, self.unit, self.coil = host, int(port), int(unit), int(coil)
+        self.on_value = bool(on_value)
+        self.timeout_s = float(timeout_s)
+        self.stirctl_dir = stirctl_dir
+        self._factory = client_factory
+        self._client = None  # type: Any
+        self._log = log
+        self.writes = []  # type: list
+
+    @classmethod
+    def from_config(cls, cfg: Dict[str, Any], **kwargs: Any) -> "AdamDoDriver":
+        block = cfg.get("motor_do") if isinstance(cfg.get("motor_do"), dict) else {}
+        if block.get("coil_address") is None:
+            raise ValueError("config 의 motor_do.coil_address 가 비어 있습니다. "
+                             "ADAM 설정 화면에서 DO_0 의 모드버스 주소를 확인해 적으세요.")
+        return cls(host=cfg["host"], port=int(cfg.get("port", 502)), unit=int(cfg.get("unit_id", 1)),
+                   coil=int(block["coil_address"]), on_value=block.get("on_value", True) is not False,
+                   timeout_s=float(cfg.get("write_timeout_s", 1.0)), **kwargs)
+
+    def _ensure(self) -> Any:
+        if self._client is None:
+            if self._factory is not None:
+                self._client = self._factory()
+            else:
+                import sys
+                if self.stirctl_dir and self.stirctl_dir not in sys.path:
+                    sys.path.insert(0, self.stirctl_dir)
+                from inductrl.actuator import create_write_client
+                self._client = create_write_client(self.host, self.port, self.timeout_s)
+        return self._client
+
+    def _write(self, value: bool) -> bool:
+        # ADAM 은 한동안 쓰지 않은 연결을 끊습니다. 끊긴 연결에 쓰면 한 번 실패하므로
+        # 새로 연결해서 한 번 더 보냅니다(같은 값을 두 번 써도 결과는 같습니다).
+        if self._write_once(value):
+            return True
+        return self._write_once(value)
+
+    def _write_once(self, value: bool) -> bool:
+        try:
+            client = self._ensure()
+            if not client.connect():
+                raise ConnectionError("ADAM {}:{} 연결 실패".format(self.host, self.port))
+            self.writes.append(value)
+            resp = client.write_coil(self.coil, value, slave=self.unit)
+            if resp is None or isinstance(resp, Exception) or resp.isError():
+                raise RuntimeError("오류 응답: {}".format(resp))
+            try:
+                client.close()                 # 다음 쓰기는 새 연결로(오래된 연결 끊김 방지)
+            except Exception:
+                pass
+            return True
+        except Exception as error:
+            self._log("ADAM DO 쓰기 실패({}): {}: {}".format("켜기" if value == self.on_value else "끄기",
+                                                         type(error).__name__, error))
+            try:
+                if self._client is not None:
+                    self._client.close()
+            except Exception:
+                pass
+            return False
+
+    def set_speed(self, pct: Any) -> Optional[int]:
+        try:
+            on = float(pct) > 0
+        except (TypeError, ValueError):
+            on = True
+        if not on:
+            return 0 if self.stop() else None
+        if self._write(self.on_value):
+            self._log("ADAM 코일 {} 켜기 (모터 ON)".format(self.coil))
+            return 100
+        return None
+
+    def stop(self) -> bool:
+        for _ in range(2):
+            if self._write(not self.on_value):
+                self._log("ADAM 코일 {} 끄기 (모터 OFF)".format(self.coil))
+                return True
+        return False
+
+    def close(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            self._client = None

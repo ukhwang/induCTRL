@@ -417,8 +417,9 @@ class Agent:
                  mode: str = "observe", db_path: Optional[str] = None,
                  poll_seconds: float = POLL_SECONDS, heartbeat_seconds: float = HEARTBEAT_SECONDS,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
-                 log: Callable[[str], None] = LOGGER.info) -> None:
+                 log: Callable[[str], None] = LOGGER.info, control: Any = None) -> None:
         self.queue = queue
+        self.control = control  # 실물 자동 제어(AutoControl). None 이면 예전처럼 관측만
         self.runner = runner
         self.pwm = pwm
         self.source = source
@@ -468,6 +469,11 @@ class Agent:
         self._stopping = True
         self.pwm.stop()
         self.runner.stop()
+        if self.active_command is not None:
+            try:   # 실행 중에 꺼져도 배치 요약(켜진 시간·에너지)은 남깁니다.
+                self._finish_active({"code": None, "signal": "SHUTDOWN", "stopped": True}, motor_stopped=True)
+            except Exception as error:
+                self._log("종료 중 배치 정리 실패: {}".format(error))
         self.state = "stopped"
         try:
             self.queue.cancel_pending_starts(reason)
@@ -484,6 +490,12 @@ class Agent:
         finished = self.runner.poll()
         if finished is not None:
             self._finish_active(finished)
+        elif self.control is not None and self.control.active and self.active_command is not None:
+            done = self.control.step()
+            if done is not None:
+                outcome = self.runner.stop()
+                self._finish_active({"code": (outcome.get("exit") or {}).get("code"), "signal": "SIGINT",
+                                     "auto": done}, motor_stopped=bool(done.get("stop_ok")))
 
         command = self.queue.claim()
         handled = None
@@ -510,7 +522,9 @@ class Agent:
             return
         self.active_command = command
         self.state = "starting"
-        applied = self.pwm.set_speed(payload.get("target_rpm_pct", 60))
+        start_pct = (self.control.start_pct(payload) if self.control is not None
+                     else payload.get("target_rpm_pct", 60))
+        applied = self.pwm.set_speed(start_pct)
         if getattr(self.pwm, "enabled", False) and applied is None:
             # 모터를 못 올렸는데 '교반 중'으로 보이면 현장에서 혼란이 생깁니다.
             self.pwm.stop()
@@ -529,6 +543,8 @@ class Agent:
                               started.get("message") or "stirctl 을 실행하지 못했습니다.")
             return
         self.batch_id = started["batch_id"]
+        if self.control is not None:
+            self.control.begin(self.batch_id, payload)
         self.state = "running"
         self._log("교반 시작: 명령 {} · 배치 {}".format(command["id"], self.batch_id))
         self.heartbeat(force=True)
@@ -557,10 +573,22 @@ class Agent:
         self.active_command = None
         batch_id = self.batch_id
         self.batch_id = None
+        auto = exit_info.get("auto")
+        if self.control is not None and self.control.active:
+            if not self.control.stop_sent:
+                self.control.stopped_at = self.control._clock()   # 웹 정지·종료 시각 = 꺼진 시각
+            try:
+                self.control.write_summary()
+            except Exception as error:
+                self._log("배치 요약 기록 실패: {}".format(error))
+            status_after = self.control.final_status()
+            if status_after and batch_id:
+                self.control.db.set_final_status(batch_id, status_after)  # stirctl 종료 뒤 덮어씀
+            self.control.reset()
         if command is None:
             return
         code = exit_info.get("code")
-        failed = isinstance(code, int) and code not in (0, 130)
+        failed = isinstance(code, int) and code not in (0, 130) and not auto
         status = "FAILED" if failed else "COMPLETED"
         error = None if not failed else "stirctl 종료 코드 {}".format(code)
         self.queue.finish(command["id"], status, error, {
@@ -568,6 +596,7 @@ class Agent:
             "final_status": batch_final_status(self.db_path, batch_id),
             "exit_code": code,
             "signal": exit_info.get("signal"),
+            "auto_stop": auto,
         })
         self._log("명령 {} 종료 → {} (배치 {})".format(command["id"], status, batch_id))
 
@@ -660,6 +689,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--with-upload", action="store_true", help="upload.py 를 함께 실행해 센서 값을 Neon 으로 올립니다")
     parser.add_argument("--upload-script", default=None, help="upload.py 경로 (기본: 이 파일 옆 upload.py)")
     parser.add_argument("--upload-state", default=None, help="업로더 체크포인트 경로 (--with-upload 필수)")
+    parser.add_argument("--motor-do", action="store_true",
+                        help="우노 대신 ADAM 디지털 출력(config 의 motor_do.coil_address)으로 모터를 켜고 끕니다")
+    parser.add_argument("--motor-test", type=float, default=None, metavar="SECONDS",
+                        help="모터를 SECONDS 초 켰다가 끄고 끝냅니다(배선·주소 확인용, Neon 필요 없음)")
+    parser.add_argument("--auto-control", action="store_true",
+                        help="실물 자동 제어: rule/ai 모드에서 완료 판정 시 우노 PWM 으로 감속·정지 (observe 모드와 함께)")
+    parser.add_argument("--temp-port", default=None,
+                        help="ESP32 온도(DS18B20) 시리얼 포트 (예: /dev/ttyUSB0). 생략하면 config 의 temperature.port")
+    parser.add_argument("--temp-baud", type=int, default=None, help="온도 포트 속도 (기본 115200)")
     parser.add_argument("--poll", type=float, default=POLL_SECONDS)
     parser.add_argument("--heartbeat", type=float, default=HEARTBEAT_SECONDS)
     parser.add_argument("--verbose", action="store_true")
@@ -671,14 +709,36 @@ def main(argv: Optional[List[str]] = None) -> int:
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
 
+    here = Path(__file__).resolve().parent
+    stirctl_dir = Path(args.stirctl_dir) if args.stirctl_dir else here.parent.parent / "inductrl_stirctl"
+    pwm = PwmDriver(stirctl_dir=str(stirctl_dir), config=args.config, port=args.pwm_port,
+                    simulate=args.pwm_simulate, enabled=not args.no_pwm)
+    cfg = pwm._config()
+    if args.motor_do:
+        from autoctl import AdamDoDriver
+        try:
+            pwm = AdamDoDriver.from_config(cfg, stirctl_dir=str(stirctl_dir), log=LOGGER.info)
+        except (ValueError, KeyError) as error:
+            LOGGER.error("ADAM 모터 설정 오류: %s", error)
+            return 2
+    if args.motor_test is not None:
+        LOGGER.info("모터 시험: %.1f초 켰다가 끕니다.", args.motor_test)
+        ok_on = pwm.set_speed(60) is not None
+        try:
+            if ok_on:
+                time.sleep(max(0.0, args.motor_test))
+        finally:
+            ok_off = pwm.stop()
+            pwm.close()
+        LOGGER.info("결과: 켜기=%s 끄기=%s", "성공" if ok_on else "실패", "성공" if ok_off else "실패")
+        return 0 if (ok_on and ok_off) else 1
+
     dsn = os.environ.get("NEON_AGENT_URL") or os.environ.get("NEON_UPLOAD_URL")
     source = args.source or os.environ.get("MIC_SOURCE_ID") or DEFAULT_SOURCE_ID
     if not dsn:
         LOGGER.error("NEON_UPLOAD_URL(또는 NEON_AGENT_URL) 환경변수가 필요합니다.")
         return 2
 
-    here = Path(__file__).resolve().parent
-    stirctl_dir = Path(args.stirctl_dir) if args.stirctl_dir else here.parent.parent / "inductrl_stirctl"
     if not (stirctl_dir / "stirctl.py").exists():
         LOGGER.error("stirctl.py 를 찾지 못했습니다: %s", stirctl_dir)
         return 2
@@ -686,10 +746,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     queue = NeonQueue(dsn, source)
     runner = StirRunner(python=args.python, cwd=str(stirctl_dir), db=args.db, mode=args.mode,
                         config=args.config, arm_stop=args.arm_stop, mock_speed=args.mock_speed)
-    pwm = PwmDriver(stirctl_dir=str(stirctl_dir), config=args.config, port=args.pwm_port,
-                    simulate=args.pwm_simulate, enabled=not args.no_pwm)
+    temp_block = cfg.get("temperature") if isinstance(cfg.get("temperature"), dict) else {}
+    temp_port = args.temp_port or temp_block.get("port")
+    temp = None
+    control = None
+    if args.auto_control:
+        if args.mode == "mock":
+            LOGGER.error("--auto-control 은 실물(observe) 모드 전용입니다. mock 은 시뮬레이터가 제어합니다.")
+            return 2
+        if args.no_pwm and not args.motor_do:
+            LOGGER.error("--auto-control 에는 우노 PWM 또는 --motor-do 가 필요합니다.")
+            return 2
+        from autoctl import AutoControl, BatchDb, TempReader, control_settings
+        if temp_port:
+            temp = TempReader(temp_port, int(args.temp_baud or temp_block.get("baud") or 115200),
+                              log=LOGGER.info).start()
+        control = AutoControl(pwm=pwm, db=BatchDb(args.db), settings=control_settings(cfg), temp=temp,
+                              log=LOGGER.info)
+        LOGGER.info("자동 제어 켜짐: %s", control.s)
     agent = Agent(queue=queue, runner=runner, pwm=pwm, source=source, mode=args.mode,
-                  db_path=args.db, poll_seconds=args.poll, heartbeat_seconds=args.heartbeat)
+                  db_path=args.db, poll_seconds=args.poll, heartbeat_seconds=args.heartbeat,
+                  control=control)
 
     uploader = None
     if args.with_upload:
@@ -725,6 +802,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if uploader is not None:
             uploader.close()
         agent.shutdown()
+        if temp is not None:
+            temp.close()
         LOGGER.info("에이전트 종료")
     return 0
 

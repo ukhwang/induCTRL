@@ -12,11 +12,12 @@ const reading = (secondsAgo, extra = {}) => ({
   ...extra,
 });
 
-test('the sensor tab shows the five agreed channels with their field paths', () => {
+test('the sensor tab shows the exhibit channels with their field paths', () => {
   assert.deepEqual(SENSOR_CHANNELS.map((channel) => channel.key),
-    ['turbidity', 'conductivity', 'rpm', 'temp_c', 'power_w']);
+    ['turbidity', 'conductivity', 'motor', 'temp_c', 'power_w']);
   assert.deepEqual(SENSOR_CHANNELS.map((channel) => channel.path),
-    ['ADAM AI0', 'ADAM AI2', 'ADAM DI0', '우노 D2 / ESP', '드라이버 DC 입력']);
+    ['ADAM AI0', 'ADAM AI2', 'ADAM DO0', 'ESP32 USB', '준비 중']);
+  assert.deepEqual(SENSOR_CHANNELS[2].keys, ['motor_on']);
   assert.deepEqual(SENSOR_CHANNELS[0].keys, ['turbidity_bottom', 'turbidity_top']);
 });
 
