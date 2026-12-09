@@ -376,6 +376,22 @@ class LocalStore:
             con.close()
 
 
+class NoMotor:
+    """모터 없이 센서만: 켜기/끄기 명령을 보내지 않습니다."""
+
+    enabled = False
+    can_vary_speed = False
+
+    def set_speed(self, pct: Any) -> None:
+        return None
+
+    def stop(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        return None
+
+
 # --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
@@ -483,6 +499,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", default=str(Path.home() / "stir" / "data.sqlite3"), help="기록 SQLite 경로")
     p.add_argument("--port", type=int, default=8080, help="웹 포트 (기본 8080)")
     p.add_argument("--motor-do", action="store_true", help="ADAM 디지털 출력(motor_do.coil_address)으로 모터 켜기/끄기")
+    p.add_argument("--no-motor", action="store_true", help="모터 없이 센서만(ADAM 값·온도 확인용)")
     p.add_argument("--pwm-port", default=None, help="우노 PWM 포트(속도 조절, --motor-do 대신)")
     p.add_argument("--temp-port", default=None, help="ESP32 온도 포트 (기본: config temperature.port)")
     p.add_argument("--pin", default=os.environ.get("EXHIBITION_PIN", ""), help="웹 시작/정지 PIN (선택)")
@@ -508,14 +525,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not cfg:
         LOGGER.error("설정 파일을 읽지 못했습니다: %s", config)
         return 2
-    if args.motor_do:
+    if args.no_motor:
+        pwm = NoMotor()
+        LOGGER.info("모터 없이 센서만 기록합니다(--no-motor). 시작 버튼 = 기록 시작.")
+    elif args.motor_do:
         try:
             pwm = AdamDoDriver.from_config(cfg, stirctl_dir=str(stirctl_dir), log=LOGGER.info)
         except (ValueError, KeyError) as error:
             LOGGER.error("ADAM 모터 설정 오류: %s", error)
             return 2
     elif not args.pwm_port:
-        LOGGER.error("모터 연결 방식을 골라 주세요: --motor-do (ADAM DO) 또는 --pwm-port /dev/ttyACM0 (우노)")
+        LOGGER.error("모터 연결 방식을 골라 주세요: --motor-do (ADAM DO), --pwm-port /dev/ttyACM0 (우노), "
+                     "또는 센서만 볼 때 --no-motor")
         return 2
 
     temp_block = cfg.get("temperature") if isinstance(cfg.get("temperature"), dict) else {}

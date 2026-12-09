@@ -59,6 +59,7 @@ python3 webapp/mic/local_server.py --config inductrl_stirctl/config.site.json --
 ```
 
 - MIC 모니터의 브라우저에서 **http://localhost:8080** 열기
+- DO_0 주소를 아직 못 넣었으면 `--motor-do` 대신 `--no-motor` → 모터 없이 센서 값만 기록·표시
 - 끝낼 때는 터미널에서 **Ctrl+C** (모터를 먼저 끄고 종료)
 - 공유기가 있으면: MIC 와 ADAM 을 공유기 랜 포트에 같이 꽂고, 같은 와이파이의 폰에서
   터미널에 찍힌 `http://<MIC 주소>:8080` 으로 접속
