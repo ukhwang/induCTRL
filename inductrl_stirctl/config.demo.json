@@ -1,7 +1,7 @@
 {
   "_note": "미확인 값은 null, 검증 플래그는 false. 최상위 function_code/address_zero_based/register_count/mapping_verified/interval_seconds 는 기존 main.py(읽기 전용 로거) 전용이며 stirctl.py 는 channels/decision 값을 씁니다.",
   "database": "data/inductrl_readings.sqlite3",
-  "host": "192.168.10.20",
+  "host": "192.168.1.100",
   "port": 502,
   "unit_id": 1,
   "read_timeout_s": 0.1,
@@ -27,26 +27,26 @@
       "mapping_verified": false
     },
     "turbidity_bottom": {
-      "address_zero_based": null,
-      "register_type": null,
-      "data_type": null,
-      "word_order": null,
-      "scale": null,
-      "offset": null,
-      "unit": null,
+      "address_zero_based": 0,
+      "register_type": "input",
+      "data_type": "float32",
+      "word_order": "big",
+      "scale": 1.0,
+      "offset": 0.0,
+      "unit": "V",
       "valid_min": null,
       "valid_max": null,
       "stale_seconds": 2.0,
       "mapping_verified": false
     },
     "conductivity": {
-      "address_zero_based": null,
-      "register_type": null,
-      "data_type": null,
-      "word_order": null,
-      "scale": null,
-      "offset": null,
-      "unit": null,
+      "address_zero_based": 2,
+      "register_type": "input",
+      "data_type": "float32",
+      "word_order": "big",
+      "scale": 1.0,
+      "offset": 0.0,
+      "unit": "V",
       "valid_min": null,
       "valid_max": null,
       "stale_seconds": 2.0,
@@ -89,14 +89,14 @@
       "turbidity_top_max": null,
       "turbidity_bottom_min": null,
       "turbidity_bottom_max": null,
-      "turbidity_max_range": null,
+      "turbidity_max_range": 0.05,
       "top_bottom_max_diff": null
     }
   },
   "actuator": {
     "live_enabled": false,
-    "stop_coil_address": null,
-    "stop_value": null,
+    "stop_coil_address": 2,
+    "stop_value": false,
     "stop_confirm_timeout_s": 10.0,
     "stopped_rpm_max": null,
     "stop_hold_seconds": 2.0,
@@ -118,6 +118,7 @@
     "ramp_step_pct": 5,
     "ramp_interval_s": 0.25
   },
-  "_demo_note": "시연용 초안 (2026-12-10 10:17 KST). 진짜 설정(config.example.json / 실제 config.json)은 건드리지 않음. min_stir 30->10초, window 10->5초, hold 3->2초만 바꿈. 임계값(thresholds)은 아직 null이라, 실제 값 없이는 10초에 너무 쉽게 멈출 수 있음. 시연 끝나면 진짜 설정으로 돌아갈 것.",
-  "_created_at": "2026-12-10T10:17:47+09:00"
+  "_demo_note": "시연용 초안 (2026-12-10 10:24 KST, 사용자 답 반영). host 192.168.1.100, 아래 탁도 주소 0 / 전도도 주소 2 (FC04, float32, big, 전압 그대로 V), 위 탁도 미사용(12/3 제거), 회전수 카운터 없음, 멈추는 신호 DO_0 주소 2 값 false. 안정 기준 임시 0.05V만 넣음. 나머지 기준·재료·양·RPM은 모름. 주의: 지금 코드 그대로면 위 탁도+회전수 없어서 완료 판정이 안 나옴. 아래 탁도만 보게 코드 고쳐야 함.",
+  "_created_at": "2026-12-10T10:17:47+09:00",
+  "_updated_at": "2026-12-10T10:24:21+09:00"
 }
