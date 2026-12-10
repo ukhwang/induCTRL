@@ -261,7 +261,12 @@ class StirRunner:
                                   mock_speed=self.mock_speed)
         self._log("stirctl 시작: " + " ".join(args))
         try:
-            self._process = self._spawn([self.python] + args, cwd=self.cwd, env={**os.environ, "PYTHONUNBUFFERED": "1"})
+            extra = {}  # type: Dict[str, Any]
+            if self._spawn is subprocess.Popen and os.name == "posix":
+                # 백그라운드로 띄우면 SIGINT 가 '무시'로 물려받아져 정지가 8초 늦어집니다 → 기본값으로 되돌림
+                extra["preexec_fn"] = lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)
+            self._process = self._spawn([self.python] + args, cwd=self.cwd,
+                                        env={**os.environ, "PYTHONUNBUFFERED": "1"}, **extra)
         except OSError as error:
             self._process = None
             return {"ok": False, "error": "spawn_failed", "message": str(error)}

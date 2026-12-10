@@ -318,7 +318,8 @@ class AutoControl:
         value, at, raw = latest
         if self.last_power_t is not None and at <= self.last_power_t:
             return
-        if self.last_power_t is not None and not self.stop_sent:
+        motor_on = (not self.stop_sent) or self.phase == "restir"
+        if self.last_power_t is not None and motor_on:
             self.energy_meas_wh += max(0.0, value) * min(5.0, at - self.last_power_t) / 3600.0
         self.last_power_t = at
         self.power_samples += 1
