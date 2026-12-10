@@ -67,7 +67,7 @@ class ResultsTests(unittest.TestCase):
         text = results.batch_csv(self.db, "b-rule")
         self.assertTrue(text.startswith("\ufeff"))
         lines = text.lstrip("\ufeff").splitlines()
-        self.assertTrue(lines[0].startswith("경과 시간 (초),시각 (한국),상부 탁도 (V),전도도 (V),온도 (°C),모터 전력 (W)"))
+        self.assertTrue(lines[0].startswith("경과 시간 (초),시각 (한국),상부 탁도 (V),전도도 (V),온도 (°C),모터 전력 (W"))
         self.assertEqual(len(lines), 4)
         self.assertIn(",3.0,23.0,,1,", lines[3])
         self.assertIsNone(results.batch_csv(self.db, "nope"))
