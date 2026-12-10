@@ -6,25 +6,64 @@ MIC-711에는 인터넷과 node가 없어도 됩니다. 파이썬만으로 돌�
 
 ---
 
-## 0. 코드 옮기기 (노트북 → USB → MIC)
+## 0. 코드 받기 (MIC 에서 GitHub 로 바로)
 
-1. 노트북에서 이 주소로 ZIP 받기:
-   https://github.com/ukhwang/induCTRL/archive/refs/heads/main.zip
-2. ZIP 파일을 USB에 넣고 MIC에 꽂기
-3. MIC에서 ZIP 파일을 **홈 폴더**로 복사
+MIC 랜선은 하나라서 **인터넷과 ADAM 을 동시에 못 씁니다.**
+코드를 받을 때만 인터넷에 꽂고, 받은 뒤 다시 ADAM 에 꽂으세요.
 
-예전 폴더를 치우고 새로 풀기:
+### 처음 한 번 (MIC 에 폴더가 없을 때)
 
-```
-cd ~ && rm -rf induCTRL-main && unzip -o main.zip
-```
-
-> ZIP 이름이 `induCTRL-main.zip` 이면 `main.zip` 대신 그 이름을 쓰세요.
-
-폴더로 들어가기 (**아래 명령은 전부 이 폴더 안에서 칩니다**):
+랜선을 **인터넷(공유기)** 에 꽂고:
 
 ```
-cd ~/induCTRL-main
+cd ~ && git clone https://github.com/ukhwang/induCTRL.git
+```
+
+```
+cd ~/induCTRL
+```
+
+> 이미 `~/induCTRL` 폴더가 있어서 오류가 나면, 아래 "업데이트" 를 쓰세요.
+> (예전에 ZIP 으로 만든 폴더라 `not a git repository` 가 나오면:
+> `mv ~/induCTRL ~/induCTRL-old` 친 뒤 위 clone 을 다시)
+
+### 업데이트 (새 코드 받기)
+
+랜선을 **인터넷** 에 꽂고:
+
+```
+cd ~/induCTRL && sh update.sh
+```
+
+- 마지막 줄에 `지금 버전: ...` 이 나오면 성공
+- 내가 넣은 온도 주소·기준값은 그대로 남습니다
+- `Could not resolve host` = 인터넷 안 됨 → 랜선·공유기 확인
+
+### 다시 ADAM 으로
+
+랜선을 **ADAM** 에 다시 꽂고, 연결 확인:
+
+```
+ping -c 3 192.168.1.100
+```
+
+`64 bytes from 192.168.1.100` 이 나오면 OK.
+`Network is unreachable` 이면 유선 연결을 다시 켜세요:
+
+```
+nmcli con show
+```
+
+```
+nmcli con up "Wired connection 1"
+```
+
+> 이름이 다르면 `nmcli con show` 에 나온 유선(ethernet) 이름을 따옴표 안에 넣으세요.
+
+**아래 명령은 전부 `~/induCTRL` 폴더 안에서 칩니다:**
+
+```
+cd ~/induCTRL
 ```
 
 ---
@@ -179,7 +218,7 @@ sh motoroff.sh
 
 | 증상 | 해결 |
 |---|---|
-| `No such file or directory` | `cd ~/induCTRL-main` 를 먼저 치세요 |
+| `No such file or directory` | `cd ~/induCTRL` 를 먼저 치세요 |
 | `Address already in use` (8080) | 이미 켜져 있음. 다른 터미널에서 `Ctrl + C` 로 끄거나 아래 명령 |
 | 화면에 BLOCKED / unmapped | 옛 `config.json` 으로 켠 것. 꼭 `sh start.sh` 로 켜세요 |
 | "미검증 판정" 표시 | 정상입니다. 기준값이 아직 임시라는 뜻 |
@@ -204,3 +243,17 @@ pkill -f local_server.py
 - 하부 탁도는 쓰지 않습니다.
 - 온도: ADAM 태그 `tempsensor:temperature` (주소는 `sh settemp.sh` 로 넣음)
 - ADAM 읽기 기다리는 시간 1초, 1초에 한 번 읽음
+
+---
+
+## (예비) 인터넷이 안 될 때: 노트북 → USB
+
+1. 노트북에서 ZIP 받기: https://github.com/ukhwang/induCTRL/archive/refs/heads/main.zip
+2. USB 로 MIC 홈 폴더에 복사 후:
+
+```
+cd ~ && unzip -o main.zip && cd ~/induCTRL-main
+```
+
+(이때는 폴더 이름이 `induCTRL-main` 입니다)
+

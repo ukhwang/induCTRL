@@ -1,0 +1,33 @@
+#!/bin/sh
+# GitHub 에서 최신 코드 받기 (인터넷 연결된 상태에서). 사용: sh update.sh
+# 내가 넣은 값(온도 주소, 실험 기록 화면에서 바꾼 기준값)은 지켜 줍니다.
+cd "$(dirname "$0")" || exit 1
+mkdir -p ~/stir
+cp inductrl_stirctl/config.site.json ~/stir/config.site.mine.json 2>/dev/null
+git fetch origin || { echo "인터넷 연결을 확인하세요 (Could not resolve host = 인터넷 안 됨)"; exit 1; }
+git reset --hard origin/main || exit 1
+python3 - <<'PY'
+import json, os
+mine_p = os.path.expanduser("~/stir/config.site.mine.json")
+new_p = "inductrl_stirctl/config.site.json"
+if os.path.exists(mine_p):
+    mine = json.load(open(mine_p, encoding="utf-8"))
+    new = json.load(open(new_p, encoding="utf-8"))
+    t_old, t_new = mine.get("temperature") or {}, new.setdefault("temperature", {})
+    for k in ("address_zero_based", "register_type", "word_order"):
+        if t_old.get(k) is not None:
+            t_new[k] = t_old[k]
+    for k, v in (mine.get("control") or {}).items():
+        if not k.startswith("_") and v is not None:
+            new.setdefault("control", {})[k] = v
+    for k in ("conductivity_max_range", "window_seconds", "hold_seconds", "min_stir_seconds"):
+        if (mine.get("decision") or {}).get(k) is not None:
+            new["decision"][k] = mine["decision"][k]
+    for mat in ("saltwater", "caco3", "caco3_top"):
+        for k, v in ((mine.get("decision") or {}).get(mat) or {}).items():
+            if v is not None and mat in new["decision"]:
+                new["decision"][mat][k] = v
+    json.dump(new, open(new_p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    print("내 설정(온도 주소·기준값) 다시 넣음")
+PY
+git log -1 --format="지금 버전: %h  %s"
