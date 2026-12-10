@@ -67,9 +67,9 @@ class ResultsTests(unittest.TestCase):
         text = results.batch_csv(self.db, "b-rule")
         self.assertTrue(text.startswith("﻿"))
         lines = [l for l in text.splitlines() if not l.lstrip("﻿").startswith("#")]
-        self.assertEqual(lines[0], "seq,elapsed_s,time_utc,turbidity_top,conductivity,temp_c,motor_on")
+        self.assertEqual(lines[0], "seq,elapsed_s,time_utc,turbidity_top,conductivity,temp_c,power_w,motor_on")
         self.assertEqual(len(lines), 4)
-        self.assertIn(",3.0,23.0,1.0", lines[3])
+        self.assertIn(",3.0,23.0,,1.0", lines[3])
         self.assertIsNone(results.batch_csv(self.db, "nope"))
 
     def test_save_settings_validates_and_writes(self):

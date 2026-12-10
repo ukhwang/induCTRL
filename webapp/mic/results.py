@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-CSV_CHANNELS = ("turbidity_top", "conductivity", "temp_c", "motor_on")
+CSV_CHANNELS = ("turbidity_top", "conductivity", "temp_c", "power_w", "motor_on")
 MODE_TEXT = {"fixed": "FIXED(고정 시간)", "rule": "RULE(자동 정지)", "ai": "AI(자동+감속)"}
 MATERIAL_TEXT = {"saltwater": "소금물", "caco3": "탄산칼슘", "caco3_top": "탄산칼슘(상부 탁도)"}
 REASON_TEXT = {
