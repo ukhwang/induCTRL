@@ -14,19 +14,6 @@
   "interval_seconds": 1.0,
   "channels": {
     "turbidity_top": {
-      "address_zero_based": null,
-      "register_type": null,
-      "data_type": null,
-      "word_order": null,
-      "scale": null,
-      "offset": null,
-      "unit": null,
-      "valid_min": null,
-      "valid_max": null,
-      "stale_seconds": 2.0,
-      "mapping_verified": false
-    },
-    "turbidity_bottom": {
       "address_zero_based": 0,
       "register_type": "input",
       "data_type": "float32",
@@ -34,6 +21,19 @@
       "scale": 1.0,
       "offset": 0.0,
       "unit": "V",
+      "valid_min": null,
+      "valid_max": null,
+      "stale_seconds": 2.0,
+      "mapping_verified": false
+    },
+    "turbidity_bottom": {
+      "address_zero_based": null,
+      "register_type": null,
+      "data_type": null,
+      "word_order": null,
+      "scale": null,
+      "offset": null,
+      "unit": null,
       "valid_min": null,
       "valid_max": null,
       "stale_seconds": 2.0,
