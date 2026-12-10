@@ -35,12 +35,23 @@ DEFAULT_CONTROL = {
     "stale_decision_s": 15.0,   # 판정 기록이 이만큼 멈추면 정지(ADAM 통신 끊김 등)
     "after_stop_record_s": 5.0, # 정지 후 센서 기록을 조금 더 남기는 시간
     "stop_on_unverified": True, # 임계값 미검증 판정이어도 정지(전시용)
+    # 멈춘 뒤 다시 확인(rule/ai): 멈추고 recheck_seconds 동안 판정 센서를 지켜보다가
+    # 멈춘 순간 값에서 recheck_delta 넘게 바뀌면 '덜 섞임'으로 보고 restir_seconds 만큼 다시 돌림.
+    "recheck_seconds": 10.0,
+    "recheck_delta": 0.3,       # 판정 센서 단위(V). 탄산칼슘은 멈추면 조금씩 가라앉으니 너무 작게 하지 말 것
+    "restir_seconds": 20.0,
+    "max_restirs": 2,           # 다시 돌리기 최대 횟수(무한 반복 방지). 0 이면 이 기능 끔
 }
 
 EV_STOP_REQUESTED = "stop_requested"
 EV_STOP_CONFIRMED = "stop_confirmed"
 EV_STOP_UNCONFIRMED = "stop_unconfirmed"
 EV_SPEED_CHANGE = "speed_change"
+EV_RECHECK = "recheck_started"
+EV_RESTIR = "restir_started"
+EV_RECHECK_OK = "recheck_ok"
+RECHECK_CHANNEL = {"saltwater": "conductivity", "caco3": "turbidity_top", "caco3_top": "turbidity_top",
+                   "caco3_bottom": "turbidity_bottom"}
 EV_RUN_SUMMARY = "run_summary"
 FS_AUTO_STOP_CONFIRMED = "AUTO_STOP_CONFIRMED"
 FS_STOP_UNCONFIRMED = "STOP_UNCONFIRMED"
@@ -88,6 +99,17 @@ class BatchDb:
             except ValueError:
                 candidate = {}
         return {"state": row[0] if row else None, "seq": row[1] if row else None, "candidate": candidate}
+
+    def latest_value(self, batch_id: str, channel: str, n: int = 3) -> Optional[float]:
+        """채널의 최근 n개 정상 값 평균(잡음 줄이기). 없으면 None."""
+        try:
+            with closing(self._connect()) as con:
+                rows = con.execute("SELECT value FROM readings WHERE batch_id = ? AND channel = ? AND status = 'OK' "
+                                   "AND value IS NOT NULL ORDER BY id DESC LIMIT ?", (batch_id, channel, n)).fetchall()
+        except sqlite3.Error:
+            return None
+        values = [float(r[0]) for r in rows]
+        return sum(values) / len(values) if values else None
 
     def add_event(self, batch_id: str, event_type: str, elapsed_s: float, detail: Dict[str, Any]) -> None:
         try:
@@ -157,6 +179,12 @@ class AutoControl:
         self.candidate_at = None  # type: Optional[float]
         self.summary_written = False
         self.payload = {}  # type: Dict[str, Any]
+        self.phase = "run"             # run → verify(멈추고 확인) ⇄ restir(다시 돌림) → done
+        self.restirs = 0
+        self.ref_value = None  # type: Optional[float]
+        self.phase_started = 0.0
+        self.first_stop_at = None  # type: Optional[float]
+        self.extra_on_s = 0.0
 
     # 시작 세기: ai 는 빠르게, 나머지는 웹에서 고른 값
     def start_pct(self, payload: Dict[str, Any]) -> Any:
@@ -203,6 +231,71 @@ class AutoControl:
                               {"reason": "pwm_stop_failed",
                                "message": "우노가 정지 응답을 주지 않았습니다. 모터 전원을 직접 확인하세요."})
         self._log("자동 정지({}) → {}".format(reason, "확인" if self.stop_ok else "응답 없음"))
+        self.first_stop_at = self.stopped_at
+        if self._recheck_enabled(reason):
+            self._begin_verify()
+
+    # ------------------------------------------------------------------ #
+    # 멈춘 뒤 다시 확인 → 필요하면 다시 돌리기
+    # ------------------------------------------------------------------ #
+    def _recheck_channel(self) -> Optional[str]:
+        return RECHECK_CHANNEL.get(str(self.material or ""))
+
+    def _recheck_enabled(self, reason: str) -> bool:
+        return (reason == "mix_complete" and self.stop_ok and self.mode in ("rule", "ai")
+                and hasattr(self.db, "latest_value")
+                and int(self.s.get("max_restirs") or 0) > 0 and self._recheck_channel() is not None)
+
+    def _begin_verify(self) -> None:
+        self.phase = "verify"
+        self.phase_started = self._clock()
+        self.ref_value = self.db.latest_value(self.batch_id, self._recheck_channel())
+        self.db.add_event(self.batch_id, EV_RECHECK, self._elapsed(), {
+            "channel": self._recheck_channel(), "ref": self.ref_value,
+            "seconds": float(self.s["recheck_seconds"]), "delta": float(self.s["recheck_delta"]),
+            "restirs": self.restirs})
+        self._log("멈춘 뒤 확인 {}초 (기준 {} = {})".format(self.s["recheck_seconds"], self._recheck_channel(),
+                                                       None if self.ref_value is None else round(self.ref_value, 3)))
+
+    def _verify_step(self, now: float) -> None:
+        value = self.db.latest_value(self.batch_id, self._recheck_channel())
+        if self.ref_value is None:
+            self.ref_value = value
+        drift = None if value is None or self.ref_value is None else abs(value - self.ref_value)
+        within_time = (now - self.started) < float(self.s["max_run_seconds"])
+        if drift is not None and drift > float(self.s["recheck_delta"]) and \
+                self.restirs < int(self.s["max_restirs"]) and within_time:
+            applied = self.pwm.set_speed(self.start_pct(self.payload))
+            self.restirs += 1
+            self.db.add_event(self.batch_id, EV_RESTIR, self._elapsed(), {
+                "count": self.restirs, "ref": self.ref_value, "value": value, "drift": round(drift, 4),
+                "seconds": float(self.s["restir_seconds"]), "ok": applied is not None})
+            self._log("센서 값이 {:.3f} 바뀜 → 덜 섞임, 다시 교반 {}회째".format(drift, self.restirs))
+            if applied is not None:
+                self.phase = "restir"
+                self.phase_started = now
+                self.candidate_at = None
+            return
+        if now - self.phase_started >= float(self.s["recheck_seconds"]):
+            self.phase = "done"
+            self.db.add_event(self.batch_id, EV_RECHECK_OK, self._elapsed(), {
+                "value": value, "ref": self.ref_value, "restirs": self.restirs})
+            self._log("확인 끝: 다 섞인 상태 유지 (다시 교반 {}회)".format(self.restirs))
+
+    def _restir_step(self, now: float) -> None:
+        over = (now - self.started) >= float(self.s["max_run_seconds"])
+        if now - self.phase_started < float(self.s["restir_seconds"]) and not over:
+            return
+        self.extra_on_s += now - self.phase_started
+        self.stop_ok = bool(self.pwm.stop())
+        self.stopped_at = now
+        self.db.add_event(self.batch_id, EV_STOP_REQUESTED if self.stop_ok else EV_STOP_UNCONFIRMED,
+                          self._elapsed(), {"reason": "max_run_time" if over else "restir_done",
+                                            "restirs": self.restirs, "mode": self.mode})
+        if over or not self.stop_ok:
+            self.phase = "done"
+            return
+        self._begin_verify()
 
     def _record_temp(self, seq: Optional[int]) -> None:
         if self.temp is None:
@@ -247,8 +340,14 @@ class AutoControl:
         add_reading = getattr(self.db, "add_reading", None)
         if add_reading is not None:
             add_reading(self.batch_id, seq or 0, now - self.started, "motor_on",
-                        0.0 if self.stop_sent else 1.0, "")
+                        0.0 if (self.stop_sent and self.phase != "restir") else 1.0, "")
 
+        if self.stop_sent and self.phase == "verify":
+            self._verify_step(now)
+            return None
+        if self.stop_sent and self.phase == "restir":
+            self._restir_step(now)
+            return None
         if self.stop_sent:
             if now - (self.stopped_at or now) >= float(self.s["after_stop_record_s"]):
                 return {"auto_stop": True, "reason": self.stop_reason, "stop_ok": self.stop_ok}
@@ -280,8 +379,10 @@ class AutoControl:
         return None
 
     def summary(self) -> Dict[str, Any]:
-        end = self.stopped_at if self.stopped_at is not None else self._clock()
-        on_s = max(0.0, end - self.started)
+        first = self.first_stop_at if self.first_stop_at is not None else self.stopped_at
+        end = first if first is not None else self._clock()
+        extra = self.extra_on_s + (self._clock() - self.phase_started if self.phase == "restir" else 0.0)
+        on_s = max(0.0, end - self.started) + extra
         rated = float(self.s.get("motor_rated_w") or 0.0)
         return {
             "control_mode": self.mode,
@@ -297,6 +398,8 @@ class AutoControl:
             "water_l": self.payload.get("water_l"),
             "solute_g": self.payload.get("solute_g"),
             "fixed_s": self.s.get("fixed_seconds") if self.mode == "fixed" else None,
+            "restirs": self.restirs,
+            "restir_extra_s": round(extra, 1),
         }
 
     def write_summary(self) -> Optional[Dict[str, Any]]:
@@ -690,6 +793,11 @@ class AdamDoDriver:
         return None
 
     def stop(self) -> bool:
+        # 먼저 바로 끄기를 보냅니다(센서 읽기는 계속 → 멈춘 뒤 확인 가능).
+        if self._write_once(not self.on_value):
+            self._log("ADAM 코일 {} 끄기 (모터 OFF)".format(self.coil))
+            return True
+        # 안 들어가면 읽기 연결을 비우고 새 연결로 빠르게 다시.
         if self.release_bus is not None:
             try:
                 self.release_bus()

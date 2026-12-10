@@ -30,6 +30,17 @@ const clock = (s) => {
   return `${String(Math.floor(v / 60)).padStart(2, '0')}:${String(v % 60).padStart(2, '0')}`;
 };
 
+/** 마지막 관련 이벤트로 지금 단계를 고릅니다: run(교반) · recheck(멈추고 확인) · restir(다시 교반). */
+export function phaseOf(events) {
+  let phase = 'run';
+  for (const e of events ?? []) {
+    if (e.code === 'recheck_started') phase = 'recheck';
+    else if (e.code === 'restir_started') phase = 'restir';
+    else if (e.code === 'recheck_ok') phase = 'done';
+  }
+  return phase;
+}
+
 /** samples([{elapsed_s, key: v}]) → 채널별 [t, v] 목록. */
 export function seriesOf(samples, key) {
   const out = [];
@@ -109,8 +120,13 @@ function init(el) {
       </div>`;
     }).join('');
 
+    const phase = phaseOf(run.events);
+    const badge = !running ? '정지'
+      : phase === 'recheck' ? `멈추고 확인 중 · ${clock(run.elapsed_s)}`
+        : phase === 'restir' ? `덜 섞임 → 다시 교반 · ${clock(run.elapsed_s)}`
+          : `교반 중 · ${clock(run.elapsed_s)}`;
     const head = `<div class="rv-head"><span class="label">${running ? '실시간 센서' : '지난 실험 센서'}</span>
-      <span class="rv-badge" data-run="${running ? 'on' : 'off'}">${running ? `교반 중 · ${clock(run.elapsed_s)}` : '정지'}</span></div>`;
+      <span class="rv-badge" data-run="${running ? (phase === 'recheck' ? 'check' : 'on') : 'off'}">${badge}</span></div>`;
 
     let result = '';
     if (!running) result = resultCard(run, series);
@@ -144,6 +160,7 @@ function init(el) {
         <div><dt>교반 시간</dt><dd>${clock(run.elapsed_s)}</dd></div>
         <div><dt>완료 판정</dt><dd>${cand && Number.isFinite(cand.elapsed_s) ? `${clock(cand.elapsed_s)} 에 다 섞임` : '판정 없음'}</dd></div>
         <div><dt>멈춘 이유</dt><dd>${esc(reason)}</dd></div>
+        <div><dt>다시 교반</dt><dd>${(run.events ?? []).filter((e) => e.code === 'restir_started').length}회</dd></div>
         ${energy !== null ? `<div><dt>측정 에너지</dt><dd>${energy.toFixed(3)} Wh</dd></div>` : ''}
       </dl>
       <table class="rv-table"><thead><tr><th></th><th>평균</th><th>범위</th><th>마지막</th><th></th></tr></thead><tbody>${rows}</tbody></table>

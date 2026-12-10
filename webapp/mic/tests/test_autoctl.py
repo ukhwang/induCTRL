@@ -272,7 +272,7 @@ class AdamDoTests(unittest.TestCase):
         order = []
         drv.release_bus = lambda: order.append(("release", len(client.calls)))
         self.assertTrue(drv.stop())
-        self.assertEqual(order, [("release", 0)])      # 읽기 연결을 먼저 비우고
+        self.assertEqual(order, [("release", 1)])      # 첫 끄기가 안 들어가면 읽기 연결을 비우고
         self.assertEqual(len(client.calls), 4)          # 새 연결로 빠르게 다시 보냄
 
     def test_on_failure_reports_none(self):
@@ -337,6 +337,70 @@ class BatchDbTests(unittest.TestCase):
             self.assertEqual(check.execute("SELECT value, unit FROM readings WHERE channel='temp_c'").fetchone(),
                              (22.5, "°C"))
             self.assertEqual(check.execute("SELECT final_status FROM batches").fetchone()[0], "AUTO_STOP_CONFIRMED")
+
+
+class RecheckDb(FakeDb):
+    def __init__(self):
+        super().__init__()
+        self.value = 2.0
+
+    def latest_value(self, batch_id, channel, n=3):
+        return self.value
+
+    def add_reading(self, *args):
+        pass
+
+
+class RecheckTests(unittest.TestCase):
+    def build(self):
+        clock = Clock()
+        db = RecheckDb()
+        pwm = Pwm()
+        settings = control_settings({"control": {"recheck_seconds": 10, "recheck_delta": 0.3,
+                                                 "restir_seconds": 20, "max_restirs": 2,
+                                                 "after_stop_record_s": 0, "max_run_seconds": 600}})
+        control = AutoControl(pwm=pwm, db=db, settings=settings, clock=clock, log=lambda _m: None)
+        control.begin("b1", {"material": "caco3_top", "control_mode": "rule", "target_rpm_pct": 60})
+        return control, clock, db, pwm
+
+    def run_for(self, control, clock, db, seconds):
+        out = None
+        for _ in range(int(seconds)):
+            clock.t += 1
+            db.seq += 1
+            out = control.step() or out
+        return out
+
+    def test_stays_stopped_when_values_hold(self):
+        control, clock, db, pwm = self.build()
+        db.candidate = {"verified": False}
+        self.run_for(control, clock, db, 1)
+        self.assertEqual(pwm.stops, 1)
+        self.assertEqual(control.phase, "verify")
+        done = self.run_for(control, clock, db, 12)
+        self.assertIsNotNone(done)
+        self.assertEqual(control.restirs, 0)
+        self.assertIn("recheck_ok", [e[0] for e in db.events])
+
+    def test_restirs_when_value_drifts_and_caps_count(self):
+        control, clock, db, pwm = self.build()
+        db.candidate = {"verified": False}
+        self.run_for(control, clock, db, 1)
+        db.value = 1.5                                  # 멈춘 뒤 값이 크게 바뀜 → 덜 섞임
+        self.run_for(control, clock, db, 2)
+        self.assertEqual(control.phase, "restir")
+        self.assertEqual(pwm.speeds[-1], 60)
+        self.run_for(control, clock, db, 21)            # 20초 다시 돌리고 다시 멈춤
+        self.assertEqual(pwm.stops, 2)
+        self.assertEqual(control.phase, "verify")
+        db.value = 0.5                                  # 또 바뀜 → 2회째
+        self.run_for(control, clock, db, 23)
+        db.value = 3.0                                  # 또 바뀌어도 최대 2회라 더는 안 돌림
+        done = self.run_for(control, clock, db, 15)
+        self.assertEqual(control.restirs, 2)
+        self.assertIsNotNone(done)
+        self.assertEqual(control.summary()["restirs"], 2)
+        self.assertGreaterEqual(control.summary()["restir_extra_s"], 40)
 
 
 class PowerParseTests(unittest.TestCase):

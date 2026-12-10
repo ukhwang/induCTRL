@@ -37,6 +37,10 @@ SETTINGS_FIELDS = (
     ("fixed_seconds", ("control", "fixed_seconds"), "FIXED 모드 교반 시간 (초)", 5.0, 3600.0),
     ("max_run_seconds", ("control", "max_run_seconds"), "최대 교반 시간 (안전, 초)", 10.0, 7200.0),
     ("motor_rated_w", ("control", "motor_rated_w"), "모터 정격 전력 (W)", 0.1, 2000.0),
+    ("recheck_seconds", ("control", "recheck_seconds"), "멈춘 뒤 확인 시간 (초)", 0.0, 120.0),
+    ("recheck_delta", ("control", "recheck_delta"), "다시 교반 기준: 멈춘 뒤 바뀐 양 (V)", 0.01, 10.0),
+    ("restir_seconds", ("control", "restir_seconds"), "다시 교반 시간 (초)", 3.0, 600.0),
+    ("max_restirs", ("control", "max_restirs"), "다시 교반 최대 횟수 (0=끔)", 0.0, 5.0),
 )
 
 
@@ -84,6 +88,7 @@ def list_runs(db_path: str, limit: int = 200) -> List[Dict[str, Any]]:
             "decided_at_s": s.get("decided_at_s"),
             "energy_wh": s.get("energy_wh"),
             "stop_reason": s.get("stop_reason"),
+            "restirs": s.get("restirs"),
             "has_summary": bool(s),
         })
     return runs
@@ -266,18 +271,19 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
     rows = []
     for r in runs:
         rows.append(
-            "<tr><td>{created}</td><td>{mat}</td><td>{mode}</td><td>{label}</td><td>{on}</td><td>{dec}</td>"
+            "<tr><td>{created}</td><td>{mat}</td><td>{mode}</td><td>{label}</td><td>{on}</td><td>{dec}</td><td>{rs}</td>"
             "<td>{en}</td><td>{reason}</td><td>{status}</td><td><a href='/api/csv?id={qid}'>CSV</a></td></tr>".format(
                 created=e(_local_time(r["created_at"])),
                 mat=e(MATERIAL_TEXT.get(r["material"], r["material"] or "")),
                 mode=e(MODE_TEXT.get(r["control_mode"] or "", "—")),
                 label=e(r["label"]), on=_fmt(r["on_s"]), dec=_fmt(r["decided_at_s"]),
+                rs="—" if r.get("restirs") is None else "{}회".format(int(r["restirs"])),
                 en=_fmt(r["energy_wh"], 3),
                 reason=e(REASON_TEXT.get(r["stop_reason"] or "", r["stop_reason"] or ("진행 중" if not r["finished"] else "—"))),
                 status=e(r["final_status"] or ""), qid=e(r["id"])))
     table = ("<table class='runs'><tr><th>시작</th><th>재료</th><th>모드</th><th>메모</th><th>켜진 시간(초)</th>"
-             "<th>다 섞임 판정(초)</th><th>추정 에너지(Wh)</th><th>멈춘 이유</th><th>상태</th><th></th></tr>{}</table>"
-             ).format("".join(rows) if rows else "<tr><td colspan='10' class='muted'>아직 기록이 없습니다.</td></tr>")
+             "<th>다 섞임 판정(초)</th><th>다시 교반</th><th>에너지(Wh)</th><th>멈춘 이유</th><th>상태</th><th></th></tr>{}</table>"
+             ).format("".join(rows) if rows else "<tr><td colspan='11' class='muted'>아직 기록이 없습니다.</td></tr>")
 
     fields = []
     for key, _path, label, lo, hi in SETTINGS_FIELDS:
@@ -309,7 +315,7 @@ button{{font-size:16px;padding:8px 16px;border-radius:8px;border:0;background:#1
 .note{{padding:8px 12px;border-radius:8px}} .ok{{background:#e5f6ea}} .bad{{background:#fdeaea}}
 </style></head><body><main>
 <p><a href="/">← 실시간 화면</a></p>
-<h1>실험 결과</h1>
+<h1>실험 기록</h1>
 <p class="muted">에너지는 전력 센서가 없어서 <b>모터 정격 전력 × 켜진 시간</b>으로 추정한 값입니다.</p>
 {note}
 <h2>FIXED vs RULE (재료별 가장 최근 1번씩)</h2>

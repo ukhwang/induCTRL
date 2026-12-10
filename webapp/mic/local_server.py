@@ -244,6 +244,7 @@ LABELS = {
     "stop_requested": "MIC 정지 요청 기록", "modbus_response": "정지 요청 응답 기록",
     "stop_confirmed": "정지 확인", "stop_unconfirmed": "정지 미확인", "stop_observed": "정지 관측",
     "run_finished": "수집 종료", "error": "수집 오류", "speed_change": "속도 변경",
+    "recheck_started": "멈추고 확인 중", "restir_started": "덜 섞임 → 다시 교반", "recheck_ok": "확인 끝: 다 섞임 유지",
 }
 BATCH_COLUMNS = "batch_id, material, mode, scenario, created_at_utc, finished_at_utc, final_status"
 
@@ -407,7 +408,8 @@ class NoMotor:
 # --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
-NAV_LINK = '<a href="/results">실험 결과</a>\n        <span class="nav-ink"'
+NAV_OLD = '<a href="#compare" data-page="compare">결과 비교</a>'
+NAV_NEW = '<a href="/results">실험 기록</a>'   # 잘 안 쓰던 '결과 비교' 자리를 실험 기록으로
 
 
 class ResultsContext:
@@ -511,7 +513,7 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
                     self.send_error(404)
                     return
                 if route == "/" and ctx is not None:   # 위 메뉴에 '실험 결과' 링크
-                    data = data.decode("utf-8").replace('<span class="nav-ink"', NAV_LINK, 1).encode("utf-8")
+                    data = data.decode("utf-8").replace(NAV_OLD, NAV_NEW, 1).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Cache-Control", "no-cache")

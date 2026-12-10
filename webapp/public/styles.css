@@ -189,6 +189,7 @@ tr:last-child td { border: 0; }
 .rv-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .rv-badge { padding: 3px 10px; border-radius: 99px; border: 1px solid var(--line); font-size: 12px; font-weight: 650; color: var(--muted); font-variant-numeric: tabular-nums; }
 .rv-badge[data-run="on"] { color: #fff; background: #36745e; border-color: #36745e; }
+.rv-badge[data-run="check"] { color: #7a5a1f; background: #fbf3e2; border-color: #e6d3a8; }
 .rv-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .rv-tile { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--line); border-left: 3px solid var(--c); border-radius: 12px; }
 .rv-tile strong { font-size: 22px; font-variant-numeric: tabular-nums; }
