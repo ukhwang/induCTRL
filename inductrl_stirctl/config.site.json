@@ -4,9 +4,9 @@
   "host": "192.168.1.100",
   "port": 502,
   "unit_id": 1,
-  "read_timeout_s": 0.15,
+  "read_timeout_s": 1.0,
   "write_timeout_s": 1.0,
-  "cycle_budget_s": 0.4,
+  "cycle_budget_s": 1.0,
   "function_code": 4,
   "address_zero_based": null,
   "register_count": 2,
@@ -74,7 +74,7 @@
     }
   },
   "decision": {
-    "interval_seconds": 0.5,
+    "interval_seconds": 1.0,
     "window_seconds": 10.0,
     "min_stir_seconds": 30.0,
     "hold_seconds": 3.0,
@@ -152,9 +152,17 @@
     "_note_energy": "전력 센서가 없어서 에너지 = motor_rated_w(모터 정격 W) × 켜진 시간. 모터 라벨의 W 값으로 바꾸세요. fixed_seconds = FIXED(고정 시간) 모드에서 돌리는 초."
   },
   "temperature": {
-    "port": "auto",
+    "source": "adam",
+    "address_zero_based": null,
+    "register_type": "holding",
+    "data_type": "float32",
+    "word_order": "big",
+    "scale": 1.0,
+    "offset": 0.0,
+    "every_seconds": 2.0,
+    "port": "off",
     "baud": 115200,
-    "_note": "auto = /dev/ttyUSB*, /dev/ttyACM* 중 'TEMP' 를 보내는 포트를 자동으로 찾음"
+    "_note": "ESP32 온도는 ADAM 을 거쳐 들어옵니다(EdgeLink 태그 tempsensor:temperature). EdgeLink 의 Modbus 서버(슬레이브) 표에 이 태그를 넣고, 그 주소를 address_zero_based 에 적으세요(예: 40001 → 0, 40011 → 10). 비어 있으면 온도는 안 읽습니다. USB 로 ESP32 를 꽂을 때만 source 를 \"usb\", port 를 \"auto\" 로."
   },
   "_ml_judge_note": "선택 항목. 상부 탁도 ML 판정(자문 모드, 기록만). 규칙 판정·정지에는 영향 없음. 기본 꺼짐.",
   "ml_judge": {
@@ -163,5 +171,6 @@
     "model": "ml_top_judge_v1.json",
     "min_elapsed_s": 10.0,
     "confirm_cycles": 2
-  }
+  },
+  "_timeout_note": "2026-12-10: ADAM-3600 은 0.15초 안에 연결을 못 받아 읽기가 전부 timed out 났음 → 1.0초로 늘림(check.sh 와 같은 값). 1초에 한 번 읽습니다."
 }

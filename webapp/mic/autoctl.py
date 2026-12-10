@@ -483,6 +483,10 @@ class AdamDoDriver:
         self._client = None  # type: Any
         self._log = log
         self.writes = []  # type: list
+        # 끄기 전에 부를 함수(로컬 서버가 'stirctl 즉시 종료'를 넣음).
+        # ADAM 은 동시 연결을 잘 못 받아서, 읽기 연결을 먼저 끊어야 끄기가 바로 들어갑니다.
+        self.release_bus = None  # type: Optional[Callable[[], Any]]
+        self._sleep = time.sleep
 
     @classmethod
     def from_config(cls, cfg: Dict[str, Any], **kwargs: Any) -> "AdamDoDriver":
@@ -550,10 +554,17 @@ class AdamDoDriver:
         return None
 
     def stop(self) -> bool:
-        for _ in range(2):
-            if self._write(not self.on_value):
+        if self.release_bus is not None:
+            try:
+                self.release_bus()
+            except Exception as error:
+                self._log("읽기 연결 끊기 실패(계속 끕니다): {}".format(error))
+        for attempt in range(6):            # 새 연결로 빠르게 여러 번(끄기는 여러 번 보내도 결과 같음)
+            if self._write_once(not self.on_value):
                 self._log("ADAM 코일 {} 끄기 (모터 OFF)".format(self.coil))
                 return True
+            self._sleep(0.2)
+        self._log("!!! 모터 끄기 실패: 비상정지 버튼이나 모터 전원을 직접 끄세요 !!!")
         return False
 
     def close(self) -> None:

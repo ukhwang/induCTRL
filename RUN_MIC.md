@@ -38,13 +38,8 @@ sh check.sh
 - **상부 탁도 = 주소 0**, **전도도 = 주소 2** 에 숫자(전압)가 나오면 OK
 - 숫자가 안 나오면: ADAM 랜선, ADAM 전원, MIC 주소(192.168.1.10) 확인
 
-온도(ESP32) 확인:
-
-```
-sh temps.sh
-```
-
-`TEMP 23.50` 처럼 나오면 OK.
+온도는 **ESP32 → ADAM** 으로 들어옵니다 (EdgeLink 태그 `tempsensor:temperature`).
+MIC 는 ADAM 에서 온도를 읽습니다. 처음 한 번만 아래 "온도 설정" 을 하세요.
 
 ---
 
@@ -103,6 +98,46 @@ sh demo.sh
 
 ---
 
+## 온도 설정 (처음 한 번)
+
+1. EdgeLink 웹(https://192.168.1.100)에서 **Modbus 서버(슬레이브) 주소 표**를 엽니다.
+   AI_0 = 30001, DO_0 = 00003 이 나와 있던 그 화면입니다.
+2. 거기에 태그 `tempsensor:temperature` 를 **추가**합니다 (자료형 Float, 저장/적용).
+3. 표에 나온 주소를 봅니다. 예: `40011` → 숫자 **10** (`40001` 을 빼면 됨)
+   - `3xxxx` 로 나오면 `30001` 을 빼고, 아래 명령 끝에 `input` 을 붙이세요.
+4. MIC 에서 (10 자리에 내 숫자):
+
+```
+sh settemp.sh 10
+```
+
+`3xxxx` 주소였으면:
+
+```
+sh settemp.sh 10 input
+```
+
+5. 확인 (20~30 근처 숫자가 나오면 OK):
+
+```
+sh checktemp.sh
+```
+
+---
+
+## 비상 정지
+
+- 화면의 **정지** 버튼 = 센서 읽기를 먼저 끊고 모터를 바로 끕니다 (1초 안쪽).
+- 화면이 멈췄으면 새 터미널에서:
+
+```
+sh motoroff.sh
+```
+
+- 그래도 돌면 **모터 전원을 직접** 끄세요.
+
+---
+
 ## 문제 생겼을 때
 
 | 증상 | 해결 |
@@ -112,6 +147,7 @@ sh demo.sh
 | 화면에 BLOCKED / unmapped | 옛 `config.json` 으로 켠 것. 꼭 `sh start.sh` 로 켜세요 |
 | "미검증 판정" 표시 | 정상입니다. 기준값이 아직 임시라는 뜻 |
 | 맑은 물인데 "다 섞임" | 기준값이 임시라 그럴 수 있음. 실험으로 값 잰 뒤 결과 화면에서 조정 |
+| `Connection ... timed out` 가 계속 | 최신 ZIP 인지 확인(기다리는 시간 1초로 고침). EdgeLink 웹 창은 닫고 실행 |
 | `node: not found` | node 필요 없음. 위의 `sh` 명령만 쓰세요 |
 | 모터가 안 꺼진 것 같음 | `sh motoroff.sh` |
 
@@ -128,3 +164,5 @@ pkill -f local_server.py
 - 설정 파일: `inductrl_stirctl/config.site.json`
 - ADAM `192.168.1.100` · 상부 탁도 AI_0(주소 0) · 전도도 AI_2(주소 2) · 모터 DO_0(코일 주소 2, 끄기 = false)
 - 하부 탁도는 쓰지 않습니다.
+- 온도: ADAM 태그 `tempsensor:temperature` (주소는 `sh settemp.sh` 로 넣음)
+- ADAM 읽기 기다리는 시간 1초, 1초에 한 번 읽음

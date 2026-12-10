@@ -105,6 +105,8 @@ def handle_pdu(plant: FakePlant, pdu: bytes) -> bytes:
             else:
                 with plant.lock:
                     regs = list(plant.holding)
+                    hi, lo = struct.unpack(">HH", struct.pack(">f", 23.4))   # 온도 태그(주소 10)
+                    regs[10], regs[11] = hi, lo
             if addr + count > len(regs) or count < 1:
                 return error(2)
             return bytes([fc, count * 2]) + struct.pack(">" + "H" * count, *regs[addr:addr + count])

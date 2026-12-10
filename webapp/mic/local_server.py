@@ -679,12 +679,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.demo:
         import fake_adam
         temp = fake_adam.FakeTemp()
+    elif str(temp_block.get("source") or "").lower() == "adam":
+        LOGGER.info("온도는 ADAM 에서 읽습니다(temperature.source=adam, 주소 %s).", temp_block.get("address_zero_based"))
     elif str(temp_port).lower() not in ("off", "none", "no"):
         temp = TempReader(temp_port, int(temp_block.get("baud") or 115200), log=LOGGER.info).start()
 
     queue = LocalQueue(source=args.source, pin=args.pin)
     store = LocalStore(db)
     runner = StirRunner(python=sys.executable, cwd=str(stirctl_dir), db=db, mode="observe", config=config)
+    if hasattr(pwm, "release_bus"):
+        pwm.release_bus = runner.halt        # 끄기 전에 읽기 연결부터 비웁니다(빠른 정지)
     def load_settings() -> Dict[str, Any]:
         with open(config, encoding="utf-8") as fh:
             return control_settings(json.load(fh))

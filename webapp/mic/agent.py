@@ -275,6 +275,9 @@ class StirRunner:
         code = self._process.poll()
         if code is None:
             return None
+        if getattr(self, "_halted", False) and code is not None and code < 0:
+            code = 130                       # 모터 끄려고 우리가 끊은 것 = 정상 중단
+        self._halted = False
         info = {"code": code, "signal": -code if code is not None and code < 0 else None}
         self._log("stirctl 종료: code={} signal={}".format(info["code"], info["signal"]))
         self._process = None
@@ -302,6 +305,22 @@ class StirRunner:
                     pass
         info = self.poll()
         return {"stopped": True, "exit": info}
+
+    def halt(self, grace: float = 0.3) -> None:
+        """모터를 끄기 직전에 부릅니다: stirctl 을 바로 끝내 ADAM 연결을 비웁니다(기록 정리는 poll 이 함)."""
+        process = self._process
+        if process is None or process.poll() is not None:
+            return
+        self._halted = True
+        try:
+            process.send_signal(signal.SIGINT)
+            process.wait(timeout=grace)
+        except Exception:
+            try:
+                process.kill()
+                process.wait(timeout=1.0)
+            except Exception:
+                pass
 
     @property
     def last_exit(self) -> Optional[Dict[str, Any]]:

@@ -266,6 +266,15 @@ class AdamDoTests(unittest.TestCase):
         self.assertTrue(drv.stop())
         self.assertEqual(len(client.calls), 2)
 
+    def test_stop_frees_adam_connection_first(self):
+        drv, client = self.make(fail_times=3)
+        drv._sleep = lambda _s: None
+        order = []
+        drv.release_bus = lambda: order.append(("release", len(client.calls)))
+        self.assertTrue(drv.stop())
+        self.assertEqual(order, [("release", 0)])      # 읽기 연결을 먼저 비우고
+        self.assertEqual(len(client.calls), 4)          # 새 연결로 빠르게 다시 보냄
+
     def test_on_failure_reports_none(self):
         drv, client = self.make(connect_ok=False)
         self.assertIsNone(drv.set_speed(60))

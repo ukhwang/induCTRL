@@ -102,7 +102,7 @@ function init(root) {
 
   /* ── 입력 ──────────────────────────────────────────────────────────── */
   const readForm = () => ({
-    material: el.form.querySelector('input[name="lmaterial"]:checked')?.value ?? 'saltwater',
+    material: el.form.querySelector('input[name="lmaterial"]:checked')?.value ?? 'caco3',
     water_l: Number(el.water.value),
     solute_g: Number(el.solute.value),
     control_mode: [...el.mode.querySelectorAll('button')]

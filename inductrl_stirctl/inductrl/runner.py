@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, List, Optional, TextIO
 from . import actuator as actuator_mod
 from . import config as config_mod
 from . import db as db_mod
+from . import decode as decode_mod
 from . import modbus_io
 from . import sim as sim_mod
 from .acquisition import PlanItem, SampleSource, acquire_cycle
@@ -269,6 +270,7 @@ class BatchRunner:
                 db_mod.insert_decision(con, opts.batch_id, seq, res.t_eval, t_start, d.state, res.rpm,
                                        d.hold_s, d.verified, d.reasons)
                 self._ml_observe(con, res, t_start)
+                self._adam_temp(con, seq, res.t_eval, t_start)
                 if overrun is not None:
                     self._event(con, overrun, t_start)
                 for ev in res.events:
@@ -334,6 +336,34 @@ class BatchRunner:
         return RunSummary(opts.batch_id, final_status, seq, cand_t, self.stop_requested,
                           list(self.event_log),
                           self.actuator if isinstance(self.actuator, MockActuator) else None)
+
+    def _adam_temp(self, con: Any, seq: int, t_now: float, t_start: float) -> None:
+        """선택: ESP32 온도가 ADAM 을 거쳐 들어올 때(temperature.source="adam") 같은 연결로 읽습니다."""
+        tcfg = self.cfg.get("temperature")
+        if self.opts.mode == "mock" or not isinstance(tcfg, dict) or tcfg.get("source") != "adam":
+            return
+        if tcfg.get("address_zero_based") is None or self.source is None:
+            return
+        last = getattr(self, "_temp_last_t", None)
+        if last is not None and t_now - last < float(tcfg.get("every_seconds", 2.0)):
+            return
+        self._temp_last_t = t_now
+        ch = {"address_zero_based": int(tcfg["address_zero_based"]),
+              "register_type": tcfg.get("register_type") or "holding",
+              "data_type": tcfg.get("data_type") or "float32"}
+        try:
+            regs = self.source.read_channel("temp_c", ch)
+            raw = decode_mod.decode_registers(regs, ch["data_type"], tcfg.get("word_order") or "big")
+            value = decode_mod.to_engineering(raw, float(tcfg.get("scale", 1.0)), float(tcfg.get("offset", 0.0)))
+            status, err = "OK", None
+        except Exception as error:  # 온도는 판정에 안 쓰므로 실패해도 계속
+            value, regs, status, err = None, [], "READ_ERROR", str(error)[:200]
+        import json as _json
+        con.execute(
+            "INSERT INTO readings (batch_id, seq, channel, collected_at_utc, monotonic_s, elapsed_s, "
+            "raw_json, value, unit, status, error_detail) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (self.opts.batch_id, seq, "temp_c", utc_now_iso(), t_now, round(t_now - t_start, 6),
+             _json.dumps(list(regs)), value, "°C", status, err))
 
     def _ml_observe(self, con: Any, res: CycleResult, t_start: float) -> None:
         """자문 ML 판정: 상단 탁도를 한 주기씩 넣고 결과를 ml_judgments에 기록합니다.
