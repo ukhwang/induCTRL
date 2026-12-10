@@ -120,7 +120,7 @@ def compare(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 CSV_HEADERS = {"turbidity_top": "상부 탁도 (V)", "conductivity": "전도도 (V)", "temp_c": "온도 (°C)",
-               "power_w": "모터 전력 (W, 전원 전압×측정 전류)", "motor_on": "모터 (1=켜짐 0=꺼짐)"}
+               "power_w": "모터 전력 (W = 전원 전압×측정 전류)", "motor_on": "모터 (1=켜짐 0=꺼짐)"}
 STATE_TEXT = {"WAITING_START": "시작 대기", "BLOCKED": "판정 불가(설정 확인)", "MIN_STIR": "최소 교반 시간 중",
               "NOT_MET": "아직 덜 섞임", "HOLDING": "거의 다 섞임(유지 확인)", "CANDIDATE": "다 섞임 판정",
               "MET_AFTER_CANDIDATE": "다 섞임 유지"}
