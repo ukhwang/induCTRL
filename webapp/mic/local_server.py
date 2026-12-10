@@ -494,6 +494,9 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
             elif route == "/api/results" and ctx is not None:
                 runs = results.list_runs(ctx.db_path)
                 self._json(200, {"runs": runs, "compare": results.compare(runs), "settings": ctx.settings()})
+            elif route == "/api/csv/summary" and ctx is not None:
+                self._send(200, results.summary_csv(ctx.db_path).encode("utf-8"), "text/csv; charset=utf-8",
+                           {"Content-Disposition": 'attachment; filename="experiments-summary.csv"'})
             elif route == "/api/csv" and ctx is not None:
                 bid = (parse_qs(url.query).get("id") or [""])[0]
                 text = results.batch_csv(ctx.db_path, bid) if bid and len(bid) <= 250 else None
@@ -557,6 +560,20 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
                     self._json(200 if ok else 400, {"ok": ok, "message": message, "settings": ctx.settings()})
                 else:
                     self._results_page(message, ok)
+            elif route in ("/api/batch/rename", "/api/batch/delete") and ctx is not None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0 or length > 4096:
+                    self._results_page("요청이 비었거나 너무 깁니다.", False)
+                    return
+                raw = self.rfile.read(length).decode("utf-8", "replace")
+                form = {k: v[0] for k, v in parse_qs(raw, keep_blank_values=True).items()}
+                bid = str(form.get("id") or "")[:250]
+                if route.endswith("rename"):
+                    ok, message = results.rename_batch(ctx.db_path, bid, form.get("label", ""))
+                else:
+                    ok, message = results.delete_batch(ctx.db_path, bid)
+                LOGGER.info("기록 %s: %s %s", "이름" if route.endswith("rename") else "삭제", bid, message)
+                self._results_page(message, ok)
             elif route in ("/api/sim/start", "/api/sim/stop"):
                 # 비교 시뮬레이터는 브라우저 엔진(engine.js)으로 돌립니다.
                 self._json(503, {"ok": False, "error": "sim_disabled"})

@@ -65,12 +65,22 @@ class ResultsTests(unittest.TestCase):
 
     def test_csv_is_wide_by_seq(self):
         text = results.batch_csv(self.db, "b-rule")
-        self.assertTrue(text.startswith("﻿"))
-        lines = [l for l in text.splitlines() if not l.lstrip("﻿").startswith("#")]
-        self.assertEqual(lines[0], "seq,elapsed_s,time_utc,turbidity_top,conductivity,temp_c,power_w,motor_on")
+        self.assertTrue(text.startswith("\ufeff"))
+        lines = text.lstrip("\ufeff").splitlines()
+        self.assertTrue(lines[0].startswith("경과 시간 (초),시각 (한국),상부 탁도 (V),전도도 (V),온도 (°C),모터 전력 (W)"))
         self.assertEqual(len(lines), 4)
-        self.assertIn(",3.0,23.0,,1.0", lines[3])
+        self.assertIn(",3.0,23.0,,1,", lines[3])
         self.assertIsNone(results.batch_csv(self.db, "nope"))
+
+    def test_rename_and_delete(self):
+        ok, _ = results.rename_batch(self.db, "b-rule", "  첫 실험  ")
+        self.assertTrue(ok)
+        self.assertEqual(results.list_runs(self.db)[0]["label"], "첫 실험")
+        self.assertIn("첫 실험", results.summary_csv(self.db))
+        ok, _ = results.delete_batch(self.db, "b-fixed")
+        self.assertTrue(ok)
+        self.assertEqual([r["id"] for r in results.list_runs(self.db)], ["b-rule"])
+        self.assertIsNone(results.batch_csv(self.db, "b-fixed"))
 
     def test_save_settings_validates_and_writes(self):
         cfg_path = os.path.join(self.dir, "cfg.json")

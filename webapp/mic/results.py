@@ -63,6 +63,10 @@ def list_runs(db_path: str, limit: int = 200) -> List[Dict[str, Any]]:
     try:
         rows = con.execute("SELECT batch_id, material, created_at_utc, finished_at_utc, final_status FROM batches "
                            "ORDER BY created_at_utc DESC, batch_id DESC LIMIT ?", (limit,)).fetchall()
+        try:
+            labels = {r[0]: r[1] for r in con.execute("SELECT batch_id, label FROM ui_labels")}
+        except sqlite3.Error:
+            labels = {}
         summaries = {}  # type: Dict[str, Dict[str, Any]]
         for e in con.execute("SELECT batch_id, detail_json FROM events WHERE event_type = 'run_summary' ORDER BY id"):
             try:
@@ -80,7 +84,8 @@ def list_runs(db_path: str, limit: int = 200) -> List[Dict[str, Any]]:
             "id": r["batch_id"],
             "material": s.get("material") or r["material"],
             "control_mode": s.get("control_mode"),
-            "label": s.get("label") or "",
+            "label": labels.get(r["batch_id"]) or s.get("label") or "",
+            "energy_note": s.get("energy_note"),
             "created_at": r["created_at_utc"],
             "finished": r["finished_at_utc"] is not None,
             "final_status": r["final_status"],
@@ -113,8 +118,32 @@ def compare(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+CSV_HEADERS = {"turbidity_top": "상부 탁도 (V)", "conductivity": "전도도 (V)", "temp_c": "온도 (°C)",
+               "power_w": "모터 전력 (W)", "motor_on": "모터 (1=켜짐 0=꺼짐)"}
+STATE_TEXT = {"WAITING_START": "시작 대기", "BLOCKED": "판정 불가(설정 확인)", "MIN_STIR": "최소 교반 시간 중",
+              "NOT_MET": "아직 덜 섞임", "HOLDING": "거의 다 섞임(유지 확인)", "CANDIDATE": "다 섞임 판정",
+              "MET_AFTER_CANDIDATE": "다 섞임 유지"}
+EVENT_TEXT = {"batch_started": "교반 시작", "candidate": "다 섞임 판정", "stop_requested": "모터 끔",
+              "stop_confirmed": "모터 꺼짐 확인", "stop_unconfirmed": "모터 꺼짐 확인 안 됨!",
+              "recheck_started": "멈추고 확인 시작", "restir_started": "덜 섞임 → 다시 교반",
+              "recheck_ok": "확인 끝: 다 섞임 유지", "run_finished": "기록 끝"}
+
+
+def _kst(text: Any) -> str:
+    from datetime import datetime, timedelta, timezone
+    if not text:
+        return ""
+    try:
+        at = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return str(text)
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return at.astimezone(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def batch_csv(db_path: str, batch_id: str) -> Optional[str]:
-    """배치 하나를 '한 줄 = 한 번 측정' 표로. 엑셀에서 바로 열리게 BOM 을 붙입니다."""
+    """배치 하나를 '한 줄 = 1초 측정' 표로. 머리줄은 한글+단위, 엑셀에서 한글이 안 깨지게 BOM."""
     con = _connect(db_path)
     if con is None:
         return None
@@ -125,7 +154,9 @@ def batch_csv(db_path: str, batch_id: str) -> Optional[str]:
         rows = con.execute("SELECT seq, elapsed_s, collected_at_utc, channel, value, status FROM readings "
                            "WHERE batch_id = ? AND channel IN ({}) ORDER BY seq, id".format(marks),
                            (batch_id,) + CSV_CHANNELS).fetchall()
-        events = con.execute("SELECT event_type, elapsed_s, detail_json FROM events WHERE batch_id = ? ORDER BY id",
+        states = {r["seq"]: r["state"] for r in con.execute(
+            "SELECT seq, state FROM decision_log WHERE batch_id = ? ORDER BY id", (batch_id,))}
+        events = con.execute("SELECT event_type, elapsed_s FROM events WHERE batch_id = ? ORDER BY id",
                              (batch_id,)).fetchall()
     except sqlite3.Error:
         return None
@@ -133,21 +164,106 @@ def batch_csv(db_path: str, batch_id: str) -> Optional[str]:
         con.close()
     table = {}  # type: Dict[int, Dict[str, Any]]
     for r in rows:
-        line = table.setdefault(r["seq"], {"seq": r["seq"], "elapsed_s": r["elapsed_s"], "time_utc": r["collected_at_utc"]})
+        line = table.setdefault(r["seq"], {"elapsed_s": r["elapsed_s"], "time": r["collected_at_utc"]})
+        if r["channel"] in ("turbidity_top", "conductivity") or line.get("elapsed_s") is None:
+            line["elapsed_s"], line["time"] = r["elapsed_s"], r["collected_at_utc"]   # ADAM 측정 시각 기준
         if r["status"] == "OK" and r["value"] is not None:
             line[r["channel"]] = r["value"]
+    seqs = sorted(table)
+    times = [(table[q]["elapsed_s"] or 0.0) for q in seqs]
+    notes = {}  # type: Dict[int, List[str]]
+    for e in events:
+        text = EVENT_TEXT.get(e["event_type"])
+        if not text or not seqs or e["elapsed_s"] is None:
+            continue
+        idx = min(range(len(seqs)), key=lambda i: abs(times[i] - float(e["elapsed_s"])))
+        notes.setdefault(seqs[idx], []).append(text)
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["# batch_id", batch_id])
-    for e in events:
-        if e["event_type"] in ("run_summary", "candidate", "stop_requested", "stop_confirmed", "stop_unconfirmed"):
-            w.writerow(["# event", e["event_type"], e["elapsed_s"], e["detail_json"]])
-    w.writerow(["seq", "elapsed_s", "time_utc"] + list(CSV_CHANNELS))
-    for seq in sorted(table):
-        line = table[seq]
-        w.writerow([line["seq"], round(line["elapsed_s"] or 0, 2), line["time_utc"]] +
-                   ["" if line.get(c) is None else line[c] for c in CSV_CHANNELS])
-    return "﻿" + buf.getvalue()
+    w.writerow(["경과 시간 (초)", "시각 (한국)"] + [CSV_HEADERS[c] for c in CSV_CHANNELS] + ["판정 상태", "일어난 일"])
+    for q in seqs:
+        line = table[q]
+        values = []
+        for c in CSV_CHANNELS:
+            v = line.get(c)
+            values.append("" if v is None else (int(v) if c == "motor_on" else round(float(v), 4)))
+        w.writerow([round(line["elapsed_s"] or 0, 1), _kst(line["time"])] + values +
+                   [STATE_TEXT.get(states.get(q) or "", states.get(q) or ""), " / ".join(notes.get(q, []))])
+    return "\ufeff" + buf.getvalue()
+
+
+def summary_csv(db_path: str) -> str:
+    """모든 실험 한 줄씩 (실험 기록 표와 같은 내용)."""
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["시작 (한국)", "이름", "재료", "모드", "켜진 시간 (초)", "다 섞임 판정 (초)", "다시 교반 (회)",
+                "에너지 (Wh)", "에너지 방식", "멈춘 이유", "상태", "기록 ID"])
+    for r in list_runs(db_path):
+        w.writerow([_kst(r["created_at"]), r["label"], MATERIAL_TEXT.get(r["material"], r["material"] or ""),
+                    MODE_TEXT.get(r["control_mode"] or "", ""), "" if r["on_s"] is None else r["on_s"],
+                    "" if r["decided_at_s"] is None else r["decided_at_s"],
+                    "" if r.get("restirs") is None else r["restirs"],
+                    "" if r["energy_wh"] is None else r["energy_wh"], r.get("energy_note") or "",
+                    REASON_TEXT.get(r["stop_reason"] or "", r["stop_reason"] or ""), r["final_status"] or "", r["id"]])
+    return "\ufeff" + buf.getvalue()
+
+
+# --------------------------------------------------------------------------- #
+# 이름 바꾸기 · 지우기
+# --------------------------------------------------------------------------- #
+def _write_connect(db_path: str) -> Optional[sqlite3.Connection]:
+    if not os.path.exists(db_path):
+        return None
+    con = sqlite3.connect(db_path, timeout=3)
+    con.execute("PRAGMA busy_timeout=3000")
+    con.execute("CREATE TABLE IF NOT EXISTS ui_labels (batch_id TEXT PRIMARY KEY, label TEXT NOT NULL)")
+    return con
+
+
+def rename_batch(db_path: str, batch_id: str, label: str) -> Tuple[bool, str]:
+    label = " ".join(str(label or "").split())[:40]
+    con = _write_connect(db_path)
+    if con is None:
+        return False, "기록 파일이 없습니다."
+    try:
+        with con:
+            if con.execute("SELECT 1 FROM batches WHERE batch_id = ?", (batch_id,)).fetchone() is None:
+                return False, "그 기록을 찾지 못했습니다."
+            if label:
+                con.execute("INSERT INTO ui_labels (batch_id, label) VALUES (?, ?) "
+                            "ON CONFLICT(batch_id) DO UPDATE SET label = excluded.label", (batch_id, label))
+            else:
+                con.execute("DELETE FROM ui_labels WHERE batch_id = ?", (batch_id,))
+        return True, "이름을 바꿨습니다: {}".format(label or "(이름 없음)")
+    except sqlite3.Error as error:
+        return False, "이름 바꾸기 실패: {}".format(error)
+    finally:
+        con.close()
+
+
+def delete_batch(db_path: str, batch_id: str) -> Tuple[bool, str]:
+    con = _write_connect(db_path)
+    if con is None:
+        return False, "기록 파일이 없습니다."
+    try:
+        row = con.execute("SELECT final_status, finished_at_utc FROM batches WHERE batch_id = ?",
+                          (batch_id,)).fetchone()
+        if row is None:
+            return False, "그 기록을 찾지 못했습니다."
+        if row[0] == "RUNNING" and row[1] is None:
+            return False, "지금 교반 중인 기록은 지울 수 없습니다. 끝난 뒤에 지우세요."
+        tables = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        with con:
+            for name in tables:
+                cols = [c[1] for c in con.execute('PRAGMA table_info("{}")'.format(name.replace('"', '')))]
+                if "batch_id" in cols and name != "batches":
+                    con.execute('DELETE FROM "{}" WHERE batch_id = ?'.format(name.replace('"', '')), (batch_id,))
+            con.execute("DELETE FROM batches WHERE batch_id = ?", (batch_id,))
+        return True, "기록을 지웠습니다."
+    except sqlite3.Error as error:
+        return False, "지우기 실패: {}".format(error)
+    finally:
+        con.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -271,7 +387,10 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
     rows = []
     for r in runs:
         rows.append(
-            "<tr><td>{created}</td><td>{mat}</td><td>{mode}</td><td>{label}</td><td>{on}</td><td>{dec}</td><td>{rs}</td>"
+            "<tr><td>{created}</td><td>{mat}</td><td>{mode}</td>"
+            "<td><form class='inline' method='post' action='/api/batch/rename'><input type='hidden' name='id' value='{qid}'>"
+            "<input name='label' value='{label}' maxlength='40' placeholder='이름 넣기' aria-label='이름'>"
+            "<button class='small' type='submit'>바꾸기</button></form></td><td>{on}</td><td>{dec}</td><td>{rs}</td>"
             "<td>{en}</td><td>{reason}</td><td>{status}</td><td><a href='/api/csv?id={qid}'>CSV</a></td></tr>".format(
                 created=e(_local_time(r["created_at"])),
                 mat=e(MATERIAL_TEXT.get(r["material"], r["material"] or "")),
@@ -281,9 +400,14 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
                 en=_fmt(r["energy_wh"], 3),
                 reason=e(REASON_TEXT.get(r["stop_reason"] or "", r["stop_reason"] or ("진행 중" if not r["finished"] else "—"))),
                 status=e(r["final_status"] or ""), qid=e(r["id"])))
-    table = ("<table class='runs'><tr><th>시작</th><th>재료</th><th>모드</th><th>메모</th><th>켜진 시간(초)</th>"
-             "<th>다 섞임 판정(초)</th><th>다시 교반</th><th>에너지(Wh)</th><th>멈춘 이유</th><th>상태</th><th></th></tr>{}</table>"
-             ).format("".join(rows) if rows else "<tr><td colspan='11' class='muted'>아직 기록이 없습니다.</td></tr>")
+        rows[-1] = rows[-1].replace("</tr>", (
+            "<td><form class='inline' method='post' action='/api/batch/delete' "
+            "onsubmit=\"return confirm('이 기록을 지울까요? 되돌릴 수 없습니다.')\">"
+            "<input type='hidden' name='id' value='{}'><button class='small danger' type='submit'>지우기</button>"
+            "</form></td></tr>").format(e(r["id"])))
+    table = ("<table class='runs'><tr><th>시작</th><th>재료</th><th>모드</th><th>이름</th><th>켜진 시간(초)</th>"
+             "<th>다 섞임 판정(초)</th><th>다시 교반</th><th>에너지(Wh)</th><th>멈춘 이유</th><th>상태</th><th>CSV</th><th></th></tr>{}</table>"
+             ).format("".join(rows) if rows else "<tr><td colspan='12' class='muted'>아직 기록이 없습니다.</td></tr>")
 
     fields = []
     for key, _path, label, lo, hi in SETTINGS_FIELDS:
@@ -312,15 +436,18 @@ form.settings{{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1
 form.settings label{{display:flex;flex-direction:column;font-size:14px;gap:4px}}
 form.settings input{{font-size:16px;padding:6px;border:1px solid #c8d0d7;border-radius:6px}}
 button{{font-size:16px;padding:8px 16px;border-radius:8px;border:0;background:#12202b;color:#fff;cursor:pointer}}
-.note{{padding:8px 12px;border-radius:8px}} .ok{{background:#e5f6ea}} .bad{{background:#fdeaea}}
+.note{{padding:8px 12px;border-radius:8px}}
+form.inline{{display:flex;gap:4px;margin:0}} form.inline input{{font-size:14px;padding:4px 6px;border:1px solid #c8d0d7;border-radius:6px;min-width:110px}}
+button.small{{font-size:13px;padding:4px 10px;white-space:nowrap}} .runs th,.runs td{{white-space:nowrap}} button.danger{{background:#b3261e}} .ok{{background:#e5f6ea}} .bad{{background:#fdeaea}}
 </style></head><body><main>
 <p><a href="/">← 실시간 화면</a></p>
 <h1>실험 기록</h1>
-<p class="muted">에너지는 전력 센서가 없어서 <b>모터 정격 전력 × 켜진 시간</b>으로 추정한 값입니다.</p>
+<p class="muted">에너지: 전력 센서(INA226) 값이 있으면 <b>측정값</b>, 없으면 <b>모터 정격 전력 × 켜진 시간</b> 추정입니다.</p>
 {note}
 <h2>FIXED vs RULE (재료별 가장 최근 1번씩)</h2>
 <div class="cards">{cards}</div>
 <h2>모든 실험</h2>
+<p class="muted">이름 칸에 쓰고 <b>바꾸기</b>. CSV = 그 실험의 1초마다 센서 값(상부 탁도·전도도·온도·전력·모터·판정). <a href="/api/csv/summary">모든 실험 요약 CSV</a></p>
 {table}
 <h2>기준값 바꾸기 (다음 교반부터 적용)</h2>
 <form class="settings" method="post" action="/api/settings">{fields}<div><button type="submit">저장</button></div></form>
