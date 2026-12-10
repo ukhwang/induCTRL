@@ -507,7 +507,7 @@ def parse_power_line(line: str) -> Optional[float]:
 class PowerReader(TempReader):
     """아두이노(INA226) USB 줄에서 전력(W)을 읽습니다. 포트·속도는 자동으로 찾습니다."""
 
-    BAUDS = (115200, 9600, 57600)
+    BAUDS = (9600, 115200, 57600)
 
     def __init__(self, port: str = "auto", baud: Any = "auto", log: Callable[[str], None] = print,
                  open_serial: Optional[Callable[[], Any]] = None) -> None:
@@ -557,7 +557,14 @@ class PowerReader(TempReader):
                         raw = handle.readline()
                     except Exception:
                         break
-                    if raw and self._parse(raw.decode("ascii", "replace")) is not None:
+                    text = raw.decode("ascii", "replace") if raw else ""
+                    if text and ("INA226" in text or "SHUNT CHECK" in text.upper()) and \
+                            parse_power_line(text) is None:
+                        self.found_port = port
+                        self._log("아두이노 발견({} {}bps), 그런데 전력(W) 값을 안 보냅니다: '{}'. "
+                                  "arduino/ina226_power 스케치를 올려 주세요.".format(port, baud, text.strip()))
+                        return handle
+                    if text and self._parse(text) is not None:
                         self.found_port = port
                         self._log("전력 센서(아두이노) 발견: {} {}bps".format(port, baud))
                         self.feed(raw.decode("ascii", "replace"))
