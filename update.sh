@@ -18,6 +18,8 @@ if os.path.exists(mine_p):
         if t_old.get(k) is not None:
             t_new[k] = t_old[k]
     for k in ("supply_voltage", "current_offset_a", "mode"):
+        if k == "supply_voltage" and (mine.get("power") or {}).get(k) == 12.0:
+            continue   # 12.0 은 예전 기본값(내가 바꾼 값 아님) → 새 기본값(24V) 사용
         if (mine.get("power") or {}).get(k) is not None:
             new.setdefault("power", {})[k] = mine["power"][k]
     for k, v in (mine.get("control") or {}).items():

@@ -45,7 +45,7 @@ export const SENSOR_CHANNELS = [
     unit: '',
     precision: 0,
     path: 'ADAM DO0',
-    wiring: 'DO0 → 릴레이(R1T) → 모터 12V',
+    wiring: 'DO0 → 릴레이(R1T) → 모터 24V',
     keys: ['motor_on'],
     text: { 0: '꺼짐', 1: '켜짐' },
     range: 'MIC 가 보낸 켜기/끄기 명령',

@@ -180,9 +180,9 @@
   "power": {
     "port": "auto",
     "baud": "auto",
-    "_note": "2026-12-10: INA226 가 GND 쪽에 있어서 Voltage 가 0.25V 로만 나옴 → 전력 = supply_voltage(모터 전원 V) × (|Current| − current_offset_a). 모터 전원이 24V 면 supply_voltage 를 24 로(실험 기록 화면에서 바꿀 수 있음). 아두이노 Power 값을 그대로 쓰려면 mode 를 \"sensor\" 로.",
+    "_note": "2026-12-10: INA226 가 GND 쪽에 있어서 Voltage 가 0.25V 로만 나옴 → 전력 = supply_voltage(모터 전원 V) × (|Current| − current_offset_a). 모터 전원 24V(2026-12-10 기준). 다르면 실험 기록 화면에서 바꾸기(실험 기록 화면에서 바꿀 수 있음). 아두이노 Power 값을 그대로 쓰려면 mode 를 \"sensor\" 로.",
     "mode": "supply_x_current",
-    "supply_voltage": 12.0,
+    "supply_voltage": 24.0,
     "current_offset_a": 0.038
   }
 }
