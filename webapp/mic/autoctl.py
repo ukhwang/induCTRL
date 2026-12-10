@@ -647,11 +647,15 @@ class PowerReader(TempReader):
             self.found_port = self.port
             return self._open()
         ports = self.candidates() if self.auto else [self.port]
+        denied = []
         for port in ports:
             for baud in self.bauds:
                 self.baud = baud
                 try:
                     handle = self._open_port(port)
+                except PermissionError:
+                    denied.append(port)
+                    break
                 except Exception:
                     break
                 deadline = time.monotonic() + 4.0      # 포트를 열면 아두이노가 재부팅됩니다
@@ -664,8 +668,8 @@ class PowerReader(TempReader):
                     if text and ("INA226" in text or "SHUNT CHECK" in text.upper()) and \
                             parse_power_line(text) is None:
                         self.found_port = port
-                        self._log("아두이노 발견({} {}bps), 그런데 전력(W) 값을 안 보냅니다: '{}'. "
-                                  "arduino/ina226_power 스케치를 올려 주세요.".format(port, baud, text.strip()))
+                        self._log("아두이노 발견({} {}bps): '{}' — 전력 줄을 기다립니다.".format(
+                            port, baud, text.strip()))
                         return handle
                     if text and self._parse(text) is not None:
                         self.found_port = port
@@ -676,6 +680,9 @@ class PowerReader(TempReader):
                     handle.close()
                 except Exception:
                     pass
+        if denied:
+            raise PermissionError("USB 포트 권한 없음({}). 한 번만: sudo usermod -aG dialout $USER 후 재부팅".format(
+                ", ".join(denied)))
         raise FileNotFoundError("전력 줄을 보내는 USB 포트가 없습니다 (아두이노 USB·시리얼 모니터 닫기 확인)")
 
     def _loop(self) -> None:
