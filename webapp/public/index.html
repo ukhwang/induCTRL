@@ -54,22 +54,37 @@
         </div>
 
         <label class="sim-field">
-          <span class="label">물 투입량 <output id="live-water-out">10 L</output></span>
-          <input id="live-water" type="range" min="2" max="30" step="1" value="10">
+          <span class="label">물 투입량 <output id="live-water-out">1 L</output></span>
+          <input id="live-water" type="range" min="0.1" max="1" step="0.1" value="1">
         </label>
         <label class="sim-field">
-          <span class="label">용질 투입량 <output id="live-solute-out">500 g</output></span>
-          <input id="live-solute" type="range" min="50" max="2000" step="50" value="500">
+          <span class="label">용질 투입량 <output id="live-solute-out">100 g</output></span>
+          <input id="live-solute" type="range" min="10" max="200" step="10" value="100">
         </label>
 
         <div class="sim-block">
           <span class="label">제어 모드</span>
           <div class="segment" id="live-mode" role="group" aria-label="제어 모드">
-            <button type="button" data-mode="fixed">FIXED</button>
+            <button type="button" data-mode="fixed" title="작업자가 보고 다 섞였을 때 '교반 정지'를 누름">RUNNING</button>
             <button type="button" data-mode="rule" aria-pressed="true">RULE</button>
             <button type="button" data-mode="ai">AI</button>
           </div>
         </div>
+
+        <fieldset id="rule-panel" class="rule-panel" hidden>
+          <legend>RULE 목표 (상부 탁도 센서 기준) — 교반 시작 때 저장돼서 다음에도 남아요</legend>
+          <p id="rule-hint" class="sim-note" hidden></p>
+          <div class="rule-grid">
+            <label>목표 탁도 최소 (V)<input data-key="turbidity_top_min" type="number" step="any" placeholder="비우면 안 씀"></label>
+            <label>목표 탁도 최대 (V)<input data-key="turbidity_top_max" type="number" step="any" placeholder="비우면 안 씀"></label>
+            <label>흔들림 허용폭 (V)<input data-key="turbidity_max_range" type="number" step="any" min="0.001" max="5"></label>
+            <label>안정 유지 시간 (초)<input data-key="hold_seconds" type="number" step="any" min="0" max="60"></label>
+            <label>최소 교반 시간 (초)<input data-key="min_stir_seconds" type="number" step="any" min="0" max="600"></label>
+            <label>최대 교반 시간 (초, 안전)<input data-key="max_run_seconds" type="number" step="any" min="10" max="7200"></label>
+            <label>맑은 물 기준값 (V)<input data-key="clear_water_v" type="number" step="any" placeholder="비우면 안 씀"></label>
+          </div>
+          <p class="sim-note">다 섞임 = 탁도가 목표 범위 안 + 10초 동안 흔들림이 허용폭보다 작음 + 그 상태가 유지 시간만큼 계속. 맑은 물 기준값 근처면 '섞을 재료 없음'으로 멈춤.</p>
+        </fieldset>
 
         <label class="sim-field">
           <span class="label">교반 세기 <output id="live-rpm-out">60 %</output></span>
@@ -90,6 +105,7 @@
           <button id="live-start" class="control primary" type="submit">교반 시작</button>
           <button id="live-stop" class="control danger" type="button">비상 정지</button>
         </div>
+        <p id="live-mode-help" class="sim-note">RULE: 센서가 다 섞임을 판단해 자동 정지 · AI: 빠르게 시작 후 자동 정지</p>
         <p id="live-note" class="sim-note" role="status"></p>
       </form>
 

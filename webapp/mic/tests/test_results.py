@@ -61,7 +61,7 @@ class ResultsTests(unittest.TestCase):
         cmp = {c["material"]: c for c in results.compare(runs)}
         self.assertEqual(cmp["saltwater"]["time_saved_pct"], 50.0)
         self.assertEqual(cmp["saltwater"]["energy_saved_pct"], 50.0)
-        self.assertIsNone(cmp["caco3"]["time_saved_pct"])
+        self.assertNotIn("caco3", cmp)
 
     def test_csv_is_wide_by_seq(self):
         text = results.batch_csv(self.db, "b-rule")
@@ -71,6 +71,19 @@ class ResultsTests(unittest.TestCase):
         self.assertEqual(len(lines), 4)
         self.assertIn(",3.0,23.0,,1,", lines[3])
         self.assertIsNone(results.batch_csv(self.db, "nope"))
+
+    def test_nullable_target_and_hint(self):
+        cfg_path = os.path.join(self.dir, "c.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({"decision": {"caco3_top": {"turbidity_top_min": 1.0}}, "control": {}}, fh)
+        ok, _ = results.save_settings(cfg_path, {"turbidity_top_min": "", "clear_water_v": "4.1"})
+        self.assertTrue(ok)
+        cfg = json.load(open(cfg_path))
+        self.assertIsNone(cfg["decision"]["caco3_top"]["turbidity_top_min"])
+        self.assertEqual(cfg["control"]["clear_water_v"], 4.1)
+        runs = [{"control_mode": "rule", "stop_turbidity_v": 2.0, "id": "a"},
+                {"control_mode": "fixed", "stop_turbidity_v": 3.5, "id": "b", "label": "", "created_at": "", "on_s": 40}]
+        self.assertEqual(results.running_hint(runs)["stop_turbidity_v"], 3.5)
 
     def test_rename_and_delete(self):
         ok, _ = results.rename_batch(self.db, "b-rule", "  첫 실험  ")
@@ -86,12 +99,12 @@ class ResultsTests(unittest.TestCase):
         cfg_path = os.path.join(self.dir, "cfg.json")
         with open(cfg_path, "w") as fh:
             json.dump({"decision": {"saltwater": {"conductivity_max_range": 0.05}}, "control": {}}, fh)
-        ok, msg = results.save_settings(cfg_path, {"conductivity_max_range": "0.08", "fixed_seconds": "90"})
+        ok, msg = results.save_settings(cfg_path, {"conductivity_max_range": "0.08", "max_run_seconds": "90"})
         self.assertTrue(ok, msg)
         cfg = json.load(open(cfg_path))
         self.assertEqual(cfg["decision"]["saltwater"]["conductivity_max_range"], 0.08)
-        self.assertEqual(cfg["control"]["fixed_seconds"], 90.0)
-        ok, msg = results.save_settings(cfg_path, {"fixed_seconds": "-3"})
+        self.assertEqual(cfg["control"]["max_run_seconds"], 90.0)
+        ok, msg = results.save_settings(cfg_path, {"max_run_seconds": "-3"})
         self.assertFalse(ok)
         ok, msg = results.save_settings(cfg_path, {"hold_seconds": "abc"})
         self.assertFalse(ok)
@@ -140,11 +153,11 @@ class HttpTests(unittest.TestCase):
         with urllib.request.urlopen(self.base + "/api/results") as r:
             body = json.loads(r.read().decode("utf-8"))
             self.assertEqual(body["compare"][0]["time_saved_pct"], 50.0)
-        req = urllib.request.Request(self.base + "/api/settings", data=b"fixed_seconds=60&window_seconds=",
+        req = urllib.request.Request(self.base + "/api/settings", data=b"max_run_seconds=60&window_seconds=",
                                      headers={"Content-Type": "application/x-www-form-urlencoded"})
         with urllib.request.urlopen(req) as r:
             self.assertIn("저장했습니다", r.read().decode("utf-8"))
-        self.assertEqual(json.load(open(self.cfg))["control"]["fixed_seconds"], 60.0)
+        self.assertEqual(json.load(open(self.cfg))["control"]["max_run_seconds"], 60.0)
 
 
 class FakeAdamTests(unittest.TestCase):

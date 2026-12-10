@@ -17,32 +17,39 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 CSV_CHANNELS = ("turbidity_top", "conductivity", "temp_c", "power_w", "motor_on")
-MODE_TEXT = {"fixed": "FIXED(고정 시간)", "rule": "RULE(자동 정지)", "ai": "AI(자동+감속)"}
+MODE_TEXT = {"fixed": "RUNNING(작업자 판단)", "rule": "RULE(자동 정지)", "ai": "AI(자동+감속)"}
 MATERIAL_TEXT = {"saltwater": "소금물", "caco3": "탄산칼슘", "caco3_top": "탄산칼슘(상부 탁도)"}
 REASON_TEXT = {
     "mix_complete": "다 섞여서 자동 정지",
     "fixed_time": "정해진 시간 끝",
     "max_run_time": "최대 시간 안전 정지",
     "sensor_stale": "센서 끊김 안전 정지",
-    "manual_or_exit": "정지 버튼 / 프로그램 종료",
+    "manual_or_exit": "정지 버튼 (작업자)",
+    "no_material": "섞을 재료 없음(맑은 물)",
 }
 
 # 화면에서 바꿀 수 있는 값: (키, 설정 경로, 이름, 최소, 최대)
 SETTINGS_FIELDS = (
     ("conductivity_max_range", ("decision", "saltwater", "conductivity_max_range"), "소금물: 흔들림 기준 (V)", 0.001, 5.0),
+    ("turbidity_top_min", ("decision", "caco3_top", "turbidity_top_min"), "RULE 목표: 상부 탁도 최소 (V, 비우면 안 씀)", -12.0, 12.0),
+    ("turbidity_top_max", ("decision", "caco3_top", "turbidity_top_max"), "RULE 목표: 상부 탁도 최대 (V, 비우면 안 씀)", -12.0, 12.0),
     ("turbidity_max_range", ("decision", "caco3_top", "turbidity_max_range"), "탄산칼슘: 흔들림 기준 (V)", 0.001, 5.0),
     ("window_seconds", ("decision", "window_seconds"), "흔들림을 보는 시간 (초)", 2.0, 120.0),
     ("hold_seconds", ("decision", "hold_seconds"), "조건 유지 시간 (초)", 0.0, 60.0),
     ("min_stir_seconds", ("decision", "min_stir_seconds"), "최소 교반 시간 (초)", 0.0, 600.0),
-    ("fixed_seconds", ("control", "fixed_seconds"), "FIXED 모드 교반 시간 (초)", 5.0, 3600.0),
     ("max_run_seconds", ("control", "max_run_seconds"), "최대 교반 시간 (안전, 초)", 10.0, 7200.0),
     ("motor_rated_w", ("control", "motor_rated_w"), "모터 정격 전력 (W)", 0.1, 2000.0),
     ("recheck_seconds", ("control", "recheck_seconds"), "멈춘 뒤 확인 시간 (초)", 0.0, 120.0),
     ("recheck_delta", ("control", "recheck_delta"), "다시 교반 기준: 멈춘 뒤 바뀐 양 (V)", 0.01, 10.0),
     ("restir_seconds", ("control", "restir_seconds"), "다시 교반 시간 (초)", 3.0, 600.0),
     ("max_restirs", ("control", "max_restirs"), "다시 교반 최대 횟수 (0=끔)", 0.0, 5.0),
+    ("no_material_range", ("control", "no_material_range"), "맑은 물 판단: 교반 내내 탁도 변화가 이보다 작으면 (V)", 0.0, 5.0),
+    ("clear_water_v", ("control", "clear_water_v"), "맑은 물 탁도 값 (V, 비우면 안 씀)", 0.0, 12.0),
     ("supply_voltage", ("power", "supply_voltage"), "모터 전원 전압 (V, 전력 = 전압 × 측정 전류) ※ start.sh 다시 켜야 적용", 1.0, 60.0),
 )
+
+# 비우면 '안 씀'(null)으로 저장되는 칸
+NULLABLE = {"turbidity_top_min", "turbidity_top_max", "clear_water_v"}
 
 
 # --------------------------------------------------------------------------- #
@@ -95,26 +102,48 @@ def list_runs(db_path: str, limit: int = 200) -> List[Dict[str, Any]]:
             "energy_wh": s.get("energy_wh"),
             "stop_reason": s.get("stop_reason"),
             "restirs": s.get("restirs"),
+            "energy_j": s.get("energy_j"),
+            "power_avg_w": s.get("power_avg_w"),
+            "power_max_w": s.get("power_max_w"),
+            "energy_measured": s.get("energy_measured"),
+            "stop_turbidity_v": s.get("stop_turbidity_v"),
             "has_summary": bool(s),
         })
     return runs
 
 
+def running_hint(runs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """가장 최근 RUNNING(작업자 판단) 실험에서 작업자가 멈춘 순간의 탁도 → RULE 목표 힌트."""
+    for r in runs:
+        if r["control_mode"] == "fixed" and r.get("stop_turbidity_v") is not None:
+            return {"id": r["id"], "label": r["label"], "created_at": r["created_at"], "on_s": r["on_s"],
+                    "stop_turbidity_v": r["stop_turbidity_v"]}
+    return None
+
+
 def compare(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """재료마다 가장 최근 FIXED 1개와 가장 최근 RULE(없으면 AI) 1개를 비교합니다."""
+    """재료마다 가장 최근 RUNNING(작업자 판단) · RULE · AI 1개씩. RUNNING 을 기준으로 시간·에너지 차이(%)."""
     out = []
     for material in ("saltwater", "caco3_top", "caco3"):
-        mine = [r for r in runs if r["material"] == material and r["has_summary"] and r["on_s"]]
-        fixed = next((r for r in mine if r["control_mode"] == "fixed"), None)
-        smart = next((r for r in mine if r["control_mode"] == "rule"), None) or \
-            next((r for r in mine if r["control_mode"] == "ai"), None)
-        item = {"material": material, "fixed": fixed, "smart": smart,
-                "time_saved_pct": None, "energy_saved_pct": None}
-        if fixed and smart:
-            item["time_saved_pct"] = round(100.0 * (fixed["on_s"] - smart["on_s"]) / fixed["on_s"], 1)
-            if fixed.get("energy_wh"):
-                item["energy_saved_pct"] = round(
-                    100.0 * (fixed["energy_wh"] - (smart.get("energy_wh") or 0)) / fixed["energy_wh"], 1)
+        mine = [r for r in runs if r["material"] == material and r["has_summary"] and r["on_s"]
+                and r.get("stop_reason") != "no_material"]
+        if not mine:
+            continue
+        pick = {m: next((r for r in mine if r["control_mode"] == m), None) for m in ("fixed", "rule", "ai")}
+        base = pick["fixed"]
+        item = {"material": material, "fixed": base, "rule": pick["rule"], "ai": pick["ai"],
+                "smart": pick["rule"] or pick["ai"], "time_saved_pct": None, "energy_saved_pct": None, "vs": {}}
+        for m in ("rule", "ai"):
+            r = pick[m]
+            if base and r:
+                t = round(100.0 * (base["on_s"] - r["on_s"]) / base["on_s"], 1)
+                en = None
+                if base.get("energy_wh"):
+                    en = round(100.0 * (base["energy_wh"] - (r.get("energy_wh") or 0)) / base["energy_wh"], 1)
+                item["vs"][m] = {"time_saved_pct": t, "energy_saved_pct": en}
+        first = item["vs"].get("rule") or item["vs"].get("ai")
+        if first:
+            item["time_saved_pct"], item["energy_saved_pct"] = first["time_saved_pct"], first["energy_saved_pct"]
         out.append(item)
     return out
 
@@ -127,7 +156,8 @@ STATE_TEXT = {"WAITING_START": "시작 대기", "BLOCKED": "판정 불가(설정
 EVENT_TEXT = {"batch_started": "교반 시작", "candidate": "다 섞임 판정", "stop_requested": "모터 끔",
               "stop_confirmed": "모터 꺼짐 확인", "stop_unconfirmed": "모터 꺼짐 확인 안 됨!",
               "recheck_started": "멈추고 확인 시작", "restir_started": "덜 섞임 → 다시 교반",
-              "recheck_ok": "확인 끝: 다 섞임 유지", "run_finished": "기록 끝"}
+              "recheck_ok": "확인 끝: 다 섞임 유지", "no_material": "섞을 재료 없음(맑은 물)",
+              "run_finished": "기록 끝"}
 
 
 def _kst(text: Any) -> str:
@@ -198,13 +228,16 @@ def summary_csv(db_path: str) -> str:
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["시작 (한국)", "이름", "재료", "모드", "켜진 시간 (초)", "다 섞임 판정 (초)", "다시 교반 (회)",
-                "에너지 (Wh)", "에너지 방식", "멈춘 이유", "상태", "기록 ID"])
+                "총 사용 전력량 (Wh)", "전력 총합 (J = W×초)", "평균 전력 (W)", "최대 전력 (W)", "에너지 방식", "멈춘 이유", "상태", "기록 ID"])
     for r in list_runs(db_path):
         w.writerow([_kst(r["created_at"]), r["label"], MATERIAL_TEXT.get(r["material"], r["material"] or ""),
                     MODE_TEXT.get(r["control_mode"] or "", ""), "" if r["on_s"] is None else r["on_s"],
                     "" if r["decided_at_s"] is None else r["decided_at_s"],
                     "" if r.get("restirs") is None else r["restirs"],
-                    "" if r["energy_wh"] is None else r["energy_wh"], r.get("energy_note") or "",
+                    "" if r["energy_wh"] is None else r["energy_wh"],
+                    "" if r.get("energy_j") is None else r["energy_j"],
+                    "" if r.get("power_avg_w") is None else r["power_avg_w"],
+                    "" if r.get("power_max_w") is None else r["power_max_w"], r.get("energy_note") or "",
                     REASON_TEXT.get(r["stop_reason"] or "", r["stop_reason"] or ""), r["final_status"] or "", r["id"]])
     return "\ufeff" + buf.getvalue()
 
@@ -292,14 +325,20 @@ def save_settings(config_path: str, form: Dict[str, Any],
         cfg = json.load(fh)
     changed = []
     for key, path, label, lo, hi in SETTINGS_FIELDS:
-        if key not in form or str(form[key]).strip() == "":
+        if key not in form:
             continue
-        try:
-            value = float(str(form[key]).strip())
-        except ValueError:
-            return False, "{} 값이 숫자가 아닙니다.".format(label)
-        if value != value or not lo <= value <= hi:
-            return False, "{} 은(는) {} ~ {} 사이여야 합니다.".format(label, lo, hi)
+        text = "" if form[key] is None else str(form[key]).strip()
+        if text == "":
+            if key not in NULLABLE:
+                continue
+            value = None  # type: Optional[float]
+        else:
+            try:
+                value = float(text)
+            except ValueError:
+                return False, "{} 값이 숫자가 아닙니다.".format(label)
+            if value != value or not lo <= value <= hi:
+                return False, "{} 은(는) {} ~ {} 사이여야 합니다.".format(label, lo, hi)
         node = cfg
         for part in path[:-1]:
             node = node.setdefault(part, {})
@@ -365,25 +404,25 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
     e = html.escape
     cards = []
     for item in compare(runs):
-        f, s = item["fixed"], item["smart"]
-        if not (f and s):
-            need = []
-            if not f:
-                need.append("FIXED")
-            if not s:
-                need.append("RULE")
-            body = "<p class='muted'>비교하려면 {} 를 한 번씩 돌려 주세요.</p>".format(" · ".join(need))
-        else:
-            body = (
-                "<table><tr><th></th><th>FIXED</th><th>{smode}</th></tr>"
-                "<tr><td>교반 시간</td><td>{ft} 초</td><td>{st} 초</td></tr>"
-                "<tr><td>추정 에너지</td><td>{fe} Wh</td><td>{se} Wh</td></tr></table>"
-                "<p class='big'>시간 {tp} · 에너지 {ep}</p>"
-            ).format(smode=e(s["control_mode"].upper()), ft=_fmt(f["on_s"]), st=_fmt(s["on_s"]),
-                     fe=_fmt(f["energy_wh"], 3), se=_fmt(s["energy_wh"], 3),
-                     tp=_pct(item["time_saved_pct"]), ep=_pct(item["energy_saved_pct"]))
+        heads, trow, erow, srow = [], [], [], []
+        for m, name in (("fixed", "RUNNING"), ("rule", "RULE"), ("ai", "AI")):
+            r = item[m]
+            heads.append("<th>{}</th>".format(name))
+            trow.append("<td>{}</td>".format("—" if not r else _fmt(r["on_s"]) + " 초"))
+            erow.append("<td>{}</td>".format("—" if not r else _fmt(r["energy_wh"], 3) + " Wh"))
+            vs = item["vs"].get(m)
+            srow.append("<td>{}</td>".format("기준" if m == "fixed" and r else
+                                            ("—" if not vs else "시간 {} · 에너지 {}".format(
+                                                _pct(vs["time_saved_pct"]), _pct(vs["energy_saved_pct"])))))
+        body = ("<table><tr><th></th>{}</tr><tr><td>교반 시간</td>{}</tr><tr><td>에너지</td>{}</tr>"
+                "<tr><td>RUNNING 대비</td>{}</tr></table>").format("".join(heads), "".join(trow), "".join(erow),
+                                                                 "".join(srow))
+        if not item["fixed"]:
+            body += "<p class='muted'>비교 기준이 되려면 RUNNING(작업자 판단)을 한 번 돌려 주세요.</p>"
         cards.append("<section class='card'><h3>{}</h3>{}</section>".format(
             e(MATERIAL_TEXT.get(item["material"], item["material"])), body))
+    if not cards:
+        cards.append("<p class='muted'>끝난 실험이 생기면 RUNNING · RULE · AI 비교가 여기에 나옵니다.</p>")
 
     rows = []
     for r in runs:
@@ -398,7 +437,9 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
                 mode=e(MODE_TEXT.get(r["control_mode"] or "", "—")),
                 label=e(r["label"]), on=_fmt(r["on_s"]), dec=_fmt(r["decided_at_s"]),
                 rs="—" if r.get("restirs") is None else "{}회".format(int(r["restirs"])),
-                en=_fmt(r["energy_wh"], 3),
+                en="{} Wh · {} J · 평균 {} W{}".format(_fmt(r["energy_wh"], 3), _fmt(r.get("energy_j"), 0),
+                                                       _fmt(r.get("power_avg_w"), 2),
+                                                       "" if r.get("energy_measured") else " (추정)"),
                 reason=e(REASON_TEXT.get(r["stop_reason"] or "", r["stop_reason"] or ("진행 중" if not r["finished"] else "—"))),
                 status=e(r["final_status"] or ""), qid=e(r["id"])))
         rows[-1] = rows[-1].replace("</tr>", (
@@ -407,7 +448,7 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
             "<input type='hidden' name='id' value='{}'><button class='small danger' type='submit'>지우기</button>"
             "</form></td></tr>").format(e(r["id"])))
     table = ("<table class='runs'><tr><th>시작</th><th>재료</th><th>모드</th><th>이름</th><th>켜진 시간(초)</th>"
-             "<th>다 섞임 판정(초)</th><th>다시 교반</th><th>에너지(Wh)</th><th>멈춘 이유</th><th>상태</th><th>CSV</th><th></th></tr>{}</table>"
+             "<th>다 섞임 판정(초)</th><th>다시 교반</th><th>모터 전력 사용 (총량 · 총합 · 평균)</th><th>멈춘 이유</th><th>상태</th><th>CSV</th><th></th></tr>{}</table>"
              ).format("".join(rows) if rows else "<tr><td colspan='12' class='muted'>아직 기록이 없습니다.</td></tr>")
 
     fields = []
@@ -445,7 +486,7 @@ button.small{{font-size:13px;padding:4px 10px;white-space:nowrap}} .runs th,.run
 <h1>실험 기록</h1>
 <p class="muted">에너지: 전력 센서(INA226) 값이 있으면 <b>측정값</b>, 없으면 <b>모터 정격 전력 × 켜진 시간</b> 추정입니다.</p>
 {note}
-<h2>FIXED vs RULE (재료별 가장 최근 1번씩)</h2>
+<h2>RUNNING(작업자 판단) vs RULE vs AI (재료별 가장 최근 1번씩)</h2>
 <div class="cards">{cards}</div>
 <h2>모든 실험</h2>
 <p class="muted">이름 칸에 쓰고 <b>바꾸기</b>. CSV = 그 실험의 1초마다 센서 값(상부 탁도·전도도·온도·전력·모터·판정). <a href="/api/csv/summary">모든 실험 요약 CSV</a></p>

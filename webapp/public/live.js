@@ -137,7 +137,82 @@ function init(root) {
     for (const other of el.mode.querySelectorAll('button')) other.setAttribute('aria-pressed', 'false');
     button.setAttribute('aria-pressed', 'true');
     paintSegments();
+    paintModeText();
   });
+  // RUNNING(작업자 판단): 팀원이 보고 다 섞였다고 판단할 때 '교반 정지'를 누릅니다(그 시간이 기준값).
+  const MODE_HELP = {
+    fixed: 'RUNNING: 작업자가 보고 다 섞였다고 판단하면 \'교반 정지\'를 누르세요. 그 시간·탁도가 기준이 됩니다.',
+    rule: 'RULE: 센서가 다 섞임을 판단해 자동 정지 (멈춘 뒤 10초 다시 확인)',
+    ai: 'AI: 빠르게 시작 → 센서가 다 섞임을 판단해 자동 정지',
+  };
+  function paintModeText() {
+    const mode = readForm().control_mode;
+    el.stop.textContent = mode === 'fixed' ? '교반 정지' : '비상 정지';
+    const help = document.getElementById('live-mode-help');
+    if (help) help.textContent = MODE_HELP[mode] ?? '';
+    if (rulePanel) {
+      rulePanel.hidden = mode !== 'rule';
+      if (mode === 'rule') loadRule();
+    }
+  }
+
+  /* ── RULE 목표 입력칸: 지금 설정값을 채우고, 시작할 때 저장 ─────────── */
+  const rulePanel = root.querySelector('#rule-panel');
+  const ruleHint = root.querySelector('#rule-hint');
+  const ruleInputs = rulePanel ? [...rulePanel.querySelectorAll('input[data-key]')] : [];
+  let ruleLoaded = false;
+  async function loadRule() {
+    if (ruleLoaded) return;
+    try {
+      const response = await fetch('/api/results', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+      if (!response.ok) return;
+      const data = await response.json();
+      ruleLoaded = true;
+      for (const input of ruleInputs) {
+        const v = data.settings?.[input.dataset.key];
+        input.value = v === null || v === undefined ? '' : String(v);
+      }
+      const hint = data.hint;
+      if (ruleHint && hint && Number.isFinite(hint.stop_turbidity_v)) {
+        const v = Number(hint.stop_turbidity_v).toFixed(2);
+        ruleHint.hidden = false;
+        ruleHint.innerHTML = '';
+        ruleHint.append(`작업자가 멈춘 시점 탁도 (최근 RUNNING${hint.label ? ' · ' + hint.label : ''}): ${v} V`);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'rule-hint-btn';
+        btn.textContent = '목표로 쓰기 (±0.2 V)';
+        btn.addEventListener('click', () => {
+          const lo = rulePanel.querySelector('[data-key="turbidity_top_min"]');
+          const hi = rulePanel.querySelector('[data-key="turbidity_top_max"]');
+          lo.value = (Number(v) - 0.2).toFixed(2);
+          hi.value = (Number(v) + 0.2).toFixed(2);
+        });
+        ruleHint.append(btn);
+      }
+    } catch { /* MIC 서버가 아니면(시뮬레이터) 입력칸만 비워 둡니다 */ }
+  }
+  async function saveRule() {
+    if (!rulePanel || rulePanel.hidden || !ruleLoaded) return true;
+    const body = {};
+    for (const input of ruleInputs) body[input.dataset.key] = input.value.trim();
+    try {
+      const response = await fetch('/api/settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body), signal: AbortSignal.timeout(6000),
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok || !payload?.ok) {
+        setNote(`RULE 목표 저장 실패: ${payload?.message ?? response.status}`, 'error');
+        return false;
+      }
+      return true;
+    } catch {
+      setNote('RULE 목표를 저장하지 못했습니다.', 'error');
+      return false;
+    }
+  }
+  paintModeText();
   el.form.addEventListener('submit', (event) => {
     event.preventDefault();
     send('START');
@@ -157,6 +232,7 @@ function init(root) {
       }
       body.pin = pin;
     }
+    if (action === 'START' && !(await saveRule())) return;
     state.busy = true;
     paint();
     setNote(action === 'START' ? '시작 신호를 보내는 중입니다…' : '정지 신호를 보내는 중입니다…', 'pending');

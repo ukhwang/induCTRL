@@ -66,7 +66,7 @@ class Pwm:
 
 SETTINGS = control_settings({"control": {"high_pct": 90, "cruise_pct": 45, "boost_seconds": 20,
                                          "max_run_seconds": 300, "stale_decision_s": 15,
-                                         "after_stop_record_s": 5}})
+                                         "after_stop_record_s": 5, "fixed_auto_stop": True}})
 
 
 def build(mode="rule", stop_ok=True, exit_code=None):
@@ -401,6 +401,36 @@ class RecheckTests(unittest.TestCase):
         self.assertIsNotNone(done)
         self.assertEqual(control.summary()["restirs"], 2)
         self.assertGreaterEqual(control.summary()["restir_extra_s"], 40)
+
+
+class NoMaterialTests(unittest.TestCase):
+    def build(self, spread, clear=None):
+        clock = Clock()
+        db = RecheckDb()
+        db.channel_stats = lambda b, c: {"min": 1.0, "max": 1.0 + spread, "avg": 1.0 + spread / 2, "n": 30}
+        pwm = Pwm()
+        settings = control_settings({"control": {"after_stop_record_s": 0, "no_material_range": 0.1,
+                                                 "clear_water_v": clear, "recheck_seconds": 5}})
+        control = AutoControl(pwm=pwm, db=db, settings=settings, clock=clock, log=lambda _m: None)
+        control.begin("b1", {"material": "caco3_top", "control_mode": "rule"})
+        db.candidate = {"verified": False}
+        clock.t += 1
+        control.step()
+        return control, db
+
+    def test_flat_signal_means_nothing_to_mix(self):
+        control, db = self.build(0.02)
+        self.assertEqual(control.stop_reason, "no_material")
+        self.assertIn("no_material", [e[0] for e in db.events])
+        self.assertEqual(control.phase, "run")            # 다시 확인 안 함
+
+    def test_moving_signal_is_real_mix(self):
+        control, _ = self.build(1.5)
+        self.assertEqual(control.stop_reason, "mix_complete")
+
+    def test_near_clear_water_value(self):
+        control, _ = self.build(0.5, clear=1.2)
+        self.assertEqual(control.stop_reason, "no_material")
 
 
 class PowerParseTests(unittest.TestCase):

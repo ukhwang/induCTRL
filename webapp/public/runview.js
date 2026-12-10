@@ -151,7 +151,19 @@ function init(el) {
       return `<tr><th>${c.label}</th><td>${st ? fmt(st.avg, c.digits) : '—'}</td><td>${st ? fmt(st.min, c.digits) : '—'} ~ ${st ? fmt(st.max, c.digits) : '—'}</td><td>${st ? fmt(st.last, c.digits) : '—'}</td><td>${c.unit}</td></tr>`;
     }).join('');
     const power = stats(series.power_w);
-    const energy = power ? (power.avg * (run.elapsed_s || 0)) / 3600 : null;
+    const sm = run.summary ?? null;
+    // 끝난 뒤 요약(run_summary)이 있으면 그 값, 없으면 화면 샘플로 대략 계산
+    const onS = Number.isFinite(sm?.on_s) ? sm.on_s : (run.elapsed_s || 0);
+    const wh = Number.isFinite(sm?.energy_wh) ? sm.energy_wh : (power ? (power.avg * onS) / 3600 : null);
+    const joule = Number.isFinite(sm?.energy_j) ? sm.energy_j : (wh !== null ? wh * 3600 : null);
+    const avgW = Number.isFinite(sm?.power_avg_w) ? sm.power_avg_w : (power ? power.avg : null);
+    const maxW = Number.isFinite(sm?.power_max_w) ? sm.power_max_w : (power ? power.max : null);
+    const est = sm && sm.energy_measured === false ? ' (정격 전력으로 추정)' : '';
+    const energy = wh !== null ? `
+        <div><dt>모터 켜진 시간</dt><dd>${clock(onS)}</dd></div>
+        <div><dt>총 사용 전력량</dt><dd>${wh.toFixed(3)} Wh${est}</dd></div>
+        <div><dt>전력 총합 (W×초)</dt><dd>${joule.toFixed(0)} J</dd></div>
+        <div><dt>평균 / 최대 전력</dt><dd>${avgW !== null ? avgW.toFixed(2) : '—'} / ${maxW !== null ? maxW.toFixed(2) : '—'} W</dd></div>` : '';
     return `<div class="rv-result" role="status">
       <div class="rv-head"><span class="label">실험 결과 (자동 표시)</span>
         <a class="rv-csv" href="/api/csv?id=${encodeURIComponent(run.id)}">CSV 받기</a></div>
@@ -161,10 +173,10 @@ function init(el) {
         <div><dt>완료 판정</dt><dd>${cand && Number.isFinite(cand.elapsed_s) ? `${clock(cand.elapsed_s)} 에 다 섞임` : '판정 없음'}</dd></div>
         <div><dt>멈춘 이유</dt><dd>${esc(reason)}</dd></div>
         <div><dt>다시 교반</dt><dd>${(run.events ?? []).filter((e) => e.code === 'restir_started').length}회</dd></div>
-        ${energy !== null ? `<div><dt>측정 에너지</dt><dd>${energy.toFixed(3)} Wh</dd></div>` : ''}
+        ${energy}
       </dl>
       <table class="rv-table"><thead><tr><th></th><th>평균</th><th>범위</th><th>마지막</th><th></th></tr></thead><tbody>${rows}</tbody></table>
-      <p class="rv-note">전체 기록 비교는 <a href="/results">실험 결과</a> 화면에 있습니다.</p>
+      <p class="rv-note">전체 기록 비교는 <a href="/results">실험 기록</a> 화면에 있습니다.</p>
     </div>`;
   }
 

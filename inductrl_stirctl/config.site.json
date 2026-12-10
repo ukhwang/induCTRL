@@ -153,7 +153,12 @@
     "recheck_seconds": 10.0,
     "recheck_delta": 0.3,
     "restir_seconds": 20.0,
-    "max_restirs": 2
+    "max_restirs": 2,
+    "no_material_range": 0.1,
+    "clear_water_v": null,
+    "clear_water_margin": 0.2,
+    "fixed_auto_stop": false,
+    "_note_running": "RUNNING(작업자 판단) = 예전 FIXED. 작업자가 '교반 정지'를 누를 때까지 돕니다(fixed_auto_stop=false). no_material_range: 교반 내내 탁도 변화가 이보다 작으면 '섞을 재료 없음(맑은 물)'. clear_water_v: 맑은 물 탁도(V), 비우면 안 씀."
   },
   "temperature": {
     "source": "adam",

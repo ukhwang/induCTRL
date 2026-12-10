@@ -41,7 +41,14 @@ DEFAULT_CONTROL = {
     "recheck_delta": 0.3,       # 판정 센서 단위(V). 탄산칼슘은 멈추면 조금씩 가라앉으니 너무 작게 하지 말 것
     "restir_seconds": 20.0,
     "max_restirs": 2,           # 다시 돌리기 최대 횟수(무한 반복 방지). 0 이면 이 기능 끔
+    # 맑은 물 판단(rule/ai): '다 섞임' 이 나왔을 때 교반 내내 판정 센서가 거의 안 움직였으면
+    # (최대-최소 < no_material_range) 또는 맑은 물 값(clear_water_v) 근처면 '섞을 재료 없음' 으로 멈춤.
+    "no_material_range": 0.1,
+    "clear_water_v": None,
+    "clear_water_margin": 0.2,
+    "fixed_auto_stop": False,   # MANUAL(작업자 판단) 모드는 시간으로 안 멈춤. True 면 예전 FIXED(fixed_seconds)
 }
+EV_NO_MATERIAL = "no_material"
 
 EV_STOP_REQUESTED = "stop_requested"
 EV_STOP_CONFIRMED = "stop_confirmed"
@@ -65,7 +72,8 @@ def control_settings(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     merged = dict(DEFAULT_CONTROL)
     block = (cfg or {}).get("control")
     if isinstance(block, dict):
-        merged.update({k: v for k, v in block.items() if k in DEFAULT_CONTROL and v is not None})
+        merged.update({k: v for k, v in block.items() if k in DEFAULT_CONTROL and
+                       (v is not None or k == "clear_water_v")})
     for key in ("high_pct", "cruise_pct"):
         merged[key] = max(10, min(100, int(merged[key])))
     return merged
@@ -99,6 +107,17 @@ class BatchDb:
             except ValueError:
                 candidate = {}
         return {"state": row[0] if row else None, "seq": row[1] if row else None, "candidate": candidate}
+
+    def channel_stats(self, batch_id: str, channel: str) -> Optional[Dict[str, float]]:
+        try:
+            with closing(self._connect()) as con:
+                row = con.execute("SELECT MIN(value), MAX(value), AVG(value), COUNT(*) FROM readings WHERE batch_id = ? "
+                                  "AND channel = ? AND status = 'OK' AND value IS NOT NULL", (batch_id, channel)).fetchone()
+        except sqlite3.Error:
+            return None
+        if not row or not row[3]:
+            return None
+        return {"min": float(row[0]), "max": float(row[1]), "avg": float(row[2]), "n": int(row[3])}
 
     def latest_value(self, batch_id: str, channel: str, n: int = 3) -> Optional[float]:
         """채널의 최근 n개 정상 값 평균(잡음 줄이기). 없으면 None."""
@@ -165,6 +184,9 @@ class AutoControl:
         self.last_power_t = None  # type: Optional[float]
         self.energy_meas_wh = 0.0
         self.power_samples = 0
+        self.power_sum_w = 0.0
+        self.power_on_samples = 0
+        self.power_max_w = 0.0
         self.mode = "rule"
         self.started = 0.0
         self.slowed = False
@@ -181,6 +203,7 @@ class AutoControl:
         self.payload = {}  # type: Dict[str, Any]
         self.phase = "run"             # run → verify(멈추고 확인) ⇄ restir(다시 돌림) → done
         self.restirs = 0
+        self.last_on_value = None  # type: Optional[float]
         self.ref_value = None  # type: Optional[float]
         self.phase_started = 0.0
         self.first_stop_at = None  # type: Optional[float]
@@ -238,6 +261,24 @@ class AutoControl:
     # ------------------------------------------------------------------ #
     # 멈춘 뒤 다시 확인 → 필요하면 다시 돌리기
     # ------------------------------------------------------------------ #
+    def _no_material(self) -> Optional[Dict[str, Any]]:
+        """교반 내내 센서가 거의 안 움직였거나 맑은 물 값 근처면 '섞을 재료 없음' 근거를 돌려줍니다."""
+        channel = self._recheck_channel()
+        stats = getattr(self.db, "channel_stats", None)
+        if channel is None or stats is None:
+            return None
+        st = stats(self.batch_id, channel)
+        if not st or st["n"] < 5:
+            return None
+        spread = st["max"] - st["min"]
+        clear = self.s.get("clear_water_v")
+        if clear is not None and abs(st["avg"] - float(clear)) <= float(self.s.get("clear_water_margin") or 0.2):
+            return {"reason": "no_material", "why": "clear_water", "avg": round(st["avg"], 4),
+                    "clear_water_v": float(clear), "channel": channel}
+        if spread < float(self.s.get("no_material_range") or 0.0):
+            return {"reason": "no_material", "why": "flat", "range": round(spread, 4), "channel": channel}
+        return None
+
     def _recheck_channel(self) -> Optional[str]:
         return RECHECK_CHANNEL.get(str(self.material or ""))
 
@@ -323,6 +364,9 @@ class AutoControl:
             self.energy_meas_wh += max(0.0, value) * min(5.0, at - self.last_power_t) / 3600.0
         self.last_power_t = at
         self.power_samples += 1
+        self.power_sum_w = getattr(self, "power_sum_w", 0.0) + (value if motor_on else 0.0)
+        self.power_on_samples = getattr(self, "power_on_samples", 0) + (1 if motor_on else 0)
+        self.power_max_w = max(getattr(self, "power_max_w", 0.0), value if motor_on else 0.0)
         self.db.add_reading(self.batch_id, seq or 0, self._elapsed(), "power_w", value, "W", raw)
 
     def step(self) -> Optional[Dict[str, Any]]:
@@ -343,6 +387,10 @@ class AutoControl:
             add_reading(self.batch_id, seq or 0, now - self.started, "motor_on",
                         0.0 if (self.stop_sent and self.phase != "restir") else 1.0, "")
 
+        if not self.stop_sent and hasattr(self.db, "latest_value") and self._recheck_channel():
+            value = self.db.latest_value(self.batch_id, self._recheck_channel())
+            if value is not None:
+                self.last_on_value = value        # 멈추기 직전 탁도(작업자 판단 기준값 힌트)
         if self.stop_sent and self.phase == "verify":
             self._verify_step(now)
             return None
@@ -358,12 +406,18 @@ class AutoControl:
         cand = info.get("candidate")
         if cand is not None and self.candidate_at is None:
             self.candidate_at = elapsed          # 판정 시각(FIXED 에서도 기록만)
-        if self.mode == "fixed" and elapsed >= float(self.s["fixed_seconds"]):
+        if self.mode == "fixed" and self.s.get("fixed_auto_stop") and elapsed >= float(self.s["fixed_seconds"]):
             self._stop("fixed_time", {"fixed_s": self.s["fixed_seconds"]})
         elif cand is not None and self.mode in ("rule", "ai") and (
                 cand.get("verified") or self.s["stop_on_unverified"]):
-            self._stop("mix_complete", {"verified": bool(cand.get("verified")),
-                                        "since_t0_s": cand.get("since_t0_s")})
+            empty = self._no_material()
+            if empty is not None:
+                self.db.add_event(self.batch_id, EV_NO_MATERIAL, elapsed, empty)
+                self._log("섞을 재료 없음(맑은 물)으로 판단: {}".format(empty))
+                self._stop("no_material", empty)
+            else:
+                self._stop("mix_complete", {"verified": bool(cand.get("verified")),
+                                            "since_t0_s": cand.get("since_t0_s")})
         elif elapsed >= float(self.s["max_run_seconds"]):
             self._stop("max_run_time", {"limit_s": self.s["max_run_seconds"]})
         elif now - self.last_seq_change >= float(self.s["stale_decision_s"]):
@@ -401,6 +455,12 @@ class AutoControl:
             "fixed_s": self.s.get("fixed_seconds") if self.mode == "fixed" else None,
             "restirs": self.restirs,
             "restir_extra_s": round(extra, 1),
+            "energy_measured": self.power_samples >= 3,
+            "energy_j": round((self.energy_meas_wh if self.power_samples >= 3 else rated * on_s / 3600.0) * 3600.0, 1),
+            "power_avg_w": round(self.power_sum_w / self.power_on_samples, 3) if self.power_on_samples else None,
+            "power_max_w": round(self.power_max_w, 3) if self.power_on_samples else None,
+            "stop_turbidity_v": None if getattr(self, "last_on_value", None) is None
+            else round(float(self.last_on_value), 4),
         }
 
     def write_summary(self) -> Optional[Dict[str, Any]]:

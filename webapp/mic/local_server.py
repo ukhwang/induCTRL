@@ -90,8 +90,8 @@ def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
     if material not in MATERIALS or control not in CONTROL_MODES:
         return None
     material = MATERIAL_ALIAS.get(material, material)
-    water = _number(data.get("water_l", data.get("waterL", 10)), 2, 30)
-    solute = _number(data.get("solute_g", data.get("soluteG", 500)), 50, 2000)
+    water = _number(data.get("water_l", data.get("waterL", 1)), 0.1, 30)
+    solute = _number(data.get("solute_g", data.get("soluteG", 100)), 1, 2000)
     rpm = _number(data.get("target_rpm_pct", data.get("targetRpmPct", 60)), 10, 100)
     if water is None or solute is None or rpm is None:
         return None
@@ -244,7 +244,7 @@ LABELS = {
     "stop_requested": "MIC 정지 요청 기록", "modbus_response": "정지 요청 응답 기록",
     "stop_confirmed": "정지 확인", "stop_unconfirmed": "정지 미확인", "stop_observed": "정지 관측",
     "run_finished": "수집 종료", "error": "수집 오류", "speed_change": "속도 변경",
-    "recheck_started": "멈추고 확인 중", "restir_started": "덜 섞임 → 다시 교반", "recheck_ok": "확인 끝: 다 섞임 유지",
+    "no_material": "섞을 재료 없음(맑은 물)", "recheck_started": "멈추고 확인 중", "restir_started": "덜 섞임 → 다시 교반", "recheck_ok": "확인 끝: 다 섞임 유지",
 }
 BATCH_COLUMNS = "batch_id, material, mode, scenario, created_at_utc, finished_at_utc, final_status"
 
@@ -272,9 +272,20 @@ def _event_detail(event_type: str, detail_json: Optional[str]) -> str:
         return "회전수로 정지를 확인했습니다." if detail.get("method") == "rpm" else "MIC에서 정지를 확인했습니다."
     if event_type in ("stop_requested", "stop_unconfirmed"):
         reason = {"mix_complete": "다 섞임 판정", "max_run_time": "최대 운전 시간", "sensor_stale": "센서 기록 끊김",
-                  "pwm_stop_failed": "모터 정지 응답 없음"}.get(detail.get("reason"), "")
+                  "pwm_stop_failed": "모터 정지 응답 없음", "no_material": "섞을 재료 없음(맑은 물)",
+                  "fixed_time": "정해진 시간 끝", "restir_done": "다시 교반 끝"}.get(detail.get("reason"), "")
         return reason
     return ""
+
+
+def _summary_of(events: Any) -> Optional[Dict[str, Any]]:
+    for e in reversed(list(events)):
+        if e["event_type"] == "run_summary":
+            try:
+                return json.loads(e["detail_json"] or "{}")
+            except ValueError:
+                return None
+    return None
 
 
 class LocalStore:
@@ -342,6 +353,7 @@ class LocalStore:
                         "title": LABELS.get(e["event_type"], e["event_type"]),
                         "detail": _event_detail(e["event_type"], e["detail_json"])} for e in events],
             "entries": [dict(e, source="MIC") for e in entries],
+            "summary": _summary_of(events),
         })
         return run
 
@@ -493,7 +505,8 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
                 self._results_page()
             elif route == "/api/results" and ctx is not None:
                 runs = results.list_runs(ctx.db_path)
-                self._json(200, {"runs": runs, "compare": results.compare(runs), "settings": ctx.settings()})
+                self._json(200, {"runs": runs, "compare": results.compare(runs), "settings": ctx.settings(),
+                                 "hint": results.running_hint(runs)})
             elif route == "/api/csv/summary" and ctx is not None:
                 self._send(200, results.summary_csv(ctx.db_path).encode("utf-8"), "text/csv; charset=utf-8",
                            {"Content-Disposition": 'attachment; filename="experiments-summary.csv"'})
