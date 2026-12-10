@@ -1,9 +1,12 @@
 #!/bin/sh
 # 아두이노 전력(W) 읽어 보기. 사용: sh power.sh   (20초 동안 찾음)
 cd "$(dirname "$0")/webapp/mic" && python3 -c "
-import time
+import time, json
 from autoctl import PowerReader
-r = PowerReader('auto', 'auto', log=print).start()
+pw = json.load(open('../../inductrl_stirctl/config.site.json', encoding='utf-8')).get('power') or {}
+sv = pw.get('supply_voltage') if pw.get('mode') == 'supply_x_current' else None
+print('전력 계산:', '전원 {}V × 측정 전류'.format(sv) if sv else '아두이노 Power 값 그대로')
+r = PowerReader('auto', 'auto', log=print, supply_v=sv, offset_a=float(pw.get('current_offset_a') or 0)).start()
 for _ in range(25):
     time.sleep(1)
     v = r.latest()

@@ -614,13 +614,26 @@ class PowerReader(TempReader):
     BAUDS = (9600, 115200, 57600)
 
     def __init__(self, port: str = "auto", baud: Any = "auto", log: Callable[[str], None] = print,
-                 open_serial: Optional[Callable[[], Any]] = None) -> None:
+                 open_serial: Optional[Callable[[], Any]] = None, supply_v: Optional[float] = None,
+                 offset_a: float = 0.0) -> None:
         super().__init__(port, 115200, log=log, open_serial=open_serial)
+        # INA226 를 GND 쪽에 달면 Voltage 가 0 근처라 Power 가 0 으로 나옵니다.
+        # supply_v 를 주면 전력 = 전원 전압 × (|전류| − 대기 전류) 로 계산합니다.
+        self.supply_v = float(supply_v) if supply_v else None
+        self.offset_a = float(offset_a or 0.0)
         self.bauds = self.BAUDS if str(baud).lower() == "auto" else (int(baud),)
         self._volt = None  # type: Optional[float]
         self._curr = None  # type: Optional[float]
 
     def _parse(self, line: str) -> Optional[float]:
+        if self.supply_v is not None:
+            mc = _CURR.search(line or "")
+            if mc is None:
+                return None
+            amps = float(mc.group(1))
+            if mc.group(2) == "mA":
+                amps /= 1000.0
+            return round(self.supply_v * max(0.0, abs(amps) - self.offset_a), 4)
         value = parse_power_line(line)
         if value is not None:
             return value

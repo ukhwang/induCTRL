@@ -416,6 +416,12 @@ class PowerParseTests(unittest.TestCase):
         r.feed("Current: 350 mA")
         self.assertAlmostEqual(r.latest()[0], 4.2)
 
+    def test_low_side_ina226_uses_supply_voltage(self):
+        from autoctl import PowerReader
+        r = PowerReader(supply_v=12.0, offset_a=0.038)
+        r.feed("Voltage: 0.245 V | Current: -0.365 A | Power: -0.090 W")
+        self.assertAlmostEqual(r.latest()[0], 12.0 * (0.365 - 0.038), places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

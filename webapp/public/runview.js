@@ -13,7 +13,7 @@ const CHANNELS = [
   { key: 'turbidity_top', label: '상부 탁도', unit: 'V', digits: 3, color: '#36745e', fallback: 'turbidity_bottom' },
   { key: 'conductivity', label: '전도도', unit: 'V', digits: 3, color: '#2f5f8a' },
   { key: 'temp_c', label: '온도', unit: '°C', digits: 1, color: '#b84b23' },
-  { key: 'power_w', label: '모터 전력', unit: 'W', digits: 2, color: '#7a5a1f' },
+  { key: 'power_w', label: '모터 전력 (전압×전류)', unit: 'W', digits: 2, color: '#7a5a1f' },
 ];
 const MATERIAL = { saltwater: '소금물', caco3: '탄산칼슘', caco3_top: '탄산칼슘(상부 탁도)' };
 const DONE_TEXT = {

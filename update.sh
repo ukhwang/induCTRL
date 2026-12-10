@@ -17,6 +17,9 @@ if os.path.exists(mine_p):
     for k in ("address_zero_based", "register_type", "word_order"):
         if t_old.get(k) is not None:
             t_new[k] = t_old[k]
+    for k in ("supply_voltage", "current_offset_a", "mode"):
+        if (mine.get("power") or {}).get(k) is not None:
+            new.setdefault("power", {})[k] = mine["power"][k]
     for k, v in (mine.get("control") or {}).items():
         if not k.startswith("_") and v is not None:
             new.setdefault("control", {})[k] = v

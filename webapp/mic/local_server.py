@@ -717,8 +717,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     power = None  # type: Any
     if not args.demo and str(power_block.get("port", "off")).lower() not in ("off", "none", "no"):
         from autoctl import PowerReader
+        supply = power_block.get("supply_voltage") if power_block.get("mode") == "supply_x_current" else None
         power = PowerReader(power_block.get("port") or "auto", power_block.get("baud") or "auto",
-                            log=LOGGER.info).start()
+                            log=LOGGER.info, supply_v=supply,
+                            offset_a=float(power_block.get("current_offset_a") or 0.0)).start()
+        if supply:
+            LOGGER.info("전력 = 전원 %sV × 측정 전류(대기 %sA 뺌)", supply, power_block.get("current_offset_a"))
     control = AutoControl(pwm=pwm, db=BatchDb(db), settings=control_settings(cfg), temp=temp, power=power,
                           log=LOGGER.info,
                           settings_loader=load_settings)

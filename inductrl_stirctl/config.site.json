@@ -180,6 +180,9 @@
   "power": {
     "port": "auto",
     "baud": "auto",
-    "_note": "아두이노(INA226) USB 를 MIC 에 꽂으면 자동으로 찾습니다(115200/9600/57600). 줄 모양 예: 'POWER 4.20' 또는 'Power: 4200 mW'. 끄려면 port 를 \"off\". 아두이노 IDE 시리얼 모니터는 꼭 닫으세요."
+    "_note": "2026-12-10: INA226 가 GND 쪽에 있어서 Voltage 가 0.25V 로만 나옴 → 전력 = supply_voltage(모터 전원 V) × (|Current| − current_offset_a). 모터 전원이 24V 면 supply_voltage 를 24 로(실험 기록 화면에서 바꿀 수 있음). 아두이노 Power 값을 그대로 쓰려면 mode 를 \"sensor\" 로.",
+    "mode": "supply_x_current",
+    "supply_voltage": 12.0,
+    "current_offset_a": 0.038
   }
 }
