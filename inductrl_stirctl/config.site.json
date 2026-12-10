@@ -148,7 +148,7 @@
     "after_stop_record_s": 5,
     "stop_on_unverified": true,
     "fixed_seconds": 120,
-    "motor_rated_w": 24,
+    "motor_rated_w": 35,
     "_note_energy": "전력 센서가 없어서 에너지 = motor_rated_w(모터 정격 W) × 켜진 시간. 모터 라벨의 W 값으로 바꾸세요. fixed_seconds = FIXED(고정 시간) 모드에서 돌리는 초.",
     "recheck_seconds": 10.0,
     "recheck_delta": 0.3,
