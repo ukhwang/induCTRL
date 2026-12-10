@@ -1,0 +1,167 @@
+{
+  "_note": "전시장 실물 설정 (2026-12-10, MIC 8080 화면용). ADAM-3600 192.168.1.100. 상부 탁도 = AI_0 (입력 레지스터 주소 0, float32 big, V), 전도도 = AI_2 (주소 2). 하부 탁도는 삭제. 모터 = DO_0 (코일 주소 2, 끄기 false). 재료는 caco3_top(상부 탁도만). 임계값은 실험 전 임시값이라 thresholds_verified=false (판정은 '미검증'으로 표시).",
+  "database": "data/inductrl_readings.sqlite3",
+  "host": "192.168.1.100",
+  "port": 502,
+  "unit_id": 1,
+  "read_timeout_s": 0.15,
+  "write_timeout_s": 1.0,
+  "cycle_budget_s": 0.4,
+  "function_code": 4,
+  "address_zero_based": null,
+  "register_count": 2,
+  "mapping_verified": false,
+  "interval_seconds": 1.0,
+  "channels": {
+    "turbidity_top": {
+      "address_zero_based": 0,
+      "register_type": "input",
+      "data_type": "float32",
+      "word_order": "big",
+      "scale": 1.0,
+      "offset": 0.0,
+      "unit": "V",
+      "valid_min": -0.5,
+      "valid_max": 12.0,
+      "stale_seconds": 3.0,
+      "mapping_verified": true,
+      "_note": "AI_0 = 30001 (0부터 세면 0). 상부 탁도. 읽기만 하는 값이라 true 로 둬야 수집·판정됩니다."
+    },
+    "turbidity_bottom": {
+      "address_zero_based": null,
+      "register_type": null,
+      "data_type": null,
+      "word_order": null,
+      "scale": null,
+      "offset": null,
+      "unit": null,
+      "valid_min": null,
+      "valid_max": null,
+      "stale_seconds": 3.0,
+      "mapping_verified": false,
+      "_note": "2026-12-10 삭제(센서 없음)"
+    },
+    "conductivity": {
+      "address_zero_based": 2,
+      "register_type": "input",
+      "data_type": "float32",
+      "word_order": "big",
+      "scale": 1.0,
+      "offset": 0.0,
+      "unit": "V",
+      "valid_min": -0.5,
+      "valid_max": 12.0,
+      "stale_seconds": 3.0,
+      "mapping_verified": true,
+      "_note": "AI_2 = 30003 (0부터 세면 2). 읽기만 하는 값이라 true 로 둬야 수집됩니다. word_order 는 probe 로 확인"
+    },
+    "rotation_counter": {
+      "address_zero_based": null,
+      "register_type": null,
+      "data_type": null,
+      "word_order": null,
+      "scale": null,
+      "offset": null,
+      "unit": "count",
+      "valid_min": null,
+      "valid_max": null,
+      "stale_seconds": 2.0,
+      "mapping_verified": false,
+      "pulses_per_rev": null,
+      "counter_bits": null,
+      "rpm_window_seconds": 2.0,
+      "max_rpm": null
+    }
+  },
+  "decision": {
+    "interval_seconds": 0.5,
+    "window_seconds": 10.0,
+    "min_stir_seconds": 30.0,
+    "hold_seconds": 3.0,
+    "min_coverage": 0.9,
+    "running_rpm_min": null,
+    "running_confirm_seconds": 2.0,
+    "thresholds_verified": false,
+    "saltwater": {
+      "conductivity_min": null,
+      "conductivity_max": null,
+      "conductivity_max_range": 0.05
+    },
+    "caco3": {
+      "turbidity_top_min": null,
+      "turbidity_top_max": null,
+      "turbidity_bottom_min": null,
+      "turbidity_bottom_max": null,
+      "turbidity_max_range": 0.05,
+      "top_bottom_max_diff": null
+    },
+    "running_signal": "pwm",
+    "_note": "running_signal=pwm: RPM 센서 대신 '모터 켜기 명령이 나간 상태'를 가동 신호로 씁니다. caco3_top: 상부 탁도 10초 흔들림이 turbidity_max_range(V)보다 작으면 '다 섞임'. turbidity_top_min 이 비어 있으면 맑은 물에서도 '다 섞임'이 나올 수 있으니, 맑은 물 값보다 조금 큰 값을 재서 넣으세요.",
+    "caco3_top": {
+      "turbidity_top_min": null,
+      "turbidity_top_max": null,
+      "turbidity_max_range": 0.05
+    },
+    "caco3_bottom": {
+      "turbidity_bottom_min": null,
+      "turbidity_bottom_max": null,
+      "turbidity_max_range": 0.05
+    }
+  },
+  "actuator": {
+    "live_enabled": false,
+    "stop_coil_address": 2,
+    "stop_value": false,
+    "stop_confirm_timeout_s": 10.0,
+    "stopped_rpm_max": null,
+    "stop_hold_seconds": 2.0,
+    "verified": false
+  },
+  "stop_feedback": {
+    "register_type": null,
+    "address": null,
+    "stopped_value": null,
+    "verified": false
+  },
+  "_arduino_pwm_note": "선택 항목입니다. 아두이노 우노(PWM 속도 제어)를 쓰지 않으면 enabled=false 로 두세요. 포트는 현장에서 ls /dev/ttyACM* 로 확인해 채웁니다.",
+  "arduino_pwm": {
+    "enabled": false,
+    "port": "/dev/ttyACM0",
+    "baud": 115200,
+    "command_timeout_s": 1.0,
+    "reset_wait_s": 2.0,
+    "ramp_step_pct": 5,
+    "ramp_interval_s": 0.25
+  },
+  "_motor_do_note": "모터 전원이 ADAM DO_0 에 연결된 경우(에이전트 --motor-do). coil_address 는 ADAM 설정 화면의 DO_0 '모드버스 주소'에서 0xxxx 의 앞 0 을 떼고 1 을 뺀 값입니다(예: 00017 → 16, 00001 → 0). on_value=true 면 켜짐=모터 ON. 확인 전에는 --motor-test 3 으로 3초만 돌려 보세요.",
+  "motor_do": {
+    "coil_address": 2,
+    "on_value": true
+  },
+  "_control_note": "MIC 에이전트 --auto-control 전용. ai: high_pct 로 boost_seconds 동안 → cruise_pct(Njs 근처) → 완료 판정에 정지. max_run_seconds 가 지나거나 판정 기록이 stale_decision_s 동안 멈추면 무조건 정지.",
+  "control": {
+    "high_pct": 90,
+    "cruise_pct": 50,
+    "boost_seconds": 20,
+    "max_run_seconds": 600,
+    "stale_decision_s": 15,
+    "after_stop_record_s": 5,
+    "stop_on_unverified": true,
+    "fixed_seconds": 120,
+    "motor_rated_w": 24,
+    "_note_energy": "전력 센서가 없어서 에너지 = motor_rated_w(모터 정격 W) × 켜진 시간. 모터 라벨의 W 값으로 바꾸세요. fixed_seconds = FIXED(고정 시간) 모드에서 돌리는 초."
+  },
+  "temperature": {
+    "port": "auto",
+    "baud": 115200,
+    "_note": "auto = /dev/ttyUSB*, /dev/ttyACM* 중 'TEMP' 를 보내는 포트를 자동으로 찾음"
+  },
+  "_ml_judge_note": "선택 항목. 상부 탁도 ML 판정(자문 모드, 기록만). 규칙 판정·정지에는 영향 없음. 기본 꺼짐.",
+  "ml_judge": {
+    "enabled": false,
+    "mode": "advisory",
+    "model": "ml_top_judge_v1.json",
+    "min_elapsed_s": 10.0,
+    "confirm_cycles": 2
+  }
+}

@@ -7,6 +7,7 @@
   manual-stop 운영자 수동 정지 시각
   batch show  배치 요약 / batch list
   replay      저장된 원시값으로 재계산
+  probe       ADAM 주소·워드 순서 확인(읽기만)
 """
 import argparse
 import json
@@ -105,7 +106,40 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--config", default=None, help="비교할 다른 설정(주면 나란히 비교)")
     rp.add_argument("--db", default=None, help="DB 경로")
     rp.add_argument("--json", action="store_true")
+    pr = sub.add_parser("probe", help="ADAM 주소·워드 순서 확인(읽기만, 쓰기 없음)")
+    pr.add_argument("--config", default=DEFAULT_CONFIG)
+    pr.add_argument("--count", type=int, default=3, help="몇 번 읽을지")
     return p
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    import time
+    from . import modbus_io
+    from .probe import probe
+    try:
+        cfg = config_mod.load_config(args.config)
+    except (OSError, ValueError) as exc:
+        print("ERROR: 설정 파일을 읽을 수 없습니다: {}".format(exc), file=sys.stderr)
+        return EXIT_CONFIG
+    try:
+        raw = modbus_io.create_tcp_client(cfg["host"], int(cfg["port"]), max(1.0, float(cfg["read_timeout_s"])))
+    except RuntimeError as exc:
+        print("ERROR: {}".format(exc), file=sys.stderr)
+        return EXIT_RUNTIME
+    client = modbus_io.ReadOnlyModbusClient(raw)
+    if not client.connect():
+        print("ERROR: ADAM {}:{} 에 연결하지 못했습니다. 랜선·IP 를 확인하세요.".format(cfg["host"], cfg["port"]),
+              file=sys.stderr)
+        return EXIT_RUNTIME
+    try:
+        for i in range(max(1, args.count)):
+            print("--- {}회차 ---".format(i + 1))
+            probe(cfg, client, sys.stdout)
+            time.sleep(1.0)
+    finally:
+        client.close()
+    print("'전압처럼 보임' 표시가 붙은 register_type / big·little 을 config 의 채널에 적으세요.")
+    return EXIT_OK
 
 
 def resolve_db_path(db: Optional[str], config_path: Optional[str]) -> str:
@@ -279,6 +313,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.action is None:
             parser.error("batch show / batch list")
         return cmd_batch(args)
+    if args.command == "probe":
+        return cmd_probe(args)
     if args.command == "replay":
         return cmd_replay(args)
     parser.print_help()

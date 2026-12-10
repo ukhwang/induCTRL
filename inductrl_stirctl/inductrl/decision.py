@@ -53,7 +53,12 @@ class DecisionEngine:
         self.running_min = dec.get("running_rpm_min")
         self.confirm = float(dec["running_confirm_seconds"])
         self.thr = dict(dec[material])
-        self.channels = MATERIAL_CHANNELS[material]
+        # running_signal="pwm": 회전 센서 대신 '모터 명령이 나가는 중'을 가동 신호로 씁니다.
+        # (MIC 에이전트가 PWM 을 올린 뒤에만 stirctl 을 띄우므로 시작 시점 = 가동 시작)
+        self.pwm_running = dec.get("running_signal", "rpm") == "pwm"
+        ignored = set(dec.get("ignore_channels") or ())
+        self.channels = tuple(ch for ch in MATERIAL_CHANNELS[material] if ch not in ignored) \
+            or MATERIAL_CHANNELS[material]
         self.stale = {ch: float(cfg["channels"][ch]["stale_seconds"]) for ch in self.channels}
         self.unverified_reasons = config_mod.unverified_reasons(cfg, material)
         self.verified = not self.unverified_reasons
@@ -84,7 +89,7 @@ class DecisionEngine:
             if started is not None:
                 events.append(started)
             if self.t0 is None:
-                reasons = ["running_rpm_min_unset"] if (
+                reasons = ["running_rpm_min_unset"] if (not self.pwm_running and
                     self.start_trigger == "rpm" and self.running_min is None) else ["waiting_start"]
                 state = S_BLOCKED if reasons[0] == "running_rpm_min_unset" else S_WAITING_START
                 return DecisionResult(state, reasons, None, self.verified, events)
@@ -130,9 +135,10 @@ class DecisionEngine:
 
     # ------------------------------------------------------------------ #
     def _try_start(self, t: float, rpm: Optional[float]) -> Optional[EventRecord]:
-        if self.start_trigger == "launch":
+        if self.start_trigger == "launch" or self.pwm_running:
             self.t0 = float(self.launch_t if self.launch_t is not None else t)
-            return EventRecord(EV_BATCH_STARTED, self.t0, {"trigger": "launch"})
+            return EventRecord(EV_BATCH_STARTED, self.t0, {
+                "trigger": "launch" if self.start_trigger == "launch" else "pwm"})
         if self.running_min is None:
             return None
         if rpm is not None and rpm >= float(self.running_min):
@@ -152,15 +158,17 @@ class DecisionEngine:
         assert self.t0 is not None
         reasons = []  # type: List[str]
         # 회전수 없음 + 켠 순간(launch) 시작이면, 회전수 검사는 건너뜀.
-        # 회전수로 시작(rpm)하거나 running_rpm_min이 있으면, 예전처럼 검사함.
-        rpm_required = self.start_trigger == "rpm" or self.running_min is not None
-        if self.running_min is None and self.start_trigger == "rpm":
+        # running_signal="pwm" 이면 모터 명령을 가동 신호로 보고 회전수 검사도 건너뜀.
+        rpm_required = (not self.pwm_running) and (
+            self.start_trigger == "rpm" or self.running_min is not None)
+        if (not self.pwm_running) and self.running_min is None and self.start_trigger == "rpm":
             reasons.append("running_rpm_min_unset")
         if t - self.t0 + EPS < self.min_stir:
             reasons.append("min_stir")
         if rpm is None and rpm_required:
             reasons.append("rpm_invalid")
-        elif rpm is not None and self.running_min is not None and rpm < float(self.running_min):
+        elif rpm is not None and rpm_required and self.running_min is not None \
+                and rpm < float(self.running_min):
             reasons.append("not_running")
         if t - self.window + EPS < self.t0:
             reasons.append("window_not_filled")

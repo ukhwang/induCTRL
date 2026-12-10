@@ -314,7 +314,7 @@ function updateLive() {
     progress.value = live.elapsed_s;
   } else {
     const decision = live.current_decision;
-    const material = { saltwater: '소금물', caco3: '탄산칼슘' }[live.material] ?? live.material;
+    const material = { saltwater: '소금물', caco3: '탄산칼슘', caco3_top: '탄산칼슘(상부 탁도)' }[live.material] ?? live.material;
     document.querySelector('#run-time').textContent = [material, live.mode].join(' · ');
     const candidate = live.events.findLast((event) => event.code === 'candidate');
     document.querySelector('#run-decision').textContent = candidate ? `완료 후보 · ${candidate.detail}`
@@ -606,7 +606,10 @@ function updateSensors() {
     const valid = Boolean(reading) && reading.status === 'OK' && Number.isFinite(reading.value);
 
     const valueNode = card.querySelector('[data-reading]');
-    if (valid) tweenNumber(valueNode, reading.value, { digits: channel.precision });
+    if (valid && channel.text) {
+      valueNode.textContent = channel.text[Math.round(reading.value)] ?? String(reading.value);
+      valueNode.removeAttribute('data-value');
+    } else if (valid) tweenNumber(valueNode, reading.value, { digits: channel.precision });
     else {
       valueNode.textContent = '--';
       valueNode.removeAttribute('data-value');
@@ -635,7 +638,7 @@ function updateSensors() {
     badge.querySelector('[data-state-label]').textContent = state.label;
 
     const exact = Number.isFinite(stamp) ? ` · ${sensorClock.format(stamp)} 수신` : '';
-    const aliasNote = aliased ? ' · 예전 상부 탁도 기록 표시' : '';
+    const aliasNote = aliased ? ' · 예전 하부 탁도 기록 표시' : '';
     const memo = `${sensorMemo(channel, state)}${aliasNote}${exact}`;
     const memoNode = card.querySelector('[data-memo]');
     if (memoNode.textContent !== memo) memoNode.textContent = memo;

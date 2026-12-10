@@ -1,0 +1,334 @@
+"""실물 자동 제어(autoctl) 테스트 — 하드웨어·Neon 없이."""
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from agent import Agent  # noqa: E402
+from autoctl import (AdamDoDriver, AutoControl, BatchDb, TempReader, control_settings,  # noqa: E402
+                     parse_temp_line)
+from tests.test_agent import FakeQueue, FakeRunner  # noqa: E402
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+class FakeDb:
+    def __init__(self):
+        self.state = "MIN_STIR"
+        self.seq = 0
+        self.candidate = None
+        self.events = []
+        self.temps = []
+        self.final = {}
+
+    def progress(self, batch_id):
+        return {"state": self.state, "seq": self.seq, "candidate": self.candidate}
+
+    def add_event(self, batch_id, event_type, elapsed_s, detail):
+        self.events.append((event_type, detail))
+
+    def add_temp(self, batch_id, seq, elapsed_s, value, raw):
+        self.temps.append(value)
+
+    def set_final_status(self, batch_id, status):
+        self.final[batch_id] = status
+
+
+class Pwm:
+    def __init__(self, stop_ok=True):
+        self.speeds = []
+        self.stops = 0
+        self.enabled = True
+        self.stop_ok = stop_ok
+
+    def set_speed(self, pct):
+        self.speeds.append(pct)
+        return pct
+
+    def stop(self):
+        self.stops += 1
+        return self.stop_ok
+
+    def close(self):
+        pass
+
+
+SETTINGS = control_settings({"control": {"high_pct": 90, "cruise_pct": 45, "boost_seconds": 20,
+                                         "max_run_seconds": 300, "stale_decision_s": 15,
+                                         "after_stop_record_s": 5}})
+
+
+def build(mode="rule", stop_ok=True, exit_code=None):
+    clock = Clock()
+    db = FakeDb()
+    pwm = Pwm(stop_ok)
+    control = AutoControl(pwm=pwm, db=db, settings=SETTINGS, clock=clock, log=lambda _m: None)
+    queue = FakeQueue([{"id": 7, "action": "START",
+                        "payload": {"material": "saltwater", "control_mode": mode, "target_rpm_pct": 65}}])
+    runner = FakeRunner(exit_code=exit_code)
+    agent = Agent(queue=queue, runner=runner, pwm=pwm, mode="observe", db_path=None, clock=clock,
+                  sleep=lambda _s: None, log=lambda _m: None, control=control)
+    agent.start()
+    pwm.stops = 0
+    agent.tick()
+    return agent, clock, db, pwm, queue, runner
+
+
+def advance(agent, clock, db, seconds, step=1.0):
+    end = clock.t + seconds
+    while clock.t < end:
+        clock.t += step
+        db.seq += 1
+        agent.tick()
+
+
+class AutoControlTests(unittest.TestCase):
+    def test_rule_runs_selected_speed_then_stops_on_complete(self):
+        agent, clock, db, pwm, queue, runner = build("rule")
+        self.assertEqual(pwm.speeds, [65])
+        advance(agent, clock, db, 30)
+        self.assertEqual(pwm.stops, 0)
+        db.candidate = {"verified": False, "since_t0_s": 31.0}
+        advance(agent, clock, db, 1)
+        self.assertEqual(pwm.stops, 1)
+        kinds = [e[0] for e in db.events]
+        self.assertEqual(kinds, ["stop_requested", "stop_confirmed"])
+        self.assertEqual(agent.state, "running")         # 정지 후 몇 초 더 기록
+        advance(agent, clock, db, 6)
+        self.assertEqual(agent.state, "idle")
+        self.assertEqual(runner.stops, 1)
+        self.assertEqual(pwm.stops, 1)                   # 배치당 정지 1회
+        done = queue.finished[-1]
+        self.assertEqual(done["status"], "COMPLETED")
+        self.assertEqual(done["result"]["auto_stop"]["reason"], "mix_complete")
+        self.assertEqual(db.final["live-saltwater-test"], "AUTO_STOP_CONFIRMED")
+
+    def test_ai_starts_fast_slows_then_stops(self):
+        agent, clock, db, pwm, queue, _ = build("ai")
+        self.assertEqual(pwm.speeds, [90])
+        advance(agent, clock, db, 25)
+        self.assertEqual(pwm.speeds, [90, 45])
+        self.assertIn("speed_change", [e[0] for e in db.events])
+        db.candidate = {"verified": True}
+        advance(agent, clock, db, 7)
+        self.assertEqual(pwm.stops, 1)
+        self.assertEqual(queue.finished[-1]["status"], "COMPLETED")
+
+    def test_ai_slows_early_when_nearly_mixed(self):
+        agent, clock, db, pwm, _, _ = build("ai")
+        db.state = "HOLDING"
+        advance(agent, clock, db, 2)
+        self.assertEqual(pwm.speeds, [90, 45])
+
+    def test_fixed_never_auto_stops_until_time_limit(self):
+        agent, clock, db, pwm, queue, _ = build("fixed")
+        db.candidate = {"verified": True}
+        advance(agent, clock, db, 100)
+        self.assertEqual(pwm.stops, 0)
+        advance(agent, clock, db, 210)
+        self.assertEqual(pwm.stops, 1)
+        self.assertEqual(queue.finished[-1]["result"]["auto_stop"]["reason"], "fixed_time")
+
+    def test_fixed_stops_at_fixed_seconds_and_writes_summary(self):
+        agent, clock, db, pwm, queue, _ = build("fixed")
+        db.candidate = {"verified": True}             # 다 섞여도 FIXED 는 시간까지 돎
+        advance(agent, clock, db, 118)
+        self.assertEqual(pwm.stops, 0)
+        advance(agent, clock, db, 12)
+        self.assertEqual(pwm.stops, 1)
+        summary = [d for e, d in db.events if e == "run_summary"]
+        self.assertEqual(len(summary), 1)
+        self.assertEqual(summary[0]["control_mode"], "fixed")
+        self.assertEqual(summary[0]["stop_reason"], "fixed_time")
+        self.assertAlmostEqual(summary[0]["on_s"], 120, delta=1.5)
+        self.assertAlmostEqual(summary[0]["energy_wh"], 24.0 * summary[0]["on_s"] / 3600, places=3)
+        self.assertIsNotNone(summary[0]["decided_at_s"])
+
+    def test_rule_summary_records_decision_time(self):
+        agent, clock, db, pwm, queue, _ = build("rule")
+        advance(agent, clock, db, 40)
+        db.candidate = {"verified": True}
+        advance(agent, clock, db, 10)
+        summary = [d for e, d in db.events if e == "run_summary"]
+        self.assertEqual(len(summary), 1)
+        self.assertEqual(summary[0]["stop_reason"], "mix_complete")
+        self.assertLess(summary[0]["on_s"], 45)
+
+    def test_web_stop_still_writes_summary(self):
+        agent, clock, db, pwm, queue, _ = build("rule")
+        advance(agent, clock, db, 20)
+        queue.commands.append({"id": 8, "action": "STOP", "payload": {}})
+        advance(agent, clock, db, 2)
+        summary = [d for e, d in db.events if e == "run_summary"]
+        self.assertEqual(len(summary), 1)
+        self.assertEqual(summary[0]["stop_reason"], "manual_or_exit")
+
+    def test_settings_loader_applies_from_next_batch(self):
+        clock = Clock()
+        loaded = dict(SETTINGS, fixed_seconds=7)
+        control = AutoControl(pwm=Pwm(), db=FakeDb(), settings=SETTINGS, clock=clock, log=lambda _m: None,
+                              settings_loader=lambda: loaded)
+        control.begin("b1", {"control_mode": "fixed", "material": "saltwater"})
+        self.assertEqual(control.s["fixed_seconds"], 7)
+
+    def test_sensor_stale_stops_motor(self):
+        agent, clock, db, pwm, queue, _ = build("rule")
+        for _ in range(20):           # seq 가 늘지 않음 = stirctl/ADAM 기록 멈춤
+            clock.t += 1.0
+            agent.tick()
+        self.assertEqual(pwm.stops, 1)
+        self.assertEqual([e[1].get("reason") for e in db.events][0], "sensor_stale")
+
+    def test_failed_stop_is_marked_and_retried_once_at_finish(self):
+        agent, clock, db, pwm, queue, _ = build("rule", stop_ok=False)
+        db.candidate = {"verified": True}
+        advance(agent, clock, db, 7)
+        self.assertIn("stop_unconfirmed", [e[0] for e in db.events])
+        self.assertEqual(pwm.stops, 2)                   # 자동 정지 1회 + 배치 종료 시 안전 정지
+        self.assertEqual(db.final["live-saltwater-test"], "STOP_UNCONFIRMED")
+
+    def test_web_stop_still_works_during_auto_control(self):
+        agent, clock, db, pwm, queue, runner = build("rule")
+        queue.commands.append({"id": 8, "action": "STOP", "payload": {}})
+        clock.t += 1
+        agent.tick()
+        self.assertEqual(agent.state, "idle")
+        self.assertFalse(agent.control.active)
+        self.assertEqual(pwm.stops, 1)
+
+    def test_temperature_is_recorded_while_running(self):
+        agent, clock, db, pwm, _, _ = build("rule")
+        reader = TempReader("/dev/null")
+        agent.control.temp = reader
+        reader.feed("TEMP 23.50\n")
+        advance(agent, clock, db, 2)
+        self.assertEqual(db.temps, [23.5])               # 같은 값은 한 번만
+        reader.feed("23.75")
+        advance(agent, clock, db, 1)
+        self.assertEqual(db.temps, [23.5, 23.75])
+
+
+class FakeResp:
+    def __init__(self, error=False):
+        self.error = error
+
+    def isError(self):
+        return self.error
+
+
+class FakeModbus:
+    def __init__(self, fail_times=0, connect_ok=True):
+        self.calls = []
+        self.fail_times = fail_times
+        self.connect_ok = connect_ok
+
+    def connect(self):
+        return self.connect_ok
+
+    def write_coil(self, address, value, slave=0):
+        self.calls.append((address, value, slave))
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            return FakeResp(error=True)
+        return FakeResp()
+
+    def close(self):
+        pass
+
+
+class AdamDoTests(unittest.TestCase):
+    CFG = {"host": "192.168.1.100", "port": 502, "unit_id": 1, "write_timeout_s": 1.0,
+           "motor_do": {"coil_address": 16, "on_value": True}}
+
+    def make(self, **kw):
+        client = FakeModbus(**kw)
+        return AdamDoDriver.from_config(self.CFG, client_factory=lambda: client, log=lambda _m: None), client
+
+    def test_on_off(self):
+        drv, client = self.make()
+        self.assertEqual(drv.set_speed(60), 100)
+        self.assertTrue(drv.stop())
+        self.assertEqual(client.calls, [(16, True, 1), (16, False, 1)])
+
+    def test_stop_retries_once(self):
+        drv, client = self.make(fail_times=1)
+        self.assertTrue(drv.stop())
+        self.assertEqual(len(client.calls), 2)
+
+    def test_on_failure_reports_none(self):
+        drv, client = self.make(connect_ok=False)
+        self.assertIsNone(drv.set_speed(60))
+        self.assertFalse(drv.stop())
+        self.assertEqual(client.calls, [])
+
+    def test_missing_address_is_clear_error(self):
+        with self.assertRaises(ValueError):
+            AdamDoDriver.from_config({"host": "h", "motor_do": {"coil_address": None}})
+
+    def test_ai_mode_skips_slowdown_with_on_off_motor(self):
+        drv, client = self.make()
+        clock = Clock()
+        db = FakeDb()
+        ctl = AutoControl(pwm=drv, db=db, settings=SETTINGS, clock=clock, log=lambda _m: None)
+        ctl.begin("b", {"control_mode": "ai"})
+        for _ in range(30):
+            clock.t += 1
+            db.seq += 1
+            ctl.step()
+        self.assertEqual(client.calls, [])               # 감속 쓰기 없음
+        db.candidate = {"verified": True}
+        clock.t += 1
+        db.seq += 1
+        ctl.step()
+        self.assertEqual(client.calls, [(16, False, 1)])  # 완료 → 끄기 1회
+
+
+class TempParseTests(unittest.TestCase):
+    def test_formats(self):
+        self.assertEqual(parse_temp_line("TEMP 23.50"), 23.5)
+        self.assertEqual(parse_temp_line("T=21.0C"), 21.0)
+        self.assertEqual(parse_temp_line("24.06"), 24.06)
+        self.assertIsNone(parse_temp_line("-127.00"))   # 센서 끊김
+        self.assertIsNone(parse_temp_line("85.00"))     # 전원 직후 값
+        self.assertIsNone(parse_temp_line("hello"))
+
+
+class BatchDbTests(unittest.TestCase):
+    def test_reads_stirctl_tables(self):
+        stirctl = Path(__file__).resolve().parents[3] / "inductrl_stirctl"
+        sys.path.insert(0, str(stirctl))
+        from inductrl import db as db_mod
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "x.sqlite3")
+        con = db_mod.connect(path)
+        con.execute("INSERT INTO batches VALUES ('b1','saltwater','observe','rpm',NULL,'t',NULL,'{}','h','RUNNING')")
+        con.execute("INSERT INTO decision_log (batch_id, seq, monotonic_s, elapsed_s, state) "
+                    "VALUES ('b1', 4, 1, 1, 'HOLDING')")
+        con.execute("INSERT INTO events (batch_id, event_type, at_utc, detail_json) "
+                    "VALUES ('b1','candidate','t', ?)", (json.dumps({"verified": False}),))
+        con.commit()
+        con.close()
+        db = BatchDb(path)
+        self.assertEqual(db.progress("b1"), {"state": "HOLDING", "seq": 4, "candidate": {"verified": False}})
+        db.add_temp("b1", 4, 1.0, 22.5, "TEMP 22.5")
+        db.add_event("b1", "stop_confirmed", 1.0, {"method": "pwm_ack"})
+        db.set_final_status("b1", "AUTO_STOP_CONFIRMED")
+        with sqlite3.connect(path) as check:
+            self.assertEqual(check.execute("SELECT value, unit FROM readings WHERE channel='temp_c'").fetchone(),
+                             (22.5, "°C"))
+            self.assertEqual(check.execute("SELECT final_status FROM batches").fetchone()[0], "AUTO_STOP_CONFIRMED")
+
+
+if __name__ == "__main__":
+    unittest.main()

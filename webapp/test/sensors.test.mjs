@@ -12,12 +12,13 @@ const reading = (secondsAgo, extra = {}) => ({
   ...extra,
 });
 
-test('the sensor tab shows the five agreed channels with their field paths', () => {
+test('the sensor tab shows the exhibit channels with their field paths', () => {
   assert.deepEqual(SENSOR_CHANNELS.map((channel) => channel.key),
-    ['turbidity', 'conductivity', 'rpm', 'temp_c', 'power_w']);
+    ['turbidity', 'conductivity', 'motor', 'temp_c', 'power_w']);
   assert.deepEqual(SENSOR_CHANNELS.map((channel) => channel.path),
-    ['ADAM AI0', 'ADAM AI2', 'ADAM DI0', '우노 D2 / ESP', '드라이버 DC 입력']);
-  assert.deepEqual(SENSOR_CHANNELS[0].keys, ['turbidity_bottom', 'turbidity_top']);
+    ['ADAM AI0', 'ADAM AI2', 'ADAM DO0', 'ESP32 USB', '준비 중']);
+  assert.deepEqual(SENSOR_CHANNELS[2].keys, ['motor_on']);
+  assert.deepEqual(SENSOR_CHANNELS[0].keys, ['turbidity_top', 'turbidity_bottom']);
 });
 
 test('four states follow the 2 s / 5 s receive windows', () => {
@@ -51,13 +52,14 @@ test('a finished run keeps the last value but says why nothing arrives', () => {
   assert.match(state.memo, /교반 종료/);
 });
 
-test('the turbidity card reads bottom first and falls back to the old top field', () => {
+test('the turbidity card reads top first and falls back to the old bottom field', () => {
   const channel = SENSOR_CHANNELS[0];
-  const both = pickReading(channel, { turbidity_bottom: reading(0), turbidity_top: reading(0, { value: 42.6 }) });
-  assert.equal(both.field, 'turbidity_bottom');
+  assert.equal(channel.label, '상부 탁도');
+  const both = pickReading(channel, { turbidity_top: reading(0), turbidity_bottom: reading(0, { value: 42.6 }) });
+  assert.equal(both.field, 'turbidity_top');
   assert.equal(both.aliased, false);
-  const legacy = pickReading(channel, { turbidity_top: reading(0, { value: 42.6 }) });
-  assert.equal(legacy.field, 'turbidity_top');
+  const legacy = pickReading(channel, { turbidity_bottom: reading(0, { value: 42.6 }) });
+  assert.equal(legacy.field, 'turbidity_bottom');
   assert.equal(legacy.aliased, true);
   assert.equal(legacy.reading.value, 42.6);
   assert.equal(pickReading(channel, {}).reading, null);

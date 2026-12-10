@@ -90,8 +90,10 @@ def create_write_client(host: str, port: int, timeout_s: float) -> Any:
     """쓰기 전용 클라이언트(읽기용과 별도). pymodbus 3.6.9 내부 재시도를 모두 끕니다."""
     try:
         from pymodbus.client import ModbusTcpClient
-    except ImportError as exc:
-        raise RuntimeError("pymodbus==3.6.9 를 설치하세요") from exc
+    except ImportError:
+        # pymodbus 가 없으면 표준 라이브러리 클라이언트(재시도 없음, 요청 1건 = 프레임 1개)
+        from .mbtcp import SimpleModbusTcpClient
+        return SimpleModbusTcpClient(host, int(port), float(timeout_s))
     client = ModbusTcpClient(host, port=int(port), timeout=float(timeout_s), retries=0,
                              retry_on_empty=False, retry_on_invalid=False,
                              no_resend_on_retry=True, reconnect_delay=0)

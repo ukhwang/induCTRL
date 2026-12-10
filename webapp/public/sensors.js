@@ -2,10 +2,10 @@
  * '센서 테스트'(#sensors) 화면의 채널 정의와 수신 상태 판정.
  *
  * DOM 을 쓰지 않는 순수 모듈이라 Node 테스트(webapp/test/sensors.test.mjs)에서
- * 같은 규칙을 검증합니다. 2026-12-03 결정에 따라 상부 탁도는 쓰지 않고
- * **하부 탁도 1채널**만 표시하며, 백엔드는 예전 기록을 위해 `turbidity_top` 과
- * `turbidity_bottom` 을 모두 내려줍니다. 그래서 탁도 카드는 하부 값을 우선 쓰고,
- * 하부 기록이 없는 배치에서는 상부 값으로 대신합니다.
+ * 같은 규칙을 검증합니다. 2026-12-10 결정에 따라 하부 탁도는 빼고
+ * **상부 탁도 1채널**(ADAM AI0)만 표시합니다. 백엔드는 예전 기록을 위해 `turbidity_top` 과
+ * `turbidity_bottom` 을 모두 내려줄 수 있어서, 탁도 카드는 상부 값을 우선 쓰고
+ * 상부 기록이 없는 예전 배치에서는 하부 값으로 대신합니다.
  */
 
 /** 정상: 2초 이내 수신. */
@@ -14,47 +14,49 @@ export const NORMAL_MS = 2000;
 export const DELAYED_MS = 5000;
 
 /**
- * 5종 센서 채널. `keys` 는 같은 값을 내려주는 API 필드 후보(앞이 우선).
+ * 5칸: 상부 탁도 · 전도도 · 모터(DO0 켜짐/꺼짐) · 온도 · 전력(준비 중).
+ * RPM 센서는 없어 모터 칸은 MIC 가 보낸 DO0 명령 상태를 보여 줍니다. `keys` 는 같은 값을 내려주는 API 필드 후보(앞이 우선).
  * `path` 는 현장 배선에서 값을 가져오는 지점, `range` 는 정상 범위 메모입니다.
  */
 export const SENSOR_CHANNELS = [
   {
     key: 'turbidity',
-    label: '하부 탁도',
-    unit: 'NTU',
-    precision: 1,
+    label: '상부 탁도',
+    unit: 'V',
+    precision: 2,
     path: 'ADAM AI0',
     wiring: '센서 OUT → 0+ · 센서 GND → 0−',
-    keys: ['turbidity_bottom', 'turbidity_top'],
-    range: '판정 기준 400–600 NTU',
+    keys: ['turbidity_top', 'turbidity_bottom'],
+    range: '센서 전압 · 10초 흔들림 0.05 V 이하면 다 섞임',
   },
   {
     key: 'conductivity',
     label: '전도도 (EC)',
-    unit: 'mS/cm',
+    unit: 'V',
     precision: 2,
     path: 'ADAM AI2',
     wiring: '센서 OUT → 2+ · 센서 GND → 2−',
     keys: ['conductivity'],
-    range: '판정 기준 45–55 mS/cm',
+    range: '센서 전압 · 10초 흔들림 0.05 V 이하면 다 섞임',
   },
   {
-    key: 'rpm',
-    label: '교반 RPM',
-    unit: 'RPM',
-    precision: 1,
-    path: 'ADAM DI0',
-    wiring: '회전센서 OUT → DI0 · 전원 0V → DI GND',
-    keys: ['rpm'],
-    range: '운전 100 RPM 이상 · 정지 5 이하',
+    key: 'motor',
+    label: '모터',
+    unit: '',
+    precision: 0,
+    path: 'ADAM DO0',
+    wiring: 'DO0 → 릴레이(R1T) → 모터 12V',
+    keys: ['motor_on'],
+    text: { 0: '꺼짐', 1: '켜짐' },
+    range: 'MIC 가 보낸 켜기/끄기 명령',
   },
   {
     key: 'temp_c',
     label: '용액 온도',
     unit: '°C',
     precision: 1,
-    path: '우노 D2 / ESP',
-    wiring: 'DS18B20 DATA → D2 · 우노 → MIC USB',
+    path: 'ESP32 USB',
+    wiring: 'DS18B20 DATA → ESP32 GPIO4 · ESP32 → MIC USB',
     keys: ['temp_c'],
     range: '정상 범위 미설정',
   },
@@ -63,10 +65,10 @@ export const SENSOR_CHANNELS = [
     label: '모터 전력',
     unit: 'W',
     precision: 2,
-    path: '드라이버 DC 입력',
-    wiring: '드라이버 DC 입력 → INA226 → 우노 · MIC USB',
+    path: '준비 중',
+    wiring: 'INA226 전력 센서 연결 후 표시 (다음 단계)',
     keys: ['power_w'],
-    range: '정상 범위 미설정',
+    range: '아직 수집하지 않음',
   },
 ];
 
@@ -101,7 +103,7 @@ export function relativeAge(ms) {
 }
 
 /**
- * 채널에 해당하는 최신 기록을 고릅니다. 하부 탁도가 없으면 상부 탁도로 대신하고,
+ * 채널에 해당하는 최신 기록을 고릅니다. 상부 탁도가 없으면 (예전) 하부 탁도로 대신하고,
  * 어느 필드에서 읽었는지(`field`)를 함께 돌려줍니다.
  */
 export function pickReading(channel, latest) {

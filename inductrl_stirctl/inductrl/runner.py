@@ -245,7 +245,13 @@ class BatchRunner:
                 "arm_stop": opts.arm_stop, "scenario": opts.scenario if opts.mode == "mock" else None,
                 "fast": opts.fast, "unverified": config_mod.unverified_reasons(self.cfg, opts.material),
             }), t_start)
+            dec_cfg = self.cfg["decision"]
+            skip = set(dec_cfg.get("ignore_channels") or ())
+            if dec_cfg.get("running_signal") == "pwm":
+                skip.add(CH_ROTATION)          # RPM 센서 대신 모터 명령을 가동 신호로 씀
             for item in plan:
+                if item.channel in skip:
+                    continue
                 if not item.mapped and item.channel in config_mod.required_channels(opts.material):
                     self._event(con, EventRecord(EV_WARNING, t_start, {
                         "channel": item.channel, "message": "판정에 필요한 채널이 UNMAPPED — 판정하지 않음",

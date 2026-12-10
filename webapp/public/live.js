@@ -108,6 +108,8 @@ function init(root) {
     control_mode: [...el.mode.querySelectorAll('button')]
       .find((button) => button.getAttribute('aria-pressed') === 'true')?.dataset.mode ?? 'rule',
     target_rpm_pct: Number(el.rpm.value),
+    ...(document.getElementById('live-label')?.value.trim()
+      ? { label: document.getElementById('live-label').value.trim().slice(0, 40) } : {}),
   });
 
   const syncOutputs = () => {
@@ -216,7 +218,7 @@ function init(root) {
       kind = 'pending';
     } else if (active?.status === 'RUNNING') {
       stateText = '현재 운전 중 (잠금)';
-      detail = `${active.payload?.material === 'caco3' ? '탄산칼슘' : '소금물'} ${active.payload?.water_l ?? '—'} L · 교반 세기 ${active.payload?.target_rpm_pct ?? '—'}%`;
+      detail = `${String(active.payload?.material ?? '').startsWith('caco3') ? '탄산칼슘' : '소금물'} ${active.payload?.water_l ?? '—'} L · 교반 세기 ${active.payload?.target_rpm_pct ?? '—'}%`;
       kind = 'running';
     } else if (status?.batch?.status === 'RUNNING') {
       stateText = '교반 중';
@@ -261,7 +263,8 @@ function init(root) {
     if (mic) facts.push(`기기 ${escape(mic.id)}`);
     if (status?.batch?.id) facts.push(`최근 배치 ${escape(status.batch.id)}`);
     if (status?.batch?.created_at) facts.push(`배치 시작 ${fmtTime(status.batch.created_at)}`);
-    facts.push(status?.mode === 'local' ? '로컬 시뮬레이터' : 'Neon DB 경유');
+    facts.push(status?.mode === 'local' ? '로컬 시뮬레이터'
+      : status?.mode === 'mic_local' ? 'MIC 직접 연결 · 인터넷 없이' : 'Neon DB 경유');
     el.facts.innerHTML = facts.map((fact) => `<span>${fact}</span>`).join('');
 
     const rows = (status?.recent ?? []).map((item) => {
