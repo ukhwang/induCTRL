@@ -693,7 +693,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         with open(config, encoding="utf-8") as fh:
             return control_settings(json.load(fh))
 
-    control = AutoControl(pwm=pwm, db=BatchDb(db), settings=control_settings(cfg), temp=temp, log=LOGGER.info,
+    power_block = cfg.get("power") if isinstance(cfg.get("power"), dict) else {}
+    power = None  # type: Any
+    if not args.demo and str(power_block.get("port", "off")).lower() not in ("off", "none", "no"):
+        from autoctl import PowerReader
+        power = PowerReader(power_block.get("port") or "auto", power_block.get("baud") or "auto",
+                            log=LOGGER.info).start()
+    control = AutoControl(pwm=pwm, db=BatchDb(db), settings=control_settings(cfg), temp=temp, power=power,
+                          log=LOGGER.info,
                           settings_loader=load_settings)
     agent = Agent(queue=queue, runner=runner, pwm=pwm, source=args.source, mode="observe", db_path=db,
                   control=control)
@@ -736,6 +743,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             uploader.close()
         if temp is not None:
             temp.close()
+        if power is not None:
+            power.close()
         server.shutdown()
         if demo_server is not None:
             demo_server.shutdown()

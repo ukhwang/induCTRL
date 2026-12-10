@@ -339,5 +339,19 @@ class BatchDbTests(unittest.TestCase):
             self.assertEqual(check.execute("SELECT final_status FROM batches").fetchone()[0], "AUTO_STOP_CONFIRMED")
 
 
+class PowerParseTests(unittest.TestCase):
+    def test_common_ina226_lines(self):
+        from autoctl import parse_power_line, PowerReader
+        self.assertAlmostEqual(parse_power_line("POWER 4.20"), 4.2)
+        self.assertAlmostEqual(parse_power_line("Power: 4200 mW"), 4.2)
+        self.assertAlmostEqual(parse_power_line("power_mW: 4200"), 4.2)
+        self.assertAlmostEqual(parse_power_line("12.0V 0.35A 4.2W"), 4.2)
+        self.assertIsNone(parse_power_line("TEMP 23.5"))
+        r = PowerReader()
+        r.feed("Bus Voltage: 12.0 V")
+        r.feed("Current: 350 mA")
+        self.assertAlmostEqual(r.latest()[0], 4.2)
+
+
 if __name__ == "__main__":
     unittest.main()

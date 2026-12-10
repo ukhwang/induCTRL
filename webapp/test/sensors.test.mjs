@@ -16,7 +16,7 @@ test('the sensor tab shows the exhibit channels with their field paths', () => {
   assert.deepEqual(SENSOR_CHANNELS.map((channel) => channel.key),
     ['turbidity', 'conductivity', 'motor', 'temp_c', 'power_w']);
   assert.deepEqual(SENSOR_CHANNELS.map((channel) => channel.path),
-    ['ADAM AI0', 'ADAM AI2', 'ADAM DO0', 'ESP32 USB', '준비 중']);
+    ['ADAM AI0', 'ADAM AI2', 'ADAM DO0', 'ESP32 USB', 'Arduino USB']);
   assert.deepEqual(SENSOR_CHANNELS[2].keys, ['motor_on']);
   assert.deepEqual(SENSOR_CHANNELS[0].keys, ['turbidity_top', 'turbidity_bottom']);
 });

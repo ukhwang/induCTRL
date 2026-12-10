@@ -125,7 +125,7 @@ class BatchDb:
 class AutoControl:
     """배치 하나의 속도 계획과 자동 정지. step() 을 에이전트 주기마다 부릅니다."""
 
-    def __init__(self, *, pwm: Any, db: Any, settings: Dict[str, Any], temp: Any = None,
+    def __init__(self, *, pwm: Any, db: Any, settings: Dict[str, Any], temp: Any = None, power: Any = None,
                  clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = print,
                  settings_loader: Optional[Callable[[], Dict[str, Any]]] = None) -> None:
         self.settings_loader = settings_loader   # 배치마다 설정을 다시 읽음(화면에서 바꾼 값 반영)
@@ -133,12 +133,16 @@ class AutoControl:
         self.db = db
         self.s = settings
         self.temp = temp
+        self.power = power          # 아두이노 INA226 전력(W). 없으면 정격 W × 시간으로 추정
         self._clock = clock
         self._log = log
         self.reset()
 
     def reset(self) -> None:
         self.batch_id = None  # type: Optional[str]
+        self.last_power_t = None  # type: Optional[float]
+        self.energy_meas_wh = 0.0
+        self.power_samples = 0
         self.mode = "rule"
         self.started = 0.0
         self.slowed = False
@@ -212,6 +216,21 @@ class AutoControl:
         self.last_temp_t = at
         self.db.add_temp(self.batch_id, seq or 0, self._elapsed(), value, raw)
 
+    def _record_power(self, seq: Optional[int]) -> None:
+        if self.power is None:
+            return
+        latest = self.power.latest(max_age_s=5.0)
+        if latest is None:
+            return
+        value, at, raw = latest
+        if self.last_power_t is not None and at <= self.last_power_t:
+            return
+        if self.last_power_t is not None and not self.stop_sent:
+            self.energy_meas_wh += max(0.0, value) * min(5.0, at - self.last_power_t) / 3600.0
+        self.last_power_t = at
+        self.power_samples += 1
+        self.db.add_reading(self.batch_id, seq or 0, self._elapsed(), "power_w", value, "W", raw)
+
     def step(self) -> Optional[Dict[str, Any]]:
         """배치를 끝낼 때가 되면 결과 dict 를, 아니면 None 을 돌려줍니다."""
         if not self.active:
@@ -223,6 +242,7 @@ class AutoControl:
             self.last_seq = seq
             self.last_seq_change = now
         self._record_temp(seq)
+        self._record_power(seq)
         # 모터 칸(웹 센서 테스트): RPM 센서가 없어 MIC 가 보낸 켜기/끄기 상태를 기록합니다.
         add_reading = getattr(self.db, "add_reading", None)
         if add_reading is not None:
@@ -270,8 +290,9 @@ class AutoControl:
             "decided_at_s": None if self.candidate_at is None else round(self.candidate_at, 1),
             "stop_reason": self.stop_reason or "manual_or_exit",
             "motor_rated_w": rated,
-            "energy_wh": round(rated * on_s / 3600.0, 4),
-            "energy_note": "정격 전력 × 켜진 시간 추정",
+            "energy_wh": round(self.energy_meas_wh, 4) if self.power_samples >= 3
+            else round(rated * on_s / 3600.0, 4),
+            "energy_note": "INA226 측정 전력 적분" if self.power_samples >= 3 else "정격 전력 × 켜진 시간 추정",
             "label": self.payload.get("label") or "",
             "water_l": self.payload.get("water_l"),
             "solute_g": self.payload.get("solute_g"),
@@ -455,6 +476,114 @@ class TempReader:
 
     def close(self) -> None:
         self._stop.set()
+
+
+_POWER_UNIT = re.compile(r"(-?\d+(?:\.\d+)?)\s*(mW|W)(?![A-Za-z])")
+_POWER_KEY = re.compile(r"(?i)\b(?:power|pwr|p)\b[^0-9\-]*(-?\d+(?:\.\d+)?)\s*(mW|W)?")
+_VOLT = re.compile(r"(?i)(?:bus\s*)?volt(?:age)?[^0-9\-]*(-?\d+(?:\.\d+)?)\s*(mV|V)?")
+_CURR = re.compile(r"(?i)curr(?:ent)?[^0-9\-]*(-?\d+(?:\.\d+)?)\s*(mA|A)?")
+
+
+def parse_power_line(line: str) -> Optional[float]:
+    """INA226 시리얼 줄에서 전력(W)을 꺼냅니다. 여러 모양을 받습니다.
+
+    'POWER 4.20' · 'Power: 4200 mW' · 'P=4.2W' · '12.0V 0.35A 4.2W' · 'power_mW: 4200'
+    """
+    text = (line or "").strip().replace("_", " ")
+    if not text:
+        return None
+    m = _POWER_KEY.search(text)
+    if m is not None:
+        value = float(m.group(1))
+        unit = m.group(2) or ("mW" if "mw" in text.lower() else "W")
+        return value / 1000.0 if unit == "mW" else value
+    m = _POWER_UNIT.search(text)
+    if m is not None:
+        value = float(m.group(1))
+        return value / 1000.0 if m.group(2) == "mW" else value
+    return None
+
+
+class PowerReader(TempReader):
+    """아두이노(INA226) USB 줄에서 전력(W)을 읽습니다. 포트·속도는 자동으로 찾습니다."""
+
+    BAUDS = (115200, 9600, 57600)
+
+    def __init__(self, port: str = "auto", baud: Any = "auto", log: Callable[[str], None] = print,
+                 open_serial: Optional[Callable[[], Any]] = None) -> None:
+        super().__init__(port, 115200, log=log, open_serial=open_serial)
+        self.bauds = self.BAUDS if str(baud).lower() == "auto" else (int(baud),)
+        self._volt = None  # type: Optional[float]
+        self._curr = None  # type: Optional[float]
+
+    def _parse(self, line: str) -> Optional[float]:
+        value = parse_power_line(line)
+        if value is not None:
+            return value
+        # 전압·전류만 따로 찍는 스케치: 둘 다 보이면 곱합니다.
+        mv = _VOLT.search(line or "")
+        if mv is not None:
+            v = float(mv.group(1))
+            self._volt = v / 1000.0 if mv.group(2) == "mV" else v
+        mc = _CURR.search(line or "")
+        if mc is not None:
+            c = float(mc.group(1))
+            self._curr = c / 1000.0 if (mc.group(2) == "mA" or (mc.group(2) is None and "ma" in line.lower())) else c
+        if (mv or mc) and self._volt is not None and self._curr is not None:
+            return self._volt * self._curr
+        return None
+
+    def feed(self, line: str) -> None:
+        value = self._parse(line)
+        if value is not None and -1.0 <= value <= 5000.0:
+            with self._lock:
+                self._latest = (round(value, 4), time.monotonic(), line.strip())
+
+    def _serial(self) -> Any:
+        if self._open is not None:
+            self.found_port = self.port
+            return self._open()
+        ports = self.candidates() if self.auto else [self.port]
+        for port in ports:
+            for baud in self.bauds:
+                self.baud = baud
+                try:
+                    handle = self._open_port(port)
+                except Exception:
+                    break
+                deadline = time.monotonic() + 4.0      # 포트를 열면 아두이노가 재부팅됩니다
+                while time.monotonic() < deadline:
+                    try:
+                        raw = handle.readline()
+                    except Exception:
+                        break
+                    if raw and self._parse(raw.decode("ascii", "replace")) is not None:
+                        self.found_port = port
+                        self._log("전력 센서(아두이노) 발견: {} {}bps".format(port, baud))
+                        self.feed(raw.decode("ascii", "replace"))
+                        return handle
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+        raise FileNotFoundError("전력 줄을 보내는 USB 포트가 없습니다 (아두이노 USB·시리얼 모니터 닫기 확인)")
+
+    def _loop(self) -> None:
+        last_error = None
+        while not self._stop.is_set():
+            try:
+                handle = self._serial()
+                last_error = None
+                while not self._stop.is_set():
+                    raw = handle.readline()
+                    if raw:
+                        self.feed(raw.decode("ascii", "replace"))
+            except Exception as error:
+                text = "{}: {}".format(type(error).__name__, error)
+                if text != last_error:
+                    self._log("전력 포트 오류(10초마다 다시 시도): " + text)
+                    last_error = text
+                self._stop.wait(10.0)
 
 
 # --------------------------------------------------------------------------- #

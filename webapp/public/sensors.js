@@ -65,10 +65,10 @@ export const SENSOR_CHANNELS = [
     label: '모터 전력',
     unit: 'W',
     precision: 2,
-    path: '준비 중',
-    wiring: 'INA226 전력 센서 연결 후 표시 (다음 단계)',
+    path: 'Arduino USB',
+    wiring: 'INA226 → 아두이노 → MIC USB (교반 중에만 기록)',
     keys: ['power_w'],
-    range: '아직 수집하지 않음',
+    range: '아두이노 시리얼 줄에서 W 값을 읽음',
   },
 ];
 
