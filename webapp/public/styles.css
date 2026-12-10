@@ -184,6 +184,26 @@ tr:last-child td { border: 0; }
 .live-device[data-state="offline"] { background: #f9eade; color: #8a4b16; }
 .live-device[data-state="offline"] .dot { background: #b95b26; }
 .live-grid { display: grid; grid-template-columns: minmax(280px, 1.15fr) minmax(240px, .85fr); gap: 14px; align-items: start; }
+.live-grid:has(.run-view:not([hidden])) { grid-template-columns: minmax(260px, 1fr) minmax(220px, .8fr) minmax(320px, 1.3fr); }
+.run-view { display: grid; gap: 12px; padding: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 15px; }
+.rv-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.rv-badge { padding: 3px 10px; border-radius: 99px; border: 1px solid var(--line); font-size: 12px; font-weight: 650; color: var(--muted); font-variant-numeric: tabular-nums; }
+.rv-badge[data-run="on"] { color: #fff; background: #36745e; border-color: #36745e; }
+.rv-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.rv-tile { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--line); border-left: 3px solid var(--c); border-radius: 12px; }
+.rv-tile strong { font-size: 22px; font-variant-numeric: tabular-nums; }
+.rv-spark { width: 100%; height: 46px; }
+.rv-result { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+.rv-flash { animation: rv-flash 1.6s ease 2; border-radius: 10px; }
+@keyframes rv-flash { 50% { background: #e8f3ec; } }
+.rv-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; margin: 0; }
+.rv-facts dt { font-size: 11.5px; color: var(--muted); }
+.rv-facts dd { margin: 2px 0 0; font-weight: 650; font-variant-numeric: tabular-nums; }
+.rv-table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+.rv-table th, .rv-table td { padding: 5px 6px; border-bottom: 1px solid var(--line); text-align: right; }
+.rv-table th:first-child { text-align: left; }
+.rv-csv { font-size: 13px; font-weight: 650; text-decoration: underline; }
+.rv-note { margin: 0; font-size: 12px; color: var(--muted); }
 .live-form { display: grid; align-content: start; gap: 12px; padding: 16px 18px; border: 1px solid var(--line); border-radius: 16px; background: var(--panel); }
 /* .sim-field 는 display:grid 라서 [hidden] 만으로는 숨지 않습니다(PIN 입력칸). */
 .live-form .sim-field[hidden] { display: none; }
@@ -382,7 +402,7 @@ tr:last-child td { border: 0; }
 }
 
 @media (max-width: 900px) {
-  .live-grid { grid-template-columns: minmax(0, 1fr); }
+  .live-grid, .live-grid:has(.run-view:not([hidden])) { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (pointer: coarse) {
@@ -397,4 +417,8 @@ tr:last-child td { border: 0; }
     animation-iteration-count: 1 !important;
     transition-duration: .001ms !important;
   }
+}
+@media (min-width: 901px) and (max-width: 1250px) {
+  .live-grid:has(.run-view:not([hidden])) { grid-template-columns: minmax(280px, 1.15fr) minmax(240px, .85fr); }
+  .run-view { grid-column: 1 / -1; }
 }

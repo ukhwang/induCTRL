@@ -52,6 +52,7 @@ STATIC = {
     "/sensors.js": ("sensors.js", "text/javascript; charset=utf-8"),
     "/engine.js": ("engine.js", "text/javascript; charset=utf-8"),
     "/ui.js": ("ui.js", "text/javascript; charset=utf-8"),
+    "/runview.js": ("runview.js", "text/javascript; charset=utf-8"),
 }
 
 
@@ -231,7 +232,7 @@ class LocalQueue:
 # --------------------------------------------------------------------------- #
 # SQLite 읽기 — webapp/store.mjs 와 같은 응답 모양
 # --------------------------------------------------------------------------- #
-DISPLAY_CHANNELS = ("rpm", "conductivity", "turbidity_top", "turbidity_bottom")
+DISPLAY_CHANNELS = ("rpm", "conductivity", "turbidity_top", "turbidity_bottom", "temp_c", "power_w")
 STAT_CHANNELS = ("rpm", "conductivity", "turbidity_top", "turbidity_bottom", "temp_c", "power_w")
 READING_CHANNELS = ("rpm", "conductivity", "turbidity_top", "turbidity_bottom", "rotation_counter",
                     "temp_c", "power_w", "motor_on")

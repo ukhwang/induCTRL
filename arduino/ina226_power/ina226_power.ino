@@ -1,22 +1,21 @@
-// INA226 전력 측정 → USB 시리얼 (MIC 가 읽음)
-// 한 줄 예:  POWER 4.200 W | V 12.010 | I 0.3500 A | SHUNT 0.700 mV
-// 보드: Arduino UNO, 속도 9600. 업로드 후 아두이노 IDE 시리얼 모니터는 닫고 MIC 에 USB 연결.
-//
-// 배선 (꼭 확인)
-//   INA226 VCC→5V, GND→GND, SDA→A4, SCL→A5
-//   모터 + 선을 끊어서:  전원(+) → IN+ ,  IN- → 모터(+)   (전류가 션트를 지나가게)
-//   VBUS 핀(있으면)은 IN- 쪽(모터 +)에 연결. 전원 GND 와 아두이노 GND 는 서로 연결.
+// INA226 전력 측정 (팀 원래 코드 + 션트 값만 채움). 속도 9600.
+// 한 줄 예:  Voltage: 12.010 V | Current: 0.350 A | Power: 4.204 W
+// MIC 는 이 줄에서 Power 값을 읽습니다. 업로드 후 시리얼 모니터는 닫고 USB 를 MIC 에 꽂으세요.
 #include <Wire.h>
 
 const byte ADDR = 0x40;
-// 모듈 위 저항에 적힌 값: R100 = 0.1 옴, R010 = 0.01 옴, R002 = 0.002 옴
-const float SHUNT_OHM = 0.1;
+
+// ★ 모듈 위 작은 저항 글자를 보고 고르세요: R100 = 0.1, R010 = 0.01, R002 = 0.002
+//   0 이면 전류·전력을 안 보내고 "SHUNT CHECK" 만 나옵니다(웹에 전력 안 뜸).
+const float SHUNT = 0.1;
 
 bool readReg(byte reg, uint16_t &value) {
   Wire.beginTransmission(ADDR);
   Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom(ADDR, (byte)2) != 2) return false;
+  if (Wire.endTransmission(false) != 0)
+    return false;
+  if (Wire.requestFrom(ADDR, (byte)2) != 2)
+    return false;
   value = (uint16_t)Wire.read() << 8;
   value |= Wire.read();
   return true;
@@ -28,26 +27,38 @@ void setup() {
   uint16_t id;
   if (!readReg(0xFF, id) || (id & 0xFFF0) != 0x2260) {
     Serial.println("INA226 ERROR");
+    while (1) delay(1000);
   }
+  Serial.println("INA226 CONNECTED");
 }
 
 void loop() {
-  uint16_t rawShunt, rawBus;
-  if (!readReg(0x01, rawShunt) || !readReg(0x02, rawBus)) {
-    Serial.println("INA226 ERROR");
-    delay(1000);
+  uint16_t busRaw, shuntRaw;
+  if (!readReg(0x02, busRaw) || !readReg(0x01, shuntRaw)) {
+    Serial.println("READ ERROR");
+    delay(500);
     return;
   }
-  float shunt_mV = (int16_t)rawShunt * 0.0025;   // 2.5 uV / LSB
-  float bus_V = rawBus * 0.00125;                 // 1.25 mV / LSB
-  float current_A = (shunt_mV / 1000.0) / SHUNT_OHM;
-  if (current_A < 0) current_A = -current_A;
-  float power_W = bus_V * current_A;
+  float voltage = busRaw * 0.00125;
+  float shuntV = (int16_t)shuntRaw * 0.0000025;
 
-  Serial.print("POWER ");   Serial.print(power_W, 3);
-  Serial.print(" W | V ");  Serial.print(bus_V, 3);
-  Serial.print(" | I ");    Serial.print(current_A, 4);
-  Serial.print(" A | SHUNT "); Serial.print(shunt_mV, 3);
-  Serial.println(" mV");
+  Serial.print("Voltage: ");
+  Serial.print(voltage, 3);
+  Serial.print(" V");
+
+  if (SHUNT > 0) {
+    float current = shuntV / SHUNT;
+    if (current < 0) current = -current;   // 선을 반대로 꽂아도 양수로
+    float power = voltage * current;
+    Serial.print(" | Current: ");
+    Serial.print(current, 3);
+    Serial.print(" A");
+    Serial.print(" | Power: ");
+    Serial.print(power, 3);
+    Serial.print(" W");
+  } else {
+    Serial.print(" | SHUNT CHECK");
+  }
+  Serial.println();
   delay(500);
 }
