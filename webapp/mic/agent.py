@@ -505,7 +505,7 @@ class Agent:
             return
         payload = command.get("payload") or {}
         material = payload.get("material")
-        if material not in ("saltwater", "caco3"):
+        if material not in ("saltwater", "caco3", "caco3_bottom", "caco3_top"):
             self.queue.finish(command["id"], "FAILED", "재료 값이 올바르지 않습니다.")
             return
         self.active_command = command

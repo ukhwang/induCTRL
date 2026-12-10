@@ -15,7 +15,7 @@ import pg from 'pg';
 
 const { Pool } = pg;
 
-export const MATERIALS = ['saltwater', 'caco3'];
+export const MATERIALS = ['saltwater', 'caco3', 'caco3_bottom', 'caco3_top'];
 export const CONTROL_MODES = ['fixed', 'rule', 'ai'];
 export const DEFAULT_SOURCE_ID = 'mic-01';
 export const DEFAULT_MIC_ONLINE_SECONDS = 20;

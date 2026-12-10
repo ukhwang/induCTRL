@@ -96,6 +96,11 @@
       "turbidity_bottom_min": null,
       "turbidity_bottom_max": null,
       "turbidity_max_range": null
+    },
+    "caco3_top": {
+      "turbidity_top_min": null,
+      "turbidity_top_max": null,
+      "turbidity_max_range": null
     }
   },
   "actuator": {
@@ -122,5 +127,13 @@
     "reset_wait_s": 2.0,
     "ramp_step_pct": 5,
     "ramp_interval_s": 0.25
+  },
+  "_ml_judge_note": "선택 항목입니다. 상단 탁도 ML 판정(자문 모드). enabled=false가 기본입니다. 켜면 매 주기 상단 탁도로 ML 판정을 계산해 ml_judgments 테이블에 기록만 합니다. 규칙 판정·정지에는 영향을 주지 않습니다. 모델 파일은 inductrl/ml_top_judge_v1.json (시뮬레이션으로만 학습됨 — 실제 데이터로 다시 학습해야 함).",
+  "ml_judge": {
+    "enabled": false,
+    "mode": "advisory",
+    "model": "ml_top_judge_v1.json",
+    "min_elapsed_s": 10.0,
+    "confirm_cycles": 2
   }
 }

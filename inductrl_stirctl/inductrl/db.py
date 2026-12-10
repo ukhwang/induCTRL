@@ -63,6 +63,20 @@ SCHEMA = (
         reasons_json TEXT
     )""",
     "CREATE INDEX IF NOT EXISTS idx_decision_batch_seq ON decision_log(batch_id, seq)",
+    # --- 자문 ML 판정(선택) : 기존 테이블은 그대로 두고 옆에 붙입니다. -------------
+    """CREATE TABLE IF NOT EXISTS ml_judgments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        batch_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        monotonic_s REAL NOT NULL,
+        elapsed_s REAL NOT NULL,
+        complete INTEGER NOT NULL,
+        probability REAL,
+        confidence REAL,
+        reason TEXT,
+        features_json TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_ml_batch_seq ON ml_judgments(batch_id, seq)",
     """CREATE TABLE IF NOT EXISTS manual_entries (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         batch_id TEXT NOT NULL,
@@ -194,6 +208,28 @@ def insert_decision(con: sqlite3.Connection, batch_id: str, seq: int, monotonic_
         "verified, reasons_json) VALUES (?,?,?,?,?,?,?,?,?)",
         (batch_id, seq, monotonic_s, round(monotonic_s - t_start, 6), state, rpm, hold_s,
          1 if verified else 0, _dumps(reasons)))
+
+
+def insert_ml_judgment(con: sqlite3.Connection, batch_id: str, seq: int, monotonic_s: float,
+                       t_start: float, result: Dict[str, Any]) -> None:
+    """자문 ML 판정 한 주기분을 기록합니다. 규칙 판정·정지와 무관합니다."""
+    con.execute(
+        "INSERT INTO ml_judgments (batch_id, seq, monotonic_s, elapsed_s, complete, "
+        "probability, confidence, reason, features_json) VALUES (?,?,?,?,?,?,?,?,?)",
+        (batch_id, seq, monotonic_s, round(monotonic_s - t_start, 6),
+         1 if result.get("complete") else 0, result.get("probability"),
+         result.get("confidence"), result.get("reason"), _dumps(result.get("features", {}))))
+
+
+def list_ml_judgments(con: sqlite3.Connection, batch_id: str) -> List[Dict[str, Any]]:
+    rows = con.execute("SELECT * FROM ml_judgments WHERE batch_id=? ORDER BY seq",
+                       (batch_id,)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["features"] = json.loads(d.pop("features_json") or "{}")
+        out.append(d)
+    return out
 
 
 def list_events(con: sqlite3.Connection, batch_id: str) -> List[Dict[str, Any]]:

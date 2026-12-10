@@ -18,6 +18,7 @@ MATERIAL_THRESHOLD_KEYS = {
     "caco3": ("turbidity_top_min", "turbidity_top_max", "turbidity_bottom_min",
               "turbidity_bottom_max", "turbidity_max_range", "top_bottom_max_diff"),
     "caco3_bottom": ("turbidity_bottom_min", "turbidity_bottom_max", "turbidity_max_range"),
+    "caco3_top": ("turbidity_top_min", "turbidity_top_max", "turbidity_max_range"),
 }
 
 ACTUATOR_LIVE_KEYS = ("stop_coil_address", "stop_value", "stop_confirm_timeout_s",
@@ -193,7 +194,35 @@ def validate_config(cfg: Dict[str, Any]) -> List[str]:
                     if fb.get(key) is None:
                         errors.append("stop_feedback.verified=true 인데 {} 가 null 입니다".format(key))
     _validate_arduino_pwm(cfg, errors)
+    _validate_ml_judge(cfg, errors)
     return errors
+
+
+def _validate_ml_judge(cfg: Dict[str, Any], errors: List[str]) -> None:
+    """선택 항목 ml_judge. 없으면 통과하고, 있으면 형만 검사합니다.
+
+    mode는 "advisory"만 허용합니다. ML은 기록만 하고, 규칙 판정·정지 경로를
+    건드리지 않습니다. 실제 데이터로 검증되기 전에는 단독 정지 결정이 안 됩니다.
+    """
+    block = cfg.get("ml_judge")
+    if block is None:
+        return
+    p = "ml_judge"
+    if not isinstance(block, dict):
+        errors.append("ml_judge 는 객체 또는 생략이어야 합니다")
+        return
+    _bool(errors, block, "enabled", p)
+    _choice(errors, block, "mode", p, ("advisory",), nullable=False)
+    if "model" in block:
+        v = block["model"]
+        if v is not None and (not isinstance(v, str) or not v.strip()):
+            errors.append("ml_judge.model 은 비어 있지 않은 문자열 또는 null 이어야 합니다")
+    if "min_elapsed_s" in block:
+        _num(errors, block, "min_elapsed_s", p, True, 0)
+    if "confirm_cycles" in block:
+        _num(errors, block, "confirm_cycles", p, True, 1)
+        if _is_number(block["confirm_cycles"]) and not _is_int(block["confirm_cycles"]):
+            errors.append("ml_judge.confirm_cycles 는 정수여야 합니다")
 
 
 def _validate_arduino_pwm(cfg: Dict[str, Any], errors: List[str]) -> None:
@@ -310,6 +339,7 @@ def _validate_decision(dec: Dict[str, Any]) -> List[str]:
             _num(errors, block, key, "decision." + material, True, 0 if is_spread else None)
         pairs = ([("conductivity_min", "conductivity_max")] if material == "saltwater" else
                  [("turbidity_bottom_min", "turbidity_bottom_max")] if material == "caco3_bottom" else
+                 [("turbidity_top_min", "turbidity_top_max")] if material == "caco3_top" else
                  [("turbidity_top_min", "turbidity_top_max"),
                   ("turbidity_bottom_min", "turbidity_bottom_max")])
         for lo, hi in pairs:

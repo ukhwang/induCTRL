@@ -14,12 +14,15 @@ ANALOG_CHANNELS = (CH_TURBIDITY_TOP, CH_TURBIDITY_BOTTOM, CH_CONDUCTIVITY)
 ALL_CHANNELS = ANALOG_CHANNELS + (CH_ROTATION,)
 DERIVED_CHANNELS = (CH_RPM,)
 
-MATERIALS = ("saltwater", "caco3", "caco3_bottom")
+MATERIALS = ("saltwater", "caco3", "caco3_bottom", "caco3_top")
 MATERIAL_CHANNELS = {
     "saltwater": (CH_CONDUCTIVITY,),
     "caco3": (CH_TURBIDITY_TOP, CH_TURBIDITY_BOTTOM),
     # 아래 탁도만 쓰는 경우 (위 탁도 미사용, 2026-12-03 결정). caco3와 같은 물리, 채널만 아래 1개.
     "caco3_bottom": (CH_TURBIDITY_BOTTOM,),
+    # 위 탁도만 쓰는 경우 (아래 탁도 미사용 — 하단에 센서 둘 자리가 없음, 2026-12-10 결정).
+    # caco3와 같은 물리, 채널만 위 1개. 전도도는 CaCO3 판정에 쓰지 않음 (거의 안 녹아서 안 움직임).
+    "caco3_top": (CH_TURBIDITY_TOP,),
 }
 MODES = ("mock", "observe", "live")
 START_TRIGGERS = ("rpm", "launch")
@@ -52,6 +55,7 @@ EV_COUNTER_RESET = "COUNTER_RESET"
 EV_COUNTER_GAP = "counter_gap"
 EV_HOLD_RESET = "hold_reset"
 EV_CANDIDATE = "candidate"
+EV_ML_COMPLETE = "ml_complete"  # 자문 ML 판정 완료 (기록만, 규칙·정지와 무관)
 EV_STOP_BLOCKED = "stop_blocked"
 EV_STOP_REQUESTED = "stop_requested"
 EV_MODBUS_RESPONSE = "modbus_response"

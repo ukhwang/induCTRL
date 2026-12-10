@@ -96,6 +96,11 @@
       "turbidity_bottom_min": null,
       "turbidity_bottom_max": null,
       "turbidity_max_range": 0.05
+    },
+    "caco3_top": {
+      "turbidity_top_min": null,
+      "turbidity_top_max": null,
+      "turbidity_max_range": 0.05
     }
   },
   "actuator": {
@@ -123,7 +128,15 @@
     "ramp_step_pct": 5,
     "ramp_interval_s": 0.25
   },
-  "_demo_note": "시연용 (2026-12-10 11:14 KST 업데이트, 코드 고침 반영). 재료 caco3_bottom(아래 탁도만), 시작 launch(켠 순간), 회전수 없음. host 192.168.1.100, 아래 탁도 주소 0 / 전도도 주소 2 (FC04, float32, big, 전압 그대로 V), 위 탁도 미사용, 회전수 카운터 없음, 멈춤 DO_0 주소 2 값 false. 안정 기준 임시 0.05V만. 테스트: 회전수 없이 안정 값 1.20V를 넣으면 12.0초에 후보가 나옴(최소 10초+확인 2초), 미검증 판정. live 자동 멈춤은 아직 막혀 있음(RPM·기준 미확인) — observe로 먼저 돌릴 것.",
+  "_ml_judge_note": "선택 항목입니다. 상단 탁도 ML 판정(자문 모드). enabled=false가 기본입니다. 켜면 매 주기 상단 탁도로 ML 판정을 계산해 ml_judgments 테이블에 기록만 합니다. 규칙 판정·정지에는 영향을 주지 않습니다. 모델 파일은 inductrl/ml_top_judge_v1.json (시뮬레이션으로만 학습됨 — 실제 데이터로 다시 학습해야 함).",
+  "ml_judge": {
+    "enabled": false,
+    "mode": "advisory",
+    "model": "ml_top_judge_v1.json",
+    "min_elapsed_s": 10.0,
+    "confirm_cycles": 2
+  },
+  "_demo_note": "시연용 (2026-12-10 19:23 KST 업데이트, 상단 탁도만 쓰는 caco3_top 추가). 재료 caco3_top(위 탁도만 — 하단에 센서 둘 자리가 없어서 상단만 측정), 시작 launch(켠 순간), 회전수 없음. host 192.168.1.100, 아래 탁도 주소 0 / 전도도 주소 2 (FC04, float32, big, 전압 그대로 V), 위 탁도 주소 미확인 (iRTU에서 확인 후 config.json에 채울 것), 회전수 카운터 없음, 멈춤 DO_0 주소 2 값 false. 안정 기준 임시 0.05V만. 상단 하한(turbidity_top_min)은 null — 현장에서 맑은 물 값과 섞인 뒤 값을 재서 넣을 것. 하한을 안 넣으면 맑은 물에서 12.0초에 가짜 후보가 나옴. 테스트: 회전수 없이 안정 값 1.20V를 넣으면 12.0초에 후보가 나옴(최소 10초+확인 2초), 미검증 판정. live 자동 멈춤은 아직 막혀 있음(RPM·기준 미확인) — observe로 먼저 돌릴 것.",
   "_created_at": "2026-12-10T10:17:47+09:00",
-  "_updated_at": "2026-12-10T11:14:29+09:00"
+  "_updated_at": "2026-12-10T19:23:00+09:00"
 }

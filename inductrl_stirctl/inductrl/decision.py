@@ -186,7 +186,13 @@ class DecisionEngine:
         return reasons, stats
 
     def _threshold_failures(self, values: Dict[str, List[float]]) -> List[str]:
-        """null 임계값은 적용하지 않습니다(그 경우 후보는 '미검증 판정'으로 표시)."""
+        """null 임계값은 적용하지 않습니다(그 경우 후보는 '미검증 판정'으로 표시).
+
+        위 탁도 하한(turbidity_top_min)은 상단만 쓰는 경우(caco3_top)의 상승 가드입니다.
+        맑은 물 기준선에서는 값이 하한 아래에 머물러 below_min으로 후보가 막히고,
+        값이 하한 위로 오른 뒤 안정돼야 후보가 나옵니다. null이면 가드는 적용되지
+        않으므로, 현장에서 맑은 물 값과 섞인 뒤 값을 재서 숫자를 넣어야 합니다.
+        """
         th = self.thr
         failed = []  # type: List[str]
 

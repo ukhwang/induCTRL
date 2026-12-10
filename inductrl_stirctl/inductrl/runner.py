@@ -11,12 +11,13 @@ from . import sim as sim_mod
 from .acquisition import PlanItem, SampleSource, acquire_cycle
 from .actuator import MockActuator, NoWriteActuator, StopActuator, StopWriteResult
 from .mock import SCENARIOS, MockPlant, MockSource, apply_mock_defaults
-from .models import (ANALOG_CHANNELS, CH_ROTATION, CH_STOP_FEEDBACK, EV_ERROR,
-                     EV_MODBUS_RESPONSE, EV_RUN_FINISHED, EV_RUN_STARTED, EV_STOP_BLOCKED,
-                     EV_STOP_CONFIRMED, EV_STOP_REQUESTED, EV_STOP_UNCONFIRMED,
+from .ml_judge import MlTopJudge, load_model
+from .models import (ANALOG_CHANNELS, CH_ROTATION, CH_STOP_FEEDBACK, CH_TURBIDITY_TOP, EV_ERROR,
+                     EV_ML_COMPLETE, EV_MODBUS_RESPONSE, EV_RUN_FINISHED, EV_RUN_STARTED,
+                     EV_STOP_BLOCKED, EV_STOP_CONFIRMED, EV_STOP_REQUESTED, EV_STOP_UNCONFIRMED,
                      EV_WARNING, FS_ABORTED, FS_AUTO_STOP_CONFIRMED, FS_CANDIDATE_RECORDED,
                      FS_CANDIDATE_UNVERIFIED, FS_INTERRUPTED, FS_NO_CANDIDATE, FS_RUNNING,
-                     FS_STOP_UNCONFIRMED, MATERIAL_CHANNELS, EventRecord)
+                     FS_STOP_UNCONFIRMED, MATERIAL_CHANNELS, ST_OK, EventRecord)
 from .processing import BatchProcessor, CycleResult
 from .stopctl import CONFIRMED, StopMonitor
 from .timeutil import ScaledClock, SimClock, real_clock, real_sleep, utc_now_iso
@@ -140,6 +141,31 @@ class BatchRunner:
             self.samples = MOCK_DEFAULT_SAMPLES
         self.db_path = opts.db_path or self.cfg["database"]
 
+        # 자문 ML 판정(선택, 기본 꺼짐). 기록만 하고 규칙·정지 경로를 건드리지 않습니다.
+        self.ml_judge = None  # type: Optional[MlTopJudge]
+        self.ml_complete_emitted = False
+        ml_block = self.cfg.get("ml_judge")
+        if isinstance(ml_block, dict) and ml_block.get("enabled") is True:
+            if ml_block.get("mode") != "advisory":
+                raise config_mod.ConfigError(["ml_judge.mode 는 'advisory'만 허용합니다"])
+            model_path = ml_block.get("model") or "ml_top_judge_v1.json"
+            try:
+                model = load_model(model_path)
+            except (ValueError, OSError) as exc:
+                raise config_mod.ConfigError(
+                    ["ml_judge 모델을 읽을 수 없습니다: {}".format(exc)])
+            min_elapsed = ml_block.get("min_elapsed_s")
+            confirm = ml_block.get("confirm_cycles")
+            self.ml_judge = MlTopJudge(
+                model,
+                window_s=float(self.cfg["decision"]["window_seconds"]),
+                interval_s=self.interval,
+                min_elapsed_s=(float(min_elapsed) if min_elapsed is not None
+                               else float(model.get("min_elapsed_s", 10.0))),
+                confirm_cycles=(int(confirm) if confirm is not None
+                                else int(model.get("confirm_cycles", 2))),
+            )
+
         self.source = None  # type: Optional[SampleSource]
         self.actuator = None  # type: Optional[StopActuator]
         self.plant = None  # type: Optional[MockPlant]
@@ -236,6 +262,7 @@ class BatchRunner:
                 d = res.decision
                 db_mod.insert_decision(con, opts.batch_id, seq, res.t_eval, t_start, d.state, res.rpm,
                                        d.hold_s, d.verified, d.reasons)
+                self._ml_observe(con, res, t_start)
                 if overrun is not None:
                     self._event(con, overrun, t_start)
                 for ev in res.events:
@@ -301,6 +328,37 @@ class BatchRunner:
         return RunSummary(opts.batch_id, final_status, seq, cand_t, self.stop_requested,
                           list(self.event_log),
                           self.actuator if isinstance(self.actuator, MockActuator) else None)
+
+    def _ml_observe(self, con: Any, res: CycleResult, t_start: float) -> None:
+        """자문 ML 판정: 상단 탁도를 한 주기씩 넣고 결과를 ml_judgments에 기록합니다.
+
+        규칙 판정·후보·정지 경로를 건드리지 않습니다. ML이 완료라고 해도 정지하지 않고,
+        최종 상태(final_status)도 바꾸지 않습니다. ML에 오류가 나면 조용히 끄고
+        규칙만 계속합니다.
+        """
+        if self.ml_judge is None:
+            return
+        top = None
+        for r in res.readings:
+            if r.channel == CH_TURBIDITY_TOP and r.status == ST_OK and r.value is not None:
+                top = r.value
+                break
+        if top is None:
+            return
+        try:
+            out = self.ml_judge.observe(round(res.t_eval - t_start, 6), top)
+        except Exception:
+            self.ml_judge = None
+            return
+        if out is None:
+            return
+        db_mod.insert_ml_judgment(con, self.opts.batch_id, res.seq, res.t_eval, t_start, out)
+        if out["complete"] and not self.ml_complete_emitted:
+            self.ml_complete_emitted = True
+            self._event(con, EventRecord(EV_ML_COMPLETE, res.t_eval, {
+                "probability": out["probability"], "confidence": out["confidence"],
+                "reason": out["reason"],
+                "note": "자문 판정 — 규칙 판정과 별개로 기록만 합니다"}), t_start)
 
     # ------------------------------------------------------------------ #
     def _handle_candidate(self, con: Any, res: CycleResult, t_start: float) -> None:
