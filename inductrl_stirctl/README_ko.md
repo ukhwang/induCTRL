@@ -76,6 +76,8 @@ lsblk
 1. Windows PC에서 iRTU Studio로 ADAM에 접속. 제공 장비의 실제 IP, 네트워크, 펌웨어를 확인.
 2. ADAM LAN IP를 고정(예시: `192.168.10.20/24`), MIC LAN IP 예시 `192.168.10.10/24`. IP는 **임의의 초기 IP를 가정하면 안 됩니다**.
 3. `Data Center`에서 **실제 입력 태그**(탁도 상·하단, 전도도, 회전 카운터)를 구성하고, `Protocol Service`에서 **Modbus TCP Server (기본적으로 502)** 활성화.
+
+※ 현재 설정(2026-12-10): 상단 탁도와 전도도만 구성합니다. 하단 탁도는 설치 자리가 없어 미사용, 회전 카운터는 없습니다.
 4. `Modbus Address Mapping`에서 태그마다 **주소, 타입(FC03 또는 FC04), 16/32비트 형식, 부호, 워드 순서**를 기록.
 5. 센서나 기지 전압으로 태그 값이 변화하는지 안전한 방법으로 검증; 실제 출력을 전기적으로 확인한 뒤에만 해당 채널의 `mapping_verified`를 `true`로 설정.
 
@@ -213,6 +215,7 @@ python stirctl.py run --mode mock --material caco3 --batch-id sim-2 --db /tmp/in
 - 판정 조건(모두 충족): t0 후 `min_stir_seconds` 경과 / 현재 유효 RPM ≥ running_rpm_min / `window_seconds` 구간이 t0 이후로 다 채워짐 / 판정 채널마다 구간 내 유효 샘플 수 ≥ (window/interval) × min_coverage / 판정 채널 현재 샘플 유효 / 범위·변동폭 조건.
   - saltwater: 구간 내 전도도 전부 [min, max], 최댓값 − 최솟값 ≤ conductivity_max_range
   - caco3: 상·하단 각각 범위 안, 각 센서 최댓값 − 최솟값 ≤ turbidity_max_range, 구간 평균 |상단 − 하단| ≤ top_bottom_max_diff
+  - caco3_top: 상단 탁도만으로 판단. 구간 내 상단 탁도 전부 [turbidity_top_min, turbidity_top_max], 최댓값 − 최솟값 ≤ turbidity_max_range. 값이 하한 이상으로 오른 뒤에만 후보가 됩니다(하한이 null이면 이 검사는 안 걸립니다). `launch` 시작에서는 RPM 조건이 적용되지 않습니다.
 - 모든 조건이 `hold_seconds` 동안 연속이면 배치당 첫 후보를 1회 기록(`candidate`). 조건이 하나라도 깨지거나 판정 채널 샘플이 한 번이라도 무효면 유지시간을 0 으로 초기화(`hold_reset` 이벤트). 후보 이후에도 수집·저장은 계속합니다. 주기별 판정 상태와 사유는 `decision_log` 에 남습니다.
 
 ## 7. 정지 시퀀스 (live, `actuator.py`)
@@ -299,7 +302,7 @@ python -m unittest discover -s tests -t . -v   # 새 테스트 (하드웨어 불
 python test_local.py                           # 기존 테스트
 ```
 
-현재 154개(기존 83개 + PWM 시리얼 71개)가 통과합니다.
+현재 168개가 통과합니다(2개 skipped).
 새 테스트는 가상 시계를 써서 수 분짜리 배치를 몇 초 안에 돌립니다. 확인하는 항목: 정상 완료 이벤트 순서와 시각, min_stir 전 후보 없음, 범위 이탈, 수신 누락·coverage 부족과 유지시간 초기화, stale·범위 밖 값의 NULL 처리, 카운터 오버플로·리셋, 쓰기 실패(예외·타임아웃·연결 오류)와 재시도 0회, 쓰기 성공 후 RPM 미하강, 배치당 정지 요청 1회, observe 쓰기 0회, mock 에서 Modbus 클라이언트 미생성, live 시작 거부(각 조건별), replay 후보 시각 일치, 기존 test_local.py 통과, 쓰기 코드가 actuator.py 에만 있는지, 그리고 PWM 시리얼의 명령 문자열·범위 검증·응답 해석·PING 재시도·램프 단계·STOP 1회·설정 스키마 호환입니다. pymodbus 가 설치되어 있으면 실제 pymodbus 클라이언트로 응답 없는 로컬 소켓에 정지 쓰기를 보내 **프레임이 1개만 전송됨**도 확인합니다.
 
 ## 참고
@@ -315,9 +318,9 @@ python test_local.py                           # 기존 테스트
 3. 정지 신호 방식(유지 vs 펄스) 합의와 DO 해제 주체(작업자 수동 / 기존 제어반). 해제하지 않았을 때 다음 배치에서 시작이 가능한지
 4. ADAM 통신이 끊겼을 때 DO 안전값(watchdog) 설정
 5. 정지 피드백 신호 유무와 주소
-6. 회전 센서의 한 바퀴당 펄스 수, 카운터 비트 수, ADAM DI 주파수 모드 지원 여부
+6. 회전 센서의 한 바퀴당 펄스 수, 카운터 비트 수, ADAM DI 주파수 모드 지원 여부 (회전 카운터 없음 — 현재는 `launch` 시작, RPM 미측정. 센서를 달면 그때 확인)
 7. 전도도 센서의 온도보상(ATC) 내장 여부 (온도 자동수집 미확정)
 8. 탁도·전도도 센서의 고장 시 출력값(valid_min/valid_max 결정용)
-9. 실험으로 확정할 값: 품질 범위, 허용 변동폭, 상·하단 허용 차이, running_rpm_min, stopped_rpm_max, 각종 시간 설정
+9. 실험으로 확정할 값: 품질 범위, 허용 변동폭, 상·하단 허용 차이(`top_bottom_max_diff`는 `caco3` 두 채널 전용이며 `caco3_top`에는 적용되지 않음), running_rpm_min, stopped_rpm_max, 각종 시간 설정
 10. MIC 시스템 시계의 NTP 동기화 여부 (수동 입력 시각과 대조용)
 11. 0.5초 주기에서 채널 4개를 읽는 실제 소요 시간과 cycle_budget_s 적정값
