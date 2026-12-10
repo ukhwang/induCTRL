@@ -23,6 +23,8 @@ if os.path.exists(mine_p):
         if (mine.get("power") or {}).get(k) is not None:
             new.setdefault("power", {})[k] = mine["power"][k]
     for k, v in (mine.get("control") or {}).items():
+        if k == "motor_rated_w" and v == 24:
+            continue   # 24 는 예전 임시값 → 새 값(35W) 사용
         if not k.startswith("_") and v is not None:
             new.setdefault("control", {})[k] = v
     for k in ("conductivity_max_range", "window_seconds", "hold_seconds", "min_stir_seconds"):
