@@ -151,13 +151,16 @@ class DecisionEngine:
                   current: Dict[str, Reading]) -> Tuple[List[str], Dict[str, Any]]:
         assert self.t0 is not None
         reasons = []  # type: List[str]
-        if self.running_min is None:
+        # 회전수 없음 + 켠 순간(launch) 시작이면, 회전수 검사는 건너뜀.
+        # 회전수로 시작(rpm)하거나 running_rpm_min이 있으면, 예전처럼 검사함.
+        rpm_required = self.start_trigger == "rpm" or self.running_min is not None
+        if self.running_min is None and self.start_trigger == "rpm":
             reasons.append("running_rpm_min_unset")
         if t - self.t0 + EPS < self.min_stir:
             reasons.append("min_stir")
-        if rpm is None:
+        if rpm is None and rpm_required:
             reasons.append("rpm_invalid")
-        elif self.running_min is not None and rpm < float(self.running_min):
+        elif rpm is not None and self.running_min is not None and rpm < float(self.running_min):
             reasons.append("not_running")
         if t - self.window + EPS < self.t0:
             reasons.append("window_not_filled")

@@ -1,20 +1,17 @@
 {
   "_note": "미확인 값은 null, 검증 플래그는 false. 최상위 function_code/address_zero_based/register_count/mapping_verified/interval_seconds 는 기존 main.py(읽기 전용 로거) 전용이며 stirctl.py 는 channels/decision 값을 씁니다.",
   "database": "data/inductrl_readings.sqlite3",
-
   "host": "192.168.10.20",
   "port": 502,
   "unit_id": 1,
   "read_timeout_s": 0.1,
   "write_timeout_s": 1.0,
   "cycle_budget_s": 0.4,
-
   "function_code": 4,
   "address_zero_based": null,
   "register_count": 2,
   "mapping_verified": false,
   "interval_seconds": 1.0,
-
   "channels": {
     "turbidity_top": {
       "address_zero_based": null,
@@ -73,7 +70,6 @@
       "max_rpm": null
     }
   },
-
   "decision": {
     "interval_seconds": 0.5,
     "window_seconds": 10.0,
@@ -95,9 +91,13 @@
       "turbidity_bottom_max": null,
       "turbidity_max_range": null,
       "top_bottom_max_diff": null
+    },
+    "caco3_bottom": {
+      "turbidity_bottom_min": null,
+      "turbidity_bottom_max": null,
+      "turbidity_max_range": null
     }
   },
-
   "actuator": {
     "live_enabled": false,
     "stop_coil_address": null,
@@ -107,14 +107,12 @@
     "stop_hold_seconds": 2.0,
     "verified": false
   },
-
   "stop_feedback": {
     "register_type": null,
     "address": null,
     "stopped_value": null,
     "verified": false
   },
-
   "_arduino_pwm_note": "선택 항목입니다. 아두이노 우노(PWM 속도 제어)를 쓰지 않으면 enabled=false 로 두세요. 포트는 현장에서 ls /dev/ttyACM* 로 확인해 채웁니다.",
   "arduino_pwm": {
     "enabled": false,

@@ -91,6 +91,11 @@
       "turbidity_bottom_max": null,
       "turbidity_max_range": 0.05,
       "top_bottom_max_diff": null
+    },
+    "caco3_bottom": {
+      "turbidity_bottom_min": null,
+      "turbidity_bottom_max": null,
+      "turbidity_max_range": 0.05
     }
   },
   "actuator": {
@@ -118,7 +123,7 @@
     "ramp_step_pct": 5,
     "ramp_interval_s": 0.25
   },
-  "_demo_note": "시연용 초안 (2026-12-10 10:24 KST, 사용자 답 반영). host 192.168.1.100, 아래 탁도 주소 0 / 전도도 주소 2 (FC04, float32, big, 전압 그대로 V), 위 탁도 미사용(12/3 제거), 회전수 카운터 없음, 멈추는 신호 DO_0 주소 2 값 false. 안정 기준 임시 0.05V만 넣음. 나머지 기준·재료·양·RPM은 모름. 주의: 지금 코드 그대로면 위 탁도+회전수 없어서 완료 판정이 안 나옴. 아래 탁도만 보게 코드 고쳐야 함.",
+  "_demo_note": "시연용 (2026-12-10 11:14 KST 업데이트, 코드 고침 반영). 재료 caco3_bottom(아래 탁도만), 시작 launch(켠 순간), 회전수 없음. host 192.168.1.100, 아래 탁도 주소 0 / 전도도 주소 2 (FC04, float32, big, 전압 그대로 V), 위 탁도 미사용, 회전수 카운터 없음, 멈춤 DO_0 주소 2 값 false. 안정 기준 임시 0.05V만. 테스트: 회전수 없이 안정 값 1.20V를 넣으면 12.0초에 후보가 나옴(최소 10초+확인 2초), 미검증 판정. live 자동 멈춤은 아직 막혀 있음(RPM·기준 미확인) — observe로 먼저 돌릴 것.",
   "_created_at": "2026-12-10T10:17:47+09:00",
-  "_updated_at": "2026-12-10T10:24:21+09:00"
+  "_updated_at": "2026-12-10T11:14:29+09:00"
 }

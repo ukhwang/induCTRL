@@ -17,6 +17,7 @@ MATERIAL_THRESHOLD_KEYS = {
     "saltwater": ("conductivity_min", "conductivity_max", "conductivity_max_range"),
     "caco3": ("turbidity_top_min", "turbidity_top_max", "turbidity_bottom_min",
               "turbidity_bottom_max", "turbidity_max_range", "top_bottom_max_diff"),
+    "caco3_bottom": ("turbidity_bottom_min", "turbidity_bottom_max", "turbidity_max_range"),
 }
 
 ACTUATOR_LIVE_KEYS = ("stop_coil_address", "stop_value", "stop_confirm_timeout_s",
@@ -308,6 +309,7 @@ def _validate_decision(dec: Dict[str, Any]) -> List[str]:
             is_spread = key.endswith("_range") or key.endswith("_diff")
             _num(errors, block, key, "decision." + material, True, 0 if is_spread else None)
         pairs = ([("conductivity_min", "conductivity_max")] if material == "saltwater" else
+                 [("turbidity_bottom_min", "turbidity_bottom_max")] if material == "caco3_bottom" else
                  [("turbidity_top_min", "turbidity_top_max"),
                   ("turbidity_bottom_min", "turbidity_bottom_max")])
         for lo, hi in pairs:

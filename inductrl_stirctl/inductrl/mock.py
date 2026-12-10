@@ -39,6 +39,8 @@ MOCK_FILL = {
         "caco3": {"turbidity_top_min": 400.0, "turbidity_top_max": 600.0,
                   "turbidity_bottom_min": 400.0, "turbidity_bottom_max": 600.0,
                   "turbidity_max_range": 20.0, "top_bottom_max_diff": 15.0},
+        "caco3_bottom": {"turbidity_bottom_min": 400.0, "turbidity_bottom_max": 600.0,
+                         "turbidity_max_range": 20.0},
     },
     "actuator": {"stop_coil_address": 0, "stop_value": True, "stop_confirm_timeout_s": 10.0,
                  "stopped_rpm_max": 5.0, "stop_hold_seconds": 2.0},
@@ -131,7 +133,8 @@ class MockPlant:
         self.sim = sim
         self.physics = None  # type: Optional[sim_mod.SimPhysics]
         if sim is not None:
-            self.physics = sim_mod.SimPhysics(sim, material, self.t_origin, self._band,
+            base_material = "caco3" if material == "caco3_bottom" else material
+            self.physics = sim_mod.SimPhysics(sim, base_material, self.t_origin, self._band,
                                               random.Random(seed + 11))
         self.required = MATERIAL_CHANNELS[material]
         rc = cfg["channels"][CH_ROTATION]
@@ -195,7 +198,7 @@ class MockPlant:
         if ch == CH_CONDUCTIVITY:
             b = dec["saltwater"]
             return b["conductivity_min"], b["conductivity_max"], b.get("conductivity_max_range")
-        b = dec["caco3"]
+        b = dec["caco3_bottom"] if self.material == "caco3_bottom" else dec["caco3"]
         if ch == CH_TURBIDITY_TOP:
             return b["turbidity_top_min"], b["turbidity_top_max"], b.get("turbidity_max_range")
         return b["turbidity_bottom_min"], b["turbidity_bottom_max"], b.get("turbidity_max_range")

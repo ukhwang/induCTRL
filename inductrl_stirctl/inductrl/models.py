@@ -14,10 +14,12 @@ ANALOG_CHANNELS = (CH_TURBIDITY_TOP, CH_TURBIDITY_BOTTOM, CH_CONDUCTIVITY)
 ALL_CHANNELS = ANALOG_CHANNELS + (CH_ROTATION,)
 DERIVED_CHANNELS = (CH_RPM,)
 
-MATERIALS = ("saltwater", "caco3")
+MATERIALS = ("saltwater", "caco3", "caco3_bottom")
 MATERIAL_CHANNELS = {
     "saltwater": (CH_CONDUCTIVITY,),
     "caco3": (CH_TURBIDITY_TOP, CH_TURBIDITY_BOTTOM),
+    # 아래 탁도만 쓰는 경우 (위 탁도 미사용, 2026-12-03 결정). caco3와 같은 물리, 채널만 아래 1개.
+    "caco3_bottom": (CH_TURBIDITY_BOTTOM,),
 }
 MODES = ("mock", "observe", "live")
 START_TRIGGERS = ("rpm", "launch")
