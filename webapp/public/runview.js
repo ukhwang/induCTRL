@@ -10,8 +10,9 @@ const root = document.querySelector('#run-view');
 if (root) init(root);
 
 const CHANNELS = [
-  { key: 'turbidity_top', label: '상부 탁도', unit: 'V', digits: 3, color: '#36745e', fallback: 'turbidity_bottom' },
-  { key: 'conductivity', label: '전도도', unit: 'V', digits: 3, color: '#2f5f8a' },
+  // 화면 표시만 3초 이동평균 + 소수 2자리 (ADC 0.003 V 떨림이 안 보이게). CSV 는 원래 값 그대로.
+  { key: 'turbidity_top', label: '상부 탁도', unit: 'V', digits: 2, color: '#36745e', fallback: 'turbidity_bottom', smooth: 3, minSpan: 0.2 },
+  { key: 'conductivity', label: '전도도', unit: 'V', digits: 2, color: '#2f5f8a', smooth: 3, minSpan: 0.2 },
   { key: 'temp_c', label: '온도', unit: '°C', digits: 1, color: '#b84b23' },
   { key: 'power_w', label: '모터 전력 (전압×전류)', unit: 'W', digits: 2, color: '#7a5a1f' },
 ];
@@ -58,10 +59,24 @@ export function stats(points) {
   return { min, max, avg: sum / points.length, last: points[points.length - 1][1], n: points.length };
 }
 
-function sparkline(points, color, height = 46) {
+// t초 창 이동평균: [t, v] 목록을 부드럽게
+export function smoothSeries(points, windowS) {
+  if (!windowS || points.length < 2) return points;
+  const out = [];
+  let lo = 0; let sum = 0;
+  for (let i = 0; i < points.length; i += 1) {
+    sum += points[i][1];
+    while (points[i][0] - points[lo][0] > windowS) { sum -= points[lo][1]; lo += 1; }
+    out.push([points[i][0], sum / (i - lo + 1)]);
+  }
+  return out;
+}
+
+function sparkline(points, color, height = 46, minSpan = 1e-6) {
   if (points.length < 2) return `<svg class="rv-spark" viewBox="0 0 200 ${height}" aria-hidden="true"></svg>`;
   const t0 = points[0][0]; const t1 = points[points.length - 1][0] || t0 + 1;
-  const st = stats(points); const span = Math.max(st.max - st.min, 1e-6);
+  const st = stats(points); const span = Math.max(st.max - st.min, minSpan);
+  const mid = (st.max + st.min) / 2; st.min = mid - span / 2;
   const step = Math.max(1, Math.floor(points.length / 300));
   const d = [];
   for (let i = 0; i < points.length; i += step) {
@@ -111,12 +126,12 @@ function init(el) {
     const latestOf = (c) => run.latest?.[c.key]?.value ?? (c.fallback ? run.latest?.[c.fallback]?.value : null);
 
     const tiles = CHANNELS.map((c) => {
-      const pts = series[c.key];
-      const value = running ? latestOf(c) : (stats(pts)?.last ?? latestOf(c));
+      const pts = smoothSeries(series[c.key], c.smooth);
+      const value = pts.length ? pts[pts.length - 1][1] : latestOf(c);
       return `<div class="rv-tile" style="--c:${c.color}">
-        <span class="label">${c.label}</span>
+        <span class="label">${c.label}${c.smooth ? ` <small>(${c.smooth}초 평균)</small>` : ''}</span>
         <strong>${fmt(value, c.digits)}<span class="unit">${c.unit}</span></strong>
-        ${sparkline(pts, c.color)}
+        ${sparkline(pts, c.color, 46, c.minSpan)}
       </div>`;
     }).join('');
 

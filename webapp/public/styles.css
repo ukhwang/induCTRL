@@ -432,3 +432,4 @@ tr:last-child td { border: 0; }
 .rule-grid label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
 .rule-grid input { font-size: 14px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); background: var(--panel); }
 .rule-hint-btn { margin-left: 6px; font-size: 12px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); cursor: pointer; }
+.rule-hint-line { display: block; margin-top: 4px; }

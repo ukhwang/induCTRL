@@ -190,6 +190,24 @@ function init(root) {
         });
         ruleHint.append(btn);
       }
+      // 맑은 물(용질 0 g)로 돌린 가장 최근 실험의 평균 탁도 → 맑은 물 기준값
+      const clear = (data.runs ?? []).find((r) => r.solute_g === 0 && Number.isFinite(r.avg_turbidity_v));
+      if (ruleHint && clear) {
+        const v = Number(clear.avg_turbidity_v).toFixed(3);
+        const line = document.createElement('span');
+        line.className = 'rule-hint-line';
+        line.textContent = `맑은 물 실험(용질 0 g) 평균 탁도: ${v} V`;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'rule-hint-btn';
+        btn.textContent = '맑은 물 기준값에 넣기';
+        btn.addEventListener('click', () => {
+          rulePanel.querySelector('[data-key="clear_water_v"]').value = v;
+        });
+        line.append(btn);
+        ruleHint.hidden = false;
+        ruleHint.append(line);
+      }
     } catch { /* MIC 서버가 아니면(시뮬레이터) 입력칸만 비워 둡니다 */ }
   }
   async function saveRule() {

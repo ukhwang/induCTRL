@@ -30,11 +30,11 @@ REASON_TEXT = {
 
 # 화면에서 바꿀 수 있는 값: (키, 설정 경로, 이름, 최소, 최대)
 SETTINGS_FIELDS = (
-    ("conductivity_max_range", ("decision", "saltwater", "conductivity_max_range"), "소금물: 흔들림 기준 (V)", 0.001, 5.0),
+    ("conductivity_max_range", ("decision", "saltwater", "conductivity_max_range"), "소금물: 편차 허용폭 (V, 최대−최소)", 0.001, 5.0),
     ("turbidity_top_min", ("decision", "caco3_top", "turbidity_top_min"), "RULE 목표: 상부 탁도 최소 (V, 비우면 안 씀)", -12.0, 12.0),
     ("turbidity_top_max", ("decision", "caco3_top", "turbidity_top_max"), "RULE 목표: 상부 탁도 최대 (V, 비우면 안 씀)", -12.0, 12.0),
-    ("turbidity_max_range", ("decision", "caco3_top", "turbidity_max_range"), "탄산칼슘: 흔들림 기준 (V)", 0.001, 5.0),
-    ("window_seconds", ("decision", "window_seconds"), "흔들림을 보는 시간 (초)", 2.0, 120.0),
+    ("turbidity_max_range", ("decision", "caco3_top", "turbidity_max_range"), "탄산칼슘: 편차 허용폭 (V, 최대−최소)", 0.001, 5.0),
+    ("window_seconds", ("decision", "window_seconds"), "편차를 보는 시간 (초)", 2.0, 120.0),
     ("hold_seconds", ("decision", "hold_seconds"), "조건 유지 시간 (초)", 0.0, 60.0),
     ("min_stir_seconds", ("decision", "min_stir_seconds"), "최소 교반 시간 (초)", 0.0, 600.0),
     ("max_run_seconds", ("control", "max_run_seconds"), "최대 교반 시간 (안전, 초)", 10.0, 7200.0),
@@ -75,6 +75,9 @@ def list_runs(db_path: str, limit: int = 200) -> List[Dict[str, Any]]:
             labels = {r[0]: r[1] for r in con.execute("SELECT batch_id, label FROM ui_labels")}
         except sqlite3.Error:
             labels = {}
+        avg_turb = {r[0]: r[1] for r in con.execute(
+            "SELECT batch_id, AVG(value) FROM readings WHERE channel = 'turbidity_top' AND status = 'OK' "
+            "GROUP BY batch_id")}
         summaries = {}  # type: Dict[str, Dict[str, Any]]
         for e in con.execute("SELECT batch_id, detail_json FROM events WHERE event_type = 'run_summary' ORDER BY id"):
             try:
@@ -107,6 +110,9 @@ def list_runs(db_path: str, limit: int = 200) -> List[Dict[str, Any]]:
             "power_max_w": s.get("power_max_w"),
             "energy_measured": s.get("energy_measured"),
             "stop_turbidity_v": s.get("stop_turbidity_v"),
+            "water_l": s.get("water_l"),
+            "solute_g": s.get("solute_g"),
+            "avg_turbidity_v": None if avg_turb.get(r["batch_id"]) is None else round(avg_turb[r["batch_id"]], 4),
             "has_summary": bool(s),
         })
     return runs
@@ -126,7 +132,7 @@ def compare(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     out = []
     for material in ("saltwater", "caco3_top", "caco3"):
         mine = [r for r in runs if r["material"] == material and r["has_summary"] and r["on_s"]
-                and r.get("stop_reason") != "no_material"]
+                and r.get("stop_reason") != "no_material" and r.get("solute_g") != 0]   # 맑은 물 실험은 비교에서 뺌
         if not mine:
             continue
         pick = {m: next((r for r in mine if r["control_mode"] == m), None) for m in ("fixed", "rule", "ai")}
@@ -227,11 +233,14 @@ def summary_csv(db_path: str) -> str:
     """모든 실험 한 줄씩 (실험 기록 표와 같은 내용)."""
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["시작 (한국)", "이름", "재료", "모드", "켜진 시간 (초)", "다 섞임 판정 (초)", "다시 교반 (회)",
+    w.writerow(["시작 (한국)", "이름", "재료", "물 (L)", "용질 (g)", "모드", "평균 상부 탁도 (V)", "멈춘 순간 탁도 (V)", "켜진 시간 (초)", "다 섞임 판정 (초)", "다시 교반 (회)",
                 "총 사용 전력량 (Wh)", "전력 총합 (J = W×초)", "평균 전력 (W)", "최대 전력 (W)", "에너지 방식", "멈춘 이유", "상태", "기록 ID"])
     for r in list_runs(db_path):
         w.writerow([_kst(r["created_at"]), r["label"], MATERIAL_TEXT.get(r["material"], r["material"] or ""),
-                    MODE_TEXT.get(r["control_mode"] or "", ""), "" if r["on_s"] is None else r["on_s"],
+                    "" if r.get("water_l") is None else r["water_l"], "" if r.get("solute_g") is None else r["solute_g"],
+                    MODE_TEXT.get(r["control_mode"] or "", ""),
+                    "" if r.get("avg_turbidity_v") is None else r["avg_turbidity_v"],
+                    "" if r.get("stop_turbidity_v") is None else r["stop_turbidity_v"], "" if r["on_s"] is None else r["on_s"],
                     "" if r["decided_at_s"] is None else r["decided_at_s"],
                     "" if r.get("restirs") is None else r["restirs"],
                     "" if r["energy_wh"] is None else r["energy_wh"],
@@ -400,6 +409,18 @@ def _pct(value: Optional[float]) -> str:
     return "{:.1f}% {}".format(abs(value), word)
 
 
+def _turb_cell(r: Dict[str, Any]) -> str:
+    """평균 탁도 + '맑은 물 기준으로' 버튼(맑은 물로 돌린 실험에서 누르면 그 평균이 기준값이 됨)."""
+    avg = r.get("avg_turbidity_v")
+    text = "{} / {} V".format(_fmt(avg, 2), _fmt(r.get("stop_turbidity_v"), 2))
+    if avg is None:
+        return text
+    return text + ("<form class='inline' method='post' action='/api/settings'>"
+                   "<input type='hidden' name='clear_water_v' value='{:.4f}'>"
+                   "<button class='small' type='submit' title='이 실험 평균 탁도를 맑은 물 기준값으로 저장'>맑은 물 기준으로</button>"
+                   "</form>").format(float(avg))
+
+
 def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: str = "", ok: bool = True) -> str:
     e = html.escape
     cards = []
@@ -427,14 +448,16 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
     rows = []
     for r in runs:
         rows.append(
-            "<tr><td>{created}</td><td>{mat}</td><td>{mode}</td>"
+            "<tr><td>{created}</td><td>{mat}</td><td>{amount}</td><td>{mode}</td>"
             "<td><form class='inline' method='post' action='/api/batch/rename'><input type='hidden' name='id' value='{qid}'>"
             "<input name='label' value='{label}' maxlength='40' placeholder='이름 넣기' aria-label='이름'>"
             "<button class='small' type='submit'>바꾸기</button></form></td><td>{on}</td><td>{dec}</td><td>{rs}</td>"
-            "<td>{en}</td><td>{reason}</td><td>{status}</td><td><a href='/api/csv?id={qid}'>CSV</a></td></tr>".format(
+            "<td>{en}</td><td>{turb}</td><td>{reason}</td><td>{status}</td><td><a href='/api/csv?id={qid}'>CSV</a></td></tr>".format(
                 created=e(_local_time(r["created_at"])),
                 mat=e(MATERIAL_TEXT.get(r["material"], r["material"] or "")),
                 mode=e(MODE_TEXT.get(r["control_mode"] or "", "—")),
+                amount="{} L · {} g".format(_fmt(r.get("water_l"), 2), _fmt(r.get("solute_g"), 0)),
+                turb=_turb_cell(r),
                 label=e(r["label"]), on=_fmt(r["on_s"]), dec=_fmt(r["decided_at_s"]),
                 rs="—" if r.get("restirs") is None else "{}회".format(int(r["restirs"])),
                 en="{} Wh · {} J · 평균 {} W{}".format(_fmt(r["energy_wh"], 3), _fmt(r.get("energy_j"), 0),
@@ -447,9 +470,9 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
             "onsubmit=\"return confirm('이 기록을 지울까요? 되돌릴 수 없습니다.')\">"
             "<input type='hidden' name='id' value='{}'><button class='small danger' type='submit'>지우기</button>"
             "</form></td></tr>").format(e(r["id"])))
-    table = ("<table class='runs'><tr><th>시작</th><th>재료</th><th>모드</th><th>이름</th><th>켜진 시간(초)</th>"
-             "<th>다 섞임 판정(초)</th><th>다시 교반</th><th>모터 전력 사용 (총량 · 총합 · 평균)</th><th>멈춘 이유</th><th>상태</th><th>CSV</th><th></th></tr>{}</table>"
-             ).format("".join(rows) if rows else "<tr><td colspan='12' class='muted'>아직 기록이 없습니다.</td></tr>")
+    table = ("<table class='runs'><tr><th>시작</th><th>재료</th><th>넣은 양</th><th>모드</th><th>이름</th><th>켜진 시간(초)</th>"
+             "<th>다 섞임 판정(초)</th><th>다시 교반</th><th>모터 전력 사용 (총량 · 총합 · 평균)</th><th>상부 탁도 (평균 / 멈춘 순간)</th><th>멈춘 이유</th><th>상태</th><th>CSV</th><th></th></tr>{}</table>"
+             ).format("".join(rows) if rows else "<tr><td colspan='14' class='muted'>아직 기록이 없습니다.</td></tr>")
 
     fields = []
     for key, _path, label, lo, hi in SETTINGS_FIELDS:
