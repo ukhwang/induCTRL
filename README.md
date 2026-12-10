@@ -1,6 +1,8 @@
 # induCTRL
 for Mic
 
+> **MIC에서 바로 실행하려면 [RUN_MIC.md](RUN_MIC.md) 를 보세요.** (복사·붙여넣기용 명령 모음, `sh start.sh` → http://localhost:8080)
+
 MIC 안에서 교반 센서를 읽고 혼합 완료를 판단하는 프로젝트입니다. 주 조절·확인 경로는 MIC 안의 로컬 웹앱(`http://localhost:3000`, `webapp/server.mjs`)이고, 전시장에서는 폰(Vercel → Neon DB → MIC 에이전트)으로 같은 교반기를 켜고 끌 수 있습니다.
 
 - [MIC 수집 및 완료 판정](inductrl_stirctl/README_ko.md)에서 원본 `stirctl` 구성, 모의 실험, SQLite 기록 형식을 확인할 수 있습니다.
