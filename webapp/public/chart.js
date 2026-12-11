@@ -31,7 +31,7 @@ export function drawChart(canvas, series, {
   const span = Math.max(hi - lo, 1);
   const rawStep = span / 4;
   const magnitude = 10 ** Math.floor(Math.log10(rawStep));
-  const fixed = Number.isFinite(yMin) && Number.isFinite(yMax) && yMax > yMin;   // 예: 혼합 지수 0~100 %
+  const fixed = Number.isFinite(yMin) && Number.isFinite(yMax) && yMax > yMin;   // 예: 안정 지수 0~100 %
   const step = fixed ? (yMax - yMin) / 4
     : [1, 2, 2.5, 5, 10].find((value) => value * magnitude >= rawStep) * magnitude;
   const lower = fixed ? yMin : values.length ? Math.floor(lo / step) * step : 0;

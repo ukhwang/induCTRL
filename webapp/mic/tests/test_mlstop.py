@@ -353,3 +353,20 @@ class DeleteSelectedTests(unittest.TestCase):
         self.assertIn("2개", msg)
         self.assertEqual({s["batch_id"] for s in mlstop.collect(path)}, {"b"})
         self.assertFalse(results.delete_many(path, [])[0])
+
+
+class NoiseCalibrationTests(unittest.TestCase):
+    def test_noise_median_and_allow(self):
+        import results
+        pts = [(t * 1.0, 2.68 + (0.02 if t % 2 else 0.0)) for t in range(0, 61)]
+        self.assertAlmostEqual(results.turbidity_noise(pts, 60), 0.02)
+        self.assertEqual(results.allow_from_noise(0.02), 0.06)
+        self.assertEqual(results.allow_from_noise(0.001), 0.01)
+        self.assertIsNone(results.turbidity_noise(pts[:10], 9))
+
+    def test_clear_water_run_offers_calibration_button(self):
+        import results
+        r = {"avg_turbidity_v": 2.68, "stop_turbidity_v": 2.68, "noise_v": 0.03}
+        cell = results._turb_cell(r)
+        self.assertIn("맹물 기준으로 (허용폭 0.090 V)", cell)
+        self.assertIn("name='turbidity_max_range' value='0.090'", cell)

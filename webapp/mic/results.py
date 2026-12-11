@@ -52,7 +52,7 @@ SETTINGS_FIELDS = (
     ("power_stable_range", ("control", "power_stable_range"), "퓨전: 전력 변동 허용 (비율, 0.15=15%)", 0.01, 2.0),
     ("power_score_min", ("control", "power_score_min"), "퓨전: 전력 안정도 최소 (0~1)", 0.0, 1.0),
     ("turb_score_min", ("control", "turb_score_min"), "퓨전: 탁도 안정도 최소 (0~1)", 0.0, 1.0),
-    ("composite_min", ("control", "composite_min"), "퓨전: 혼합 지수 최소 (0~1)", 0.0, 1.0),
+    ("composite_min", ("control", "composite_min"), "퓨전: 안정 지수 최소 (0~1)", 0.0, 1.0),
     ("turb_min_baseline_v", ("control", "turb_min_baseline_v"), "퓨전: 초기 탁도 흔들림 최소 (V)", 0.0, 5.0),
     ("turb_rel_ratio", ("control", "turb_rel_ratio"), "퓨전: 상대 허용폭 비율 (비우면 안 씀)", 0.01, 1.0),
     ("saturation_v", ("control", "saturation_v"), "퓨전: 탁도 포화 전압 (V, 비우면 안 씀, 예 0.2)", 0.0, 12.0),
@@ -89,6 +89,33 @@ def _connect(db_path: str) -> Optional[sqlite3.Connection]:
     return con
 
 
+NOISE_WINDOW_S = 10.0
+NOISE_SKIP_S = 6.0          # 켠 직후(모터 자리 잡기)는 뺌
+NOISE_FACTOR = 3.0          # 허용폭 = 맹물 흔들림 × 3
+NOISE_MIN_ALLOW_V = 0.01
+NOISE_MAX_ALLOW_V = 0.5     # 맹물인데 이보다 크면 센서·빛·기포 문제로 보고 버튼을 안 줌
+
+
+def turbidity_noise(points: List[Tuple[float, float]], end_s: Optional[float] = None) -> Optional[float]:
+    """맹물 교반 중 10초 창 탁도 흔들림(최대−최소)의 중앙값. 창이 2개 미만이면 None."""
+    end = float(end_s) if end_s else (points[-1][0] if points else 0.0)
+    ranges = []
+    t = NOISE_SKIP_S
+    while t + NOISE_WINDOW_S <= end + 1e-9:
+        win = [v for (x, v) in points if t < x <= t + NOISE_WINDOW_S]
+        if len(win) >= 5:
+            ranges.append(max(win) - min(win))
+        t += NOISE_WINDOW_S / 2
+    if len(ranges) < 2:
+        return None
+    ranges.sort()
+    return round(ranges[len(ranges) // 2], 4)
+
+
+def allow_from_noise(noise_v: Optional[float]) -> Optional[float]:
+    return None if noise_v is None else round(max(NOISE_MIN_ALLOW_V, NOISE_FACTOR * noise_v), 3)
+
+
 def list_runs(db_path: str, limit: int = 200) -> List[Dict[str, Any]]:
     """끝난 배치 + 요약(run_summary). 최신이 먼저."""
     con = _connect(db_path)
@@ -110,6 +137,15 @@ def list_runs(db_path: str, limit: int = 200) -> List[Dict[str, Any]]:
                 summaries[e["batch_id"]] = json.loads(e["detail_json"] or "{}")
             except ValueError:
                 continue
+        noise = {}  # type: Dict[str, Optional[float]]
+        for r in rows:                                # 맹물(가루 0 g) 실험만: 교반 중 탁도 흔들림
+            s0 = summaries.get(r["batch_id"]) or {}
+            if s0.get("solute_g") == 0:
+                pts = [(float(x[0] or 0), float(x[1])) for x in con.execute(
+                    "SELECT elapsed_s, value FROM readings WHERE batch_id = ? AND channel = 'turbidity_top' "
+                    "AND status = 'OK' AND value IS NOT NULL ORDER BY elapsed_s", (r["batch_id"],))]
+                on_s = s0.get("ended_at_s") or s0.get("on_s")
+                noise[r["batch_id"]] = turbidity_noise(pts, on_s)
     except sqlite3.Error:
         return []
     finally:
@@ -144,6 +180,7 @@ def list_runs(db_path: str, limit: int = 200) -> List[Dict[str, Any]]:
             "solute_g": s.get("solute_g"),
             "wh_per_100g": wh_per_100g(s.get("energy_wh"), s.get("solute_g")),
             "fusion": s.get("fusion") if isinstance(s.get("fusion"), dict) else {},
+            "noise_v": noise.get(r["batch_id"]),
             "avg_turbidity_v": None if avg_turb.get(r["batch_id"]) is None else round(avg_turb[r["batch_id"]], 4),
             "has_summary": bool(s),
         })
@@ -310,7 +347,7 @@ def summary_csv(db_path: str) -> str:
     w = csv.writer(buf)
     w.writerow(["시작 (한국)", "이름", "재료", "물 (L)", "용질 (g)", "모드", "평균 상부 탁도 (V)", "멈춘 순간 탁도 (V)", "켜진 시간 (초)", "다 섞임 판정 (초)", "다시 교반 (회)",
                 "총 사용 전력량 (Wh)", "전력 총합 (J = W×초)", "평균 전력 (W)", "최대 전력 (W)", "에너지 방식", "멈춘 이유", "상태", "기록 ID",
-                "에너지 효율 (Wh/100g)", "수온 (°C · 판정용)", "최소 교반 (초 · 온도 보정)", "전력 변동률", "혼합 지수(CI)"])
+                "에너지 효율 (Wh/100g)", "수온 (°C · 판정용)", "최소 교반 (초 · 온도 보정)", "전력 변동률", "안정 지수(CI)"])
     blank = lambda v: "" if v is None else v   # noqa: E731
     for r in list_runs(db_path):
         fu = r.get("fusion") or {}
@@ -519,6 +556,15 @@ def _turb_cell(r: Dict[str, Any]) -> str:
     text = "{} / {} V".format(_fmt(avg, 2), _fmt(r.get("stop_turbidity_v"), 2))
     if avg is None:
         return text
+    allow = allow_from_noise(r.get("noise_v"))
+    if allow is not None and allow > NOISE_MAX_ALLOW_V:
+        return text + " · 흔들림 {:.3f} V (맹물인데 너무 큼: 센서 위치·빛·기포 확인)".format(r["noise_v"])
+    if allow is not None:                     # 맹물 실험: 기준값 + 흔들림 허용폭을 한 번에
+        return text + (" · 흔들림 {:.3f} V<form class='inline' method='post' action='/api/settings'>"
+                       "<input type='hidden' name='clear_water_v' value='{:.4f}'>"
+                       "<input type='hidden' name='turbidity_max_range' value='{:.3f}'>"
+                       "<button class='small' type='submit' title='맑은 물 값 = 이 실험 평균, 허용폭 = 흔들림 × 3'>"
+                       "맹물 기준으로 (허용폭 {:.3f} V)</button></form>").format(r["noise_v"], float(avg), allow, allow)
     return text + ("<form class='inline' method='post' action='/api/settings'>"
                    "<input type='hidden' name='clear_water_v' value='{:.4f}'>"
                    "<button class='small' type='submit' title='이 실험 평균 탁도를 맑은 물 기준값으로 저장'>맑은 물 기준으로</button>"

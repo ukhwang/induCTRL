@@ -4,8 +4,8 @@
  *   GET /api/live     1.5초마다: 상부 탁도 · 전도도 · 온도 · 전력 표본 + 이벤트 + 끝난 배치 요약
  *   GET /api/results  20초마다(실험이 끝나면 바로): RUNNING · RULE · AI 비교 + 기준값
  *
- *   #kpi-bento   혼합 지수(히어로) · 실시간 전력(W · 누적 Wh) · 상부 탁도(V) · 온도(°C) · 전도도(센서 대기)
- *   #run-view    혼합 지수 추이 + 상부 탁도 그래프(chart.js) · 실험이 끝나면 결과 카드 자동 표시
+ *   #kpi-bento   안정 지수(히어로) · 실시간 전력(W · 누적 Wh) · 상부 탁도(V) · 온도(°C) · 전도도(센서 대기)
+ *   #run-view    안정 지수 추이 + 상부 탁도 그래프(chart.js) · 실험이 끝나면 결과 카드 자동 표시
  *   #run-compare 같은 투입량 기준 결과 비교(교반 시간 · Wh · 가루 100g당 Wh)
  *
  * /api/live 가 없으면(인터넷 배포) 모두 숨깁니다. 아래 시뮬레이터는 건드리지 않습니다.
@@ -87,12 +87,14 @@ export function smoothSeries(points, windowS) {
 /* ── '눌러서 보는' 계산 설명 (발표·전시용, 쉬운 말) ─────────────────────── */
 const W = MI_DEFAULTS.weights;
 const MI_EXPLAIN = `<details class="explain" id="mi-explain">
-  <summary>혼합 지수는 어떻게 계산하나요?</summary>
+  <summary>안정 지수는 어떻게 계산하나요?</summary>
   <div class="explain-body">
-    <p class="explain-formula">혼합 지수 = ( ${W.turb} × 탁도 안정 + ${W.power} × 전력 안정 ) × 100 &nbsp;— 단, 최소 교반 달성률을 넘지 못함</p>
+    <p><b>무엇을 재나요?</b> '다 섞였다'를 직접 재는 값이 아니라, 다 섞일 때 나타나는 현상인 <b>위쪽 탁도와 모터 전력이 잔잔해진 정도</b>를 0~100%로 나타낸 값입니다.
+      잔잔함의 기준(허용폭)은 맹물을 돌려서 잰 센서 흔들림의 3배로 맞춥니다(실험 기록 → '맹물 기준으로').</p>
+    <p class="explain-formula">안정 지수 = ( ${W.turb} × 탁도 안정 + ${W.power} × 전력 안정 ) × 100 &nbsp;— 단, 최소 교반 달성률을 넘지 못함</p>
     <ul>
-      <li><b>탁도 안정</b> = 1 − (최근 10초 탁도 흔들림) ÷ ${MI_DEFAULTS.turbAllowV} V<br>
-        <span>가루가 떠다니면 탁도 값이 흔들리고, 다 섞이면 거의 안 흔들립니다. 0.05 V 는 판정 기준(편차 허용폭)과 같은 값입니다.</span></li>
+      <li><b>탁도 안정</b> = 1 − (최근 10초 탁도 흔들림) ÷ 허용폭<br>
+        <span>가루가 떠다니면 탁도 값이 흔들리고, 다 섞이면 거의 안 흔들립니다. 허용폭은 실제 정지 판정과 같은 값(기본 0.05 V, 맹물 측정으로 다시 맞춤)입니다.</span></li>
       <li><b>전력 안정</b> = 1 − (최근 10초 전력 흔들림 ÷ 평균) ÷ ${MI_DEFAULTS.powerStableRange}<br>
         <span>바닥에 덩어리가 있으면 모터 부하가 출렁입니다. 출렁임이 평균의 15% 이상이면 0점, 일정하면 1점.</span></li>
       <li><b>온도 → 최소 교반 시간(상한)</b> = 30초 + 1.5초 × (25°C − 수온), 최대 +30초<br>
@@ -162,8 +164,8 @@ function init() {
   const kpi = buildKpis();
   viewRoot.innerHTML = `<div class="rv-head"><span class="label" id="rv-title">실시간 그래프</span><span class="rv-badge" id="rv-badge">기록 없음</span></div>
     <figure class="rv-chart-box">
-      <figcaption><span class="legend-dot" style="--c:${COLOR.mi}"></span>혼합 지수 추이 (%)</figcaption>
-      <canvas id="rv-chart-mi" class="rv-chart" role="img" aria-label="혼합 지수 추이 그래프"></canvas>
+      <figcaption><span class="legend-dot" style="--c:${COLOR.mi}"></span>안정 지수 추이 (%)</figcaption>
+      <canvas id="rv-chart-mi" class="rv-chart" role="img" aria-label="안정 지수 추이 그래프"></canvas>
     </figure>
     ${MI_EXPLAIN}
     <figure class="rv-chart-box">
@@ -219,7 +221,7 @@ function init() {
       paintKpis(kpi, null);
       viewRoot.querySelector('#rv-title').textContent = '실시간 그래프';
       viewRoot.querySelector('#rv-badge').textContent = '기록 없음';
-      resultBox.innerHTML = '<p class="rv-note">교반을 시작하면 혼합 지수와 센서 값이 바로 나옵니다.</p>';
+      resultBox.innerHTML = '<p class="rv-note">교반을 시작하면 안정 지수와 센서 값이 바로 나옵니다.</p>';
       lastDraw = null;
       drawCharts();
       return;
@@ -281,7 +283,7 @@ function init() {
     if (running) {
       if (resultBox.innerHTML) { resultBox.innerHTML = ''; delete resultBox.dataset.for; }
     } else if (resultBox.dataset.for !== `${run.id}:${sm ? 1 : 0}`) {
-      // 실험 끝 시점(RUNNING 은 마지막 PAUSE)의 혼합 지수
+      // 실험 끝 시점(RUNNING 은 마지막 PAUSE)의 안정 지수
       const atEnd = Number.isFinite(sm?.ended_at_s) ? mixingIndexAt(series, sm.ended_at_s, opts) : now;
       resultBox.innerHTML = resultCard(run, series, wh, atEnd);
       resultBox.dataset.for = `${run.id}:${sm ? 1 : 0}`;
@@ -303,7 +305,7 @@ function init() {
     const end = d?.end ?? 60;
     drawChart(chartMi, [{ samples: d?.mi ?? [], color: COLOR.mi }], {
       key: 'mixing_index', unit: '%', min: 0, max: end, formatTime: clock, yMin: 0, yMax: 100,
-      fill: ['#d5e4da', '#f4f8f5'], emptyText: '교반을 시작하면 혼합 지수가 그려집니다',
+      fill: ['#d5e4da', '#f4f8f5'], emptyText: '교반을 시작하면 안정 지수가 그려집니다',
     });
     drawChart(chartTurb, [{ samples: d?.turb ?? [], color: COLOR.turb }], {
       key: 'turbidity', unit: 'V', min: 0, max: end, formatTime: clock,
@@ -332,7 +334,7 @@ function init() {
         <div><dt>모터 켜진 시간</dt><dd>${clock(onS)}</dd></div>
         <div><dt>다 섞임 판정</dt><dd>${cand && Number.isFinite(cand.elapsed_s) ? clock(cand.elapsed_s) : '판정 없음'}</dd></div>
         <div><dt>멈춘 이유</dt><dd>${esc(reason)}</dd></div>
-        <div><dt>혼합 지수 (끝)</dt><dd>${mi?.value != null ? `${fmt(mi.value, 0)} %` : '—'}</dd></div>
+        <div><dt>안정 지수 (끝)</dt><dd>${mi?.value != null ? `${fmt(mi.value, 0)} %` : '—'}</dd></div>
         <div><dt>총 사용 전력량</dt><dd>${fmt(wh, 3)} Wh${est}</dd></div>
         <div class="rv-em"><dt>에너지 효율</dt><dd>${per100 !== null ? `${per100.toFixed(3)} Wh / 100 g` : '— (가루 0 g)'}</dd></div>
         ${Number.isFinite(fusion.effective_min_stir_s) ? `<div><dt>최소 교반 (온도 보정)</dt><dd>${fmt(fusion.effective_min_stir_s, 1)} 초${Number.isFinite(fusion.temp_c) ? ` · ${fmt(fusion.temp_c, 1)} °C` : ''}</dd></div>` : ''}
@@ -417,7 +419,7 @@ function buildKpis() {
   if (!kpiRoot) return null;
   kpiRoot.innerHTML = `
     <article class="kpi kpi-hero">
-      <div class="kpi-top"><span class="kpi-label">혼합 지수 <small>Mixing Index</small></span><span class="kpi-chip" data-k="state">대기</span></div>
+      <div class="kpi-top"><span class="kpi-label">안정 지수 <small>Stability Index</small></span><span class="kpi-chip" data-k="state">대기</span></div>
       <button type="button" class="kpi-info" data-k="info" aria-controls="mi-explain">ⓘ 계산 방법</button>
       <strong class="kpi-value"><span data-k="mi">—</span><span class="kpi-unit">%</span></strong>
       <span class="kpi-meter" aria-hidden="true"><i data-k="meter"></i></span>

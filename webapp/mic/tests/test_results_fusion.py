@@ -86,7 +86,7 @@ class SummaryCsvFusionTests(unittest.TestCase):
         con.close()
         lines = results.summary_csv(path).lstrip("﻿").splitlines()
         self.assertTrue(lines[0].startswith("시작 (한국),이름,재료,물 (L),용질 (g),모드"))
-        self.assertTrue(lines[0].endswith("기록 ID,에너지 효율 (Wh/100g),수온 (°C · 판정용),최소 교반 (초 · 온도 보정),전력 변동률,혼합 지수(CI)"))
+        self.assertTrue(lines[0].endswith("기록 ID,에너지 효율 (Wh/100g),수온 (°C · 판정용),최소 교반 (초 · 온도 보정),전력 변동률,안정 지수(CI)"))
         self.assertTrue(lines[1].endswith(",b,0.08,21.5,35.3,0.03,0.91"))
 
     def test_event_text_has_fusion_events(self):

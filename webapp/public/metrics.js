@@ -1,7 +1,7 @@
 /**
  * 파생 지표 (화면 표시용 · 순수 함수). 백엔드 퓨전 판정(webapp/mic/autoctl.py)과 같은 생각을 따릅니다.
  *
- *   혼합 지수 (Mixing Index, 0~100%)
+ *   안정 지수 (Stability Index, 0~100%)
  *     = min( 0.6 × 상부 탁도 안정도 + 0.4 × 전력 변동 안정도 , 온도 보정 최소 교반 달성률 )
  *     (실제 정지 판정과 같은 0.6:0.4. 시간은 상한: 25°C 아래 1°C 당 최소 시간 +1.5초, 최대 +30초)
  *     값이 없는 센서(전도도 미연결, 전력·온도 미수신)는 빼고 나머지 가중치로 다시 나눕니다.
@@ -24,7 +24,7 @@ export const MI_DEFAULTS = Object.freeze({
   tempPerC: 1.5,
   tempMaxExtraS: 30,
   weights: Object.freeze({ turb: 0.6, power: 0.4 }),   // 실제 정지 판정(퓨전 게이트)과 같은 비율
-  smoothS: 8,             // 화면 값 = 최근 8초 혼합 지수 평균(튐 줄이기)
+  smoothS: 8,             // 화면 값 = 최근 8초 안정 지수 평균(튐 줄이기)
   powerSettleS: 6,        // 모터가 켜지고 이 시간 동안의 전력은 안 봄(돌기 시작할 때 출렁임)
   turbSettleS: 3,         // 다시 켜고 이 시간 동안의 탁도는 안 봄
 });
@@ -121,7 +121,7 @@ export function minStirProgress(elapsedS, tempC, opts = {}) {
 }
 
 /**
- * 혼합 지수 0~100 % = min( 0.6 × 탁도 안정 + 0.4 × 전력 안정 ,  최소 교반 달성률 ).
+ * 안정 지수 0~100 % = min( 0.6 × 탁도 안정 + 0.4 × 전력 안정 ,  최소 교반 달성률 ).
  * 안정도는 실제 정지 판정과 같은 식(센서가 없으면 있는 것만으로 다시 나눔), 시간은 더하지 않고 '상한'으로만 씀:
  * 최소 교반 시간(수온 보정)의 절반이 지났으면 지수는 최대 50 %. 탁도·전력 둘 다 없으면 null.
  */
@@ -158,7 +158,7 @@ function rawAt(series, t, o, offs) {
 }
 
 /**
- * 시각 t 의 혼합 지수와 구성요소. series = { turb, power, temp } 각 [t, v] 목록(시간순).
+ * 시각 t 의 안정 지수와 구성요소. series = { turb, power, temp } 각 [t, v] 목록(시간순).
  * opts.offs = offIntervals(events): 모터가 꺼진 동안은 멈추기 직전 값을 그대로 둠(held).
  * value 는 최근 smoothS 초 평균(노이즈 하나에 튀지 않게), raw 는 그 순간 값.
  */
@@ -180,7 +180,7 @@ export function mixingIndexAt(series, t, opts = {}) {
   return { ...base, value, raw: base.value, held: Boolean(off) };
 }
 
-/** 그래프용 혼합 지수 추이 [[t, %]]. 최대 points 개로 균등 샘플. */
+/** 그래프용 안정 지수 추이 [[t, %]]. 최대 points 개로 균등 샘플. */
 export function mixingIndexSeries(series, endS, opts = {}, points = 240) {
   if (!finite(endS) || endS <= 0) return [];
   const step = Math.max(1, endS / points);
