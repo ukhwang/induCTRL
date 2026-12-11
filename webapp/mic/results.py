@@ -568,13 +568,13 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
                                                          else " · 100g당 {} Wh".format(_fmt(r["wh_per_100g"], 3))),
                 reason=e(REASON_TEXT.get(r["stop_reason"] or "", r["stop_reason"] or ("진행 중" if not r["finished"] else "—"))),
                 status=e(r["final_status"] or ""), qid=e(r["id"])))
-        rows[-1] = rows[-1].replace("</tr>", (
-            "<td><form class='inline' method='post' action='/api/batch/delete' "
+        rows[-1] = rows[-1].replace("<tr>", (    # 맨 왼쪽: 기록 삭제(확인 창)
+            "<tr><td><form class='inline' method='post' action='/api/batch/delete' "
             "onsubmit=\"return confirm('이 기록을 지울까요? 되돌릴 수 없습니다.')\">"
-            "<input type='hidden' name='id' value='{}'><button class='small danger' type='submit'>지우기</button>"
-            "</form></td></tr>").format(e(r["id"])))
-    table = ("<table class='runs'><tr><th>시작</th><th>재료</th><th>넣은 양</th><th>모드</th><th>이름</th><th>켜진 시간(초)</th>"
-             "<th>다 섞임 판정(초)</th><th>멈춤 · 다시</th><th>모터 전력 사용 (총량 · 총합 · 평균)</th><th>상부 탁도 (평균 / 멈춘 순간)</th><th>멈춘 이유</th><th>상태</th><th>CSV</th><th></th></tr>{}</table>"
+            "<input type='hidden' name='id' value='{}'><button class='small danger' type='submit'>삭제</button>"
+            "</form></td>").format(e(r["id"])), 1)
+    table = ("<table class='runs'><tr><th>삭제</th><th>시작</th><th>재료</th><th>넣은 양</th><th>모드</th><th>이름</th><th>켜진 시간(초)</th>"
+             "<th>다 섞임 판정(초)</th><th>멈춤 · 다시</th><th>모터 전력 사용 (총량 · 총합 · 평균)</th><th>상부 탁도 (평균 / 멈춘 순간)</th><th>멈춘 이유</th><th>상태</th><th>CSV</th></tr>{}</table>"
              ).format("".join(rows) if rows else "<tr><td colspan='14' class='muted'>아직 기록이 없습니다.</td></tr>")
 
     fields = []
