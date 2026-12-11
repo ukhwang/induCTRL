@@ -225,7 +225,8 @@ EVENT_TEXT = {"batch_started": "교반 시작", "candidate": "다 섞임 판정"
               "recheck_started": "멈추고 확인 시작", "restir_started": "덜 섞임 → 다시 교반",
               "recheck_ok": "확인 끝: 다 섞임 유지", "no_material": "섞을 재료 없음(맑은 물)",
               "run_finished": "기록 끝", "fusion_hold": "퓨전 보류", "fusion_ready": "퓨전 조건 충족",
-              "fusion_timeout": "퓨전 우회 정지", "turbidity_saturated": "탁도 포화(전력으로 확인)"}
+              "fusion_timeout": "퓨전 우회 정지", "turbidity_saturated": "탁도 포화(전력으로 확인)",
+              "paused": "일시정지", "resumed": "다시 시작"}
 
 
 def _kst(text: Any) -> str:

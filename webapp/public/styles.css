@@ -514,3 +514,21 @@ tr:last-child td { border: 0; }
 .kpi-hero .kpi-value [data-empty] { color: rgba(255, 255, 255, .45); }
 .cmp-table { table-layout: fixed; }
 .cmp-table th:first-child { width: 34%; }
+
+/* RUNNING: START · PAUSE · STOP */
+.live-actions .control.pause { flex: .8; background: #f6e7d6; border-color: #e7cfb4; color: #8a4b16; font-weight: 750; }
+.live-actions .control.pause[hidden] { display: none; }
+.live-actions .control.pause:not(:disabled):hover { background: #efd8bd; }
+.live-actions .control.pause:disabled { opacity: .45; cursor: not-allowed; }
+
+/* 눌러서 보는 계산 설명 */
+.kpi-info { justify-self: start; padding: 3px 9px; border: 1px solid rgba(255, 255, 255, .25); border-radius: 99px; background: transparent; color: #dcebe1; font-size: 11.5px; font-weight: 700; cursor: pointer; }
+.kpi-info:hover { background: rgba(255, 255, 255, .1); }
+.explain { border: 1px solid var(--line); border-radius: 12px; background: #fafbf7; padding: 0 14px; }
+.explain summary { padding: 10px 0; color: var(--green); font-size: 13px; font-weight: 750; cursor: pointer; }
+.explain[open] { padding-bottom: 12px; }
+.explain-body { display: grid; gap: 8px; font-size: 13px; line-height: 1.6; color: var(--ink); }
+.explain-body p, .explain-body ul { margin: 0; }
+.explain-body ul { padding-left: 18px; display: grid; gap: 6px; }
+.explain-body span, .explain-body small { color: var(--muted); font-size: 12.5px; }
+.explain-formula { padding: 8px 10px; border-radius: 8px; background: #eaf0e8; color: var(--green); font: 650 12.5px ui-monospace, monospace; overflow-wrap: anywhere; }

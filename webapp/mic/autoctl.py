@@ -49,6 +49,7 @@ DEFAULT_CONTROL = {
     "clear_water_v": None,
     "clear_water_margin": 0.2,
     "fixed_auto_stop": False,   # MANUAL(작업자 판단) 모드는 시간으로 안 멈춤. True 면 예전 FIXED(fixed_seconds)
+    "max_resumes": 5,           # RUNNING: PAUSE 뒤 다시 START 할 수 있는 최대 횟수(한 실험 안에서)
     # ── 센서 퓨전 게이트 (SENSOR_FUSION_SPEC.md 6.1). 센서가 없으면 각 게이트는 '통과'(기존 판정 그대로) ──
     "min_stir_seconds": 30.0,           # decision.min_stir_seconds 사본(control_settings 가 채움). 직접 넣지 말 것
     "power_window_seconds": 10.0,       # 전력 안정도: 최근 이 시간의 전력 표본
@@ -76,6 +77,8 @@ NULLABLE_CONTROL = {"clear_water_v", "turb_rel_ratio", "saturation_v", "no_mater
 FUSION_W_TURB = 0.6                     # 통합 지수 가중치(승인값)
 FUSION_W_POWER = 0.4
 EV_NO_MATERIAL = "no_material"
+EV_PAUSED = "paused"
+EV_RESUMED = "resumed"
 EV_FUSION_HOLD = "fusion_hold"
 EV_FUSION_READY = "fusion_ready"
 EV_FUSION_TIMEOUT = "fusion_timeout"
@@ -286,6 +289,12 @@ class AutoControl:
         self.phase_started = 0.0
         self.first_stop_at = None  # type: Optional[float]
         self.extra_on_s = 0.0
+        # RUNNING 일시정지: 같은 실험 안에서 모터만 끄고 켬
+        self.paused = False
+        self.paused_at = None  # type: Optional[float]
+        self.pause_total_s = 0.0
+        self.pauses = 0
+        self.resumes = 0
         # 센서 퓨전 상태 (배치마다 초기화)
         self._power_win = deque()  # type: deque
         self._base_turb = None  # type: Optional[float]
@@ -453,7 +462,7 @@ class AutoControl:
         value, at, raw = latest
         if self.last_power_t is not None and at <= self.last_power_t:
             return
-        motor_on = (not self.stop_sent) or self.phase == "restir"
+        motor_on = ((not self.stop_sent) or self.phase == "restir") and not self.paused
         if self.last_power_t is not None and motor_on:
             self.energy_meas_wh += max(0.0, value) * min(5.0, at - self.last_power_t) / 3600.0
         self.last_power_t = at
@@ -486,8 +495,10 @@ class AutoControl:
         add_reading = getattr(self.db, "add_reading", None)
         if add_reading is not None:
             add_reading(self.batch_id, seq or 0, now - self.started, "motor_on",
-                        0.0 if (self.stop_sent and self.phase != "restir") else 1.0, "")
+                        0.0 if ((self.stop_sent and self.phase != "restir") or self.paused) else 1.0, "")
 
+        if self.paused:
+            return None                           # 일시정지: 기록만 계속, 정지 판단은 하지 않음
         if not self.stop_sent and hasattr(self.db, "latest_value") and self._recheck_channel():
             value = self.db.latest_value(self.batch_id, self._recheck_channel())
             if value is not None:
@@ -520,7 +531,7 @@ class AutoControl:
             else:
                 self._stop("mix_complete", {"verified": bool(cand.get("verified")),
                                             "since_t0_s": cand.get("since_t0_s")})
-        elif elapsed >= float(self.s["max_run_seconds"]):
+        elif elapsed - self.pause_total_s >= float(self.s["max_run_seconds"]):   # 켜져 있던 시간 기준
             self._stop("max_run_time", {"limit_s": self.s["max_run_seconds"]})
         elif now - self.last_seq_change >= float(self.s["stale_decision_s"]):
             self._stop("sensor_stale", {"no_decision_s": round(now - self.last_seq_change, 1)})
@@ -539,8 +550,10 @@ class AutoControl:
     def summary(self) -> Dict[str, Any]:
         first = self.first_stop_at if self.first_stop_at is not None else self.stopped_at
         end = first if first is not None else self._clock()
+        if self.paused and self.paused_at is not None:
+            end = self.paused_at                  # 일시정지 중 STOP → 마지막 PAUSE 가 실험 끝
         extra = self.extra_on_s + (self._clock() - self.phase_started if self.phase == "restir" else 0.0)
-        on_s = max(0.0, end - self.started) + extra
+        on_s = max(0.0, end - self.started - self.pause_total_s) + extra
         rated = float(self.s.get("motor_rated_w") or 0.0)
         return {
             "control_mode": self.mode,
@@ -558,6 +571,10 @@ class AutoControl:
             "fixed_s": self.s.get("fixed_seconds") if self.mode == "fixed" else None,
             "restirs": self.restirs,
             "restir_extra_s": round(extra, 1),
+            "pauses": self.pauses,
+            "resumes": self.resumes,
+            "pause_total_s": round(self.pause_total_s, 1),
+            "ended_at_s": round(max(0.0, end - self.started), 1),
             "energy_measured": self.power_samples >= 3,
             "energy_j": round((self.energy_meas_wh if self.power_samples >= 3 else rated * on_s / 3600.0) * 3600.0, 1),
             "power_avg_w": round(self.power_sum_w / self.power_on_samples, 3) if self.power_on_samples else None,
@@ -759,6 +776,49 @@ class AutoControl:
             "gates_held_at_stop": list(d.get("gates") or []), "bypassed": self.fusion_bypassed,
             "power": power, "weights": {"turb": FUSION_W_TURB, "power": FUSION_W_POWER},
         }
+
+    # ------------------------------------------------------------------ #
+    # RUNNING(작업자 판단) 일시정지 · 다시 시작 — 하나의 실험으로 기록
+    # ------------------------------------------------------------------ #
+    def can_pause(self) -> bool:
+        return self.active and self.mode == "fixed" and not self.stop_sent and not self.paused
+
+    def resumes_left(self) -> int:
+        return max(0, int(self.s.get("max_resumes", 5) or 0) - self.resumes)
+
+    def pause(self) -> Dict[str, Any]:
+        if not self.can_pause():
+            return {"ok": False, "message": "RUNNING 모드에서 교반 중일 때만 일시정지할 수 있습니다."}
+        stopped = bool(self.pwm.stop())
+        now = self._clock()
+        self.paused = True
+        self.paused_at = now
+        self.pauses += 1
+        self.db.add_event(self.batch_id, EV_PAUSED, now - self.started,
+                          {"count": self.pauses, "motor_off": stopped, "resumes_left": self.resumes_left()})
+        self._log("일시정지 {}회째 (모터 {})".format(self.pauses, "꺼짐" if stopped else "응답 없음"))
+        return {"ok": True, "motor_off": stopped, "resumes_left": self.resumes_left()}
+
+    def resume(self) -> Dict[str, Any]:
+        if not (self.active and self.paused):
+            return {"ok": False, "message": "일시정지 상태가 아닙니다."}
+        if self.resumes_left() <= 0:
+            return {"ok": False, "message": "다시 시작은 최대 {}번입니다. STOP 으로 실험을 끝내 주세요.".format(
+                int(self.s.get("max_resumes", 5) or 0))}
+        applied = self.pwm.set_speed(self.start_pct(self.payload))
+        if getattr(self.pwm, "enabled", False) and applied is None:
+            self.pwm.stop()
+            return {"ok": False, "message": "모터를 다시 켜지 못했습니다. 전원을 확인하세요."}
+        now = self._clock()
+        self.pause_total_s += now - (self.paused_at or now)
+        self.paused = False
+        self.paused_at = None
+        self.resumes += 1
+        self.last_seq_change = now                # 멈춘 동안의 판정 기록 공백을 '센서 끊김'으로 보지 않음
+        self.db.add_event(self.batch_id, EV_RESUMED, now - self.started,
+                          {"count": self.resumes, "resumes_left": self.resumes_left()})
+        self._log("다시 시작 {}회째".format(self.resumes))
+        return {"ok": True, "resumes_left": self.resumes_left()}
 
     def write_summary(self) -> Optional[Dict[str, Any]]:
         """배치가 끝날 때 한 번: 모드·켜진 시간·추정 에너지·판정 시각을 events 에 남깁니다."""

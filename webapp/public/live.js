@@ -23,7 +23,7 @@ const STATUS_TEXT = {
   FAILED: '실패',
   CANCELED: '취소',
 };
-const ACTION_TEXT = { START: '시작', STOP: '정지' };
+const ACTION_TEXT = { START: '시작', STOP: '정지', PAUSE: '일시정지', RESUME: '다시 시작' };
 
 function init(root) {
   const el = {
@@ -41,6 +41,7 @@ function init(root) {
     pin: root.querySelector('#live-pin'),
     start: root.querySelector('#live-start'),
     stop: root.querySelector('#live-stop'),
+    pause: root.querySelector('#live-pause'),
     fold: root.querySelector('#live-fold'),
     foldNote: root.querySelector('#live-fold-note'),
     title: root.querySelector('.live-title'),
@@ -141,13 +142,31 @@ function init(root) {
   });
   // RUNNING(작업자 판단): 팀원이 보고 다 섞였다고 판단할 때 '교반 정지'를 누릅니다(그 시간이 기준값).
   const MODE_HELP = {
-    fixed: 'RUNNING: 다 섞였다고 보이면 \'교반 정지\'를 누르세요. 이 실험이 비교 기준이 됩니다.',
+    fixed: 'RUNNING: 다 섞였다고 보이면 PAUSE. 덜 섞였으면 START 로 다시(최대 5번). STOP 을 누르면 마지막 PAUSE 가 실험 끝.',
     rule: 'RULE: 탁도·전력·온도를 함께 보고 다 섞이면 자동 정지',
     ai: 'AI: 빠르게 시작 → 감속 → 다 섞이면 자동 정지',
   };
+  /** 버튼 글자: RUNNING = START · PAUSE · STOP, RULE/AI = 교반 시작 · 비상 정지. 실험 중이면 그 실험의 모드 기준. */
+  function paintButtons() {
+    const active = state.status?.active;
+    const mode = active?.status === 'RUNNING' ? (active.payload?.control_mode ?? readForm().control_mode)
+      : readForm().control_mode;
+    const fixed = mode === 'fixed';
+    const pause = state.status?.mic?.pause ?? null;
+    const paused = Boolean(fixed && pause?.paused);
+    const startText = !fixed ? '교반 시작'
+      : paused ? `START (다시 ${pause.resumes_left ?? 0}/${pause.max_resumes ?? 5})` : 'START';
+    if (el.start.textContent !== startText) el.start.textContent = startText;
+    el.stop.textContent = fixed ? 'STOP' : '비상 정지';
+    if (el.pause) el.pause.hidden = !fixed;
+    return { fixed, paused, pause };
+  }
+
   function paintModeText() {
-    const mode = readForm().control_mode;
-    el.stop.textContent = mode === 'fixed' ? '교반 정지' : '비상 정지';
+    const active = state.status?.active;
+    const mode = active?.status === 'RUNNING' ? (active.payload?.control_mode ?? readForm().control_mode)
+      : readForm().control_mode;
+    paintButtons();
     const help = document.getElementById('live-mode-help');
     if (help) help.textContent = MODE_HELP[mode] ?? '';
     paintRule();
@@ -249,14 +268,16 @@ function init(root) {
   paintModeText();
   el.form.addEventListener('submit', (event) => {
     event.preventDefault();
-    send('START');
+    send(paintButtons().paused ? 'RESUME' : 'START');
   });
   el.stop.addEventListener('click', () => send('STOP'));
+  el.pause?.addEventListener('click', () => send('PAUSE'));
 
   /* ── 명령 전송 ─────────────────────────────────────────────────────── */
   async function send(action) {
     if (state.busy || state.mode === 'sim_only') return;
     const body = action === 'START' ? { action, ...readForm() } : { action };
+    const quiet = { PAUSE: '일시정지 신호를 보내는 중입니다…', RESUME: '다시 시작 신호를 보내는 중입니다…' };
     if (state.pinRequired) {
       const pin = el.pin.value.trim();
       if (action === 'START' && !pin) {
@@ -269,7 +290,7 @@ function init(root) {
     if (action === 'START' && !(await saveRule())) return;
     state.busy = true;
     paint();
-    setNote(action === 'START' ? '시작 신호를 보내는 중입니다…' : '정지 신호를 보내는 중입니다…', 'pending');
+    setNote(quiet[action] ?? (action === 'START' ? '시작 신호를 보내는 중입니다…' : '정지 신호를 보내는 중입니다…'), 'pending');
     try {
       const response = await fetch('/api/command', {
         method: 'POST',
@@ -326,6 +347,10 @@ function init(root) {
       stateText = '시작 전달 중';
       detail = 'MIC 가 시작 명령을 받아 모터를 올리는 중입니다.';
       kind = 'pending';
+    } else if (active?.status === 'RUNNING' && mic?.pause?.paused) {
+      stateText = '일시정지';
+      detail = `모터 꺼짐 · 다시 시작 ${mic.pause.resumes_left ?? 0}번 남음 · 지금 STOP 을 누르면 여기가 실험 끝`;
+      kind = 'pending';
     } else if (active?.status === 'RUNNING') {
       stateText = '현재 운전 중 (잠금)';
       detail = `${String(active.payload?.material ?? '').startsWith('caco3') ? '탄산칼슘' : '소금물'} ${active.payload?.water_l ?? '—'} L · 교반 세기 ${active.payload?.target_rpm_pct ?? '—'}%`;
@@ -366,7 +391,12 @@ function init(root) {
       if (el.title.textContent !== title) el.title.textContent = title;
     }
 
-    el.start.disabled = state.busy || !online || running || !mic;
+    const buttons = paintButtons();
+    if (running !== state.wasRunning) { state.wasRunning = running; paintModeText(); }
+    el.start.disabled = buttons.paused
+      ? state.busy || !online || !((buttons.pause?.resumes_left ?? 0) > 0)
+      : state.busy || !online || running || !mic;
+    if (el.pause) el.pause.disabled = state.busy || !online || !running || buttons.paused || !buttons.fixed;
     el.stop.disabled = state.busy;
     el.form.classList.toggle('is-locked', running);
     el.form.setAttribute('aria-busy', String(state.busy));

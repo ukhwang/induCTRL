@@ -82,8 +82,8 @@ def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(data, dict):
         return None
     action = str(data.get("action") or "").strip().upper()
-    if action == "STOP":
-        return {"action": "STOP", "payload": {}}
+    if action in ("STOP", "PAUSE", "RESUME"):
+        return {"action": action, "payload": {}}
     if action != "START":
         return None
     material = data.get("material")
@@ -147,6 +147,7 @@ class LocalQueue:
                 "current_command_id": fields.get("command_id"),
                 "last_seen_at": now_iso(),
                 "detail": fields.get("detail") or {},
+                "pause": (fields.get("detail") or {}).get("pause"),
             }
 
     def cancel_pending_starts(self, reason: str) -> int:
@@ -208,6 +209,15 @@ class LocalQueue:
         if self.pin and str(pin if pin is not None else (data or {}).get("pin", "")) != self.pin:
             return 401, {"ok": False, "error": "pin", "message": "운영 PIN 이 필요합니다."}
         with self._lock:
+            if command["action"] in ("PAUSE", "RESUME"):
+                running = next((c for c in self.commands
+                                if c["action"] == "START" and c["status"] == "RUNNING"), None)
+                if running is None:
+                    return 409, {"ok": False, "error": "no_run",
+                                 "message": "진행 중인 실험이 없습니다. 먼저 START 를 눌러 주세요."}
+                if (running.get("payload") or {}).get("control_mode") != "fixed":
+                    return 409, {"ok": False, "error": "mode",
+                                 "message": "일시정지는 RUNNING 모드에서만 쓸 수 있습니다."}
             if command["action"] == "START":
                 mic = self._mic_view()
                 if not (mic and mic["online"]):
@@ -227,7 +237,8 @@ class LocalQueue:
         return 202, {"ok": True,
                      "command": {"id": row["id"], "action": row["action"], "status": "PENDING",
                                  "created_at": row["created_at"]},
-                     "message": "시작 명령을 보냈습니다." if command["action"] == "START" else "정지 명령을 보냈습니다."}
+                     "message": {"START": "시작 명령을 보냈습니다.", "PAUSE": "일시정지했습니다. START 로 다시 돌릴 수 있어요.",
+                                 "RESUME": "다시 시작합니다."}.get(command["action"], "정지 명령을 보냈습니다.")}
 
 
 # --------------------------------------------------------------------------- #
@@ -247,7 +258,7 @@ LABELS = {
     "run_finished": "수집 종료", "error": "수집 오류", "speed_change": "속도 변경",
     "no_material": "섞을 재료 없음(맑은 물)", "recheck_started": "멈추고 확인 중", "restir_started": "덜 섞임 → 다시 교반", "recheck_ok": "확인 끝: 다 섞임 유지",
     "fusion_hold": "퓨전 보류", "fusion_ready": "퓨전 조건 충족", "fusion_timeout": "퓨전 우회 정지",
-    "turbidity_saturated": "탁도 포화(전력으로 확인)",
+    "turbidity_saturated": "탁도 포화(전력으로 확인)", "paused": "일시정지", "resumed": "다시 시작",
 }
 BATCH_COLUMNS = "batch_id, material, mode, scenario, created_at_utc, finished_at_utc, final_status"
 

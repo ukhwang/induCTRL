@@ -47,6 +47,8 @@ export function phaseOf(events) {
     if (e.code === 'recheck_started') phase = 'recheck';
     else if (e.code === 'restir_started') phase = 'restir';
     else if (e.code === 'recheck_ok') phase = 'done';
+    else if (e.code === 'paused') phase = 'paused';
+    else if (e.code === 'resumed') phase = 'run';
   }
   return phase;
 }
@@ -81,6 +83,55 @@ export function smoothSeries(points, windowS) {
   return out;
 }
 
+/* ── '눌러서 보는' 계산 설명 (발표·전시용, 쉬운 말) ─────────────────────── */
+const W = MI_DEFAULTS.weights;
+const MI_EXPLAIN = `<details class="explain" id="mi-explain">
+  <summary>혼합 지수는 어떻게 계산하나요?</summary>
+  <div class="explain-body">
+    <p class="explain-formula">혼합 지수 = ( ${W.turb} × 탁도 안정 + ${W.power} × 전력 안정 + ${W.time} × 최소 교반 달성 ) × 100</p>
+    <ul>
+      <li><b>탁도 안정</b> = 1 − (최근 10초 탁도 최대−최소) ÷ ${MI_DEFAULTS.turbAllowV} V<br>
+        <span>가루가 떠다니면 탁도 값이 흔들리고, 다 섞이면 거의 안 흔들립니다. 0.05 V 는 판정 기준(편차 허용폭)과 같은 값입니다.</span></li>
+      <li><b>전력 안정</b> = 1 − (최근 10초 전력 (최대−최소) ÷ 평균) ÷ ${MI_DEFAULTS.powerStableRange}<br>
+        <span>바닥에 덩어리가 있으면 모터 부하가 출렁입니다. 출렁임이 평균의 15% 이상이면 0점, 일정하면 1점.</span></li>
+      <li><b>최소 교반 달성</b> = 지금까지 돌린 시간 ÷ 최소 교반 시간<br>
+        <span>최소 교반 시간 = 30초 + 1.5초 × (25°C − 수온), 최대 +30초. 물이 차가우면 끈적해져(1°C 당 약 2.6%) 늦게 섞이기 때문입니다.</span></li>
+    </ul>
+    <p><b>왜 곱하지 않고 더하나요?</b> 곱하면 센서 하나만 0이어도 전체가 0이 됩니다. 더하면 각 근거가 얼마나 채워졌는지 그대로 보이고,
+      값이 없는 센서(예: 전도도 미연결, 전력 미수신)는 빼고 나머지 가중치로 다시 나눠 계산합니다.</p>
+    <p><b>왜 ${W.turb} · ${W.power} · ${W.time} 인가요?</b> 탁도는 '섞였는지'를 직접 보는 센서라 가장 크게, 전력은 간접 근거라 그다음으로 두었습니다
+      (탁도:전력 = 6:4, 실제 정지 판정과 같은 비율). 시간은 '최소 조건'이라 가장 작게 두었습니다.
+      <b>이 숫자들은 처음 정한 값이고, 아직 실측으로 맞춘 값이 아닙니다.</b> 리허설 기록을 보고 조정합니다.</p>
+    <p><b>주의:</b> 탁도가 0.2 V 이하로 바닥에 붙으면(너무 진해서 센서 포화) 탁도 항목은 믿지 않고 뺍니다.
+      화면의 혼합 지수는 설명용이고, 실제 모터 정지는 MIC 판정(탁도 0.6 + 전력 0.4 점수, 온도 보정 최소 시간)이 정합니다.</p>
+  </div>
+</details>`;
+
+/** 에너지 효율 설명. 실험 값이 있으면 그 숫자로 계산 과정을 그대로 보여 줍니다. */
+function energyExplain({ wh, onS, avgW, soluteG, estimated, ratedW } = {}) {
+  const has = Number.isFinite(wh);
+  const per = energyPer100g(wh, soluteG);
+  const line1 = !has ? '' : estimated
+    ? `<p class="explain-formula">${fmt(ratedW, 0)} W(정격) × ${fmt(onS, 1)}초 ÷ 3600 = ${fmt(wh, 3)} Wh <small>(전력 센서 값이 없어 추정)</small></p>`
+    : `<p class="explain-formula">평균 ${fmt(avgW, 2)} W × ${fmt(onS, 1)}초 ÷ 3600 ≈ ${fmt(Number.isFinite(avgW) && Number.isFinite(onS) ? avgW * onS / 3600 : NaN, 3)} Wh
+        <small>(실제 값 ${fmt(wh, 3)} Wh 는 1초마다 측정한 전력을 모두 더한 값)</small></p>`;
+  const line2 = has && per !== null
+    ? `<p class="explain-formula">${fmt(wh, 3)} Wh × 100 ÷ ${fmt(soluteG, 0)} g = ${per.toFixed(3)} Wh / 100 g</p>` : '';
+  return `<details class="explain">
+    <summary>에너지 효율은 어떻게 계산하나요?</summary>
+    <div class="explain-body">
+      <ul>
+        <li><b>사용 전력량 (Wh)</b> = 1초마다 잰 모터 전력(W) × 시간(초)을 모두 더해 ÷ 3600<br>
+          <span>모터 전력 = 24 V × (측정 전류 − 0.038 A 대기 전류). 일시정지·정지 중에는 더하지 않습니다.</span></li>
+        <li><b>가루 100 g 당</b> = 사용 전력량 × 100 ÷ 넣은 가루(g)<br>
+          <span>넣은 양이 달라도 같은 기준으로 비교하려고 100 g 당으로 맞춥니다. 가루 0 g(맑은 물)은 계산하지 않습니다.</span></li>
+      </ul>
+      ${line1}${line2}
+      <p><span>예) 약 7 W 로 2분(120초) 돌리면 7 × 120 ÷ 3600 = 0.233 Wh, 가루 100 g 이면 0.233 Wh / 100 g.</span></p>
+    </div>
+  </details>`;
+}
+
 function sparkline(points, color, minSpan = 1e-6) {
   const height = 34;
   if (points.length < 2) return `<svg class="kpi-spark" viewBox="0 0 200 ${height}" aria-hidden="true"></svg>`;
@@ -112,6 +163,7 @@ function init() {
       <figcaption><span class="legend-dot" style="--c:${COLOR.mi}"></span>혼합 지수 추이 (%)</figcaption>
       <canvas id="rv-chart-mi" class="rv-chart" role="img" aria-label="혼합 지수 추이 그래프"></canvas>
     </figure>
+    ${MI_EXPLAIN}
     <figure class="rv-chart-box">
       <figcaption><span class="legend-dot" style="--c:${COLOR.turb}"></span>상부 탁도 (V, ${TURB_SMOOTH_S}초 평균)</figcaption>
       <canvas id="rv-chart-turb" class="rv-chart rv-chart-sm" role="img" aria-label="상부 탁도 그래프"></canvas>
@@ -194,6 +246,7 @@ function init() {
     const turbSmooth = smoothSeries(series.turb, TURB_SMOOTH_S);
     paintKpis(kpi, {
       running,
+      paused: running && phaseOf(run.events) === 'paused',
       mi: now,
       power: running ? latest('power_w', series.power) : (Number.isFinite(sm?.power_avg_w) ? sm.power_avg_w : latest('power_w', series.power)),
       powerIsAvg: !running && Number.isFinite(sm?.power_avg_w),
@@ -208,10 +261,11 @@ function init() {
     viewRoot.querySelector('#rv-title').textContent = running ? '실시간 그래프' : '지난 실험 그래프';
     const badge = viewRoot.querySelector('#rv-badge');
     badge.textContent = !running ? '정지'
+      : phase === 'paused' ? `일시정지 · ${clock(end)}`
       : phase === 'recheck' ? `멈추고 확인 중 · ${clock(end)}`
         : phase === 'restir' ? `덜 섞임 → 다시 교반 · ${clock(end)}`
           : `교반 중 · ${clock(end)}`;
-    badge.dataset.run = running ? (phase === 'recheck' ? 'check' : 'on') : 'off';
+    badge.dataset.run = running ? (phase === 'recheck' || phase === 'paused' ? 'check' : 'on') : 'off';
 
     lastDraw = {
       end: Math.max(end, 10),
@@ -223,7 +277,9 @@ function init() {
     if (running) {
       if (resultBox.innerHTML) { resultBox.innerHTML = ''; delete resultBox.dataset.for; }
     } else if (resultBox.dataset.for !== `${run.id}:${sm ? 1 : 0}`) {
-      resultBox.innerHTML = resultCard(run, series, wh, now);
+      // 실험 끝 시점(RUNNING 은 마지막 PAUSE)의 혼합 지수
+      const atEnd = Number.isFinite(sm?.ended_at_s) ? mixingIndexAt(series, sm.ended_at_s, opts) : now;
+      resultBox.innerHTML = resultCard(run, series, wh, atEnd);
       resultBox.dataset.for = `${run.id}:${sm ? 1 : 0}`;
     }
 
@@ -277,7 +333,10 @@ function init() {
         <div class="rv-em"><dt>에너지 효율</dt><dd>${per100 !== null ? `${per100.toFixed(3)} Wh / 100 g` : '— (가루 0 g)'}</dd></div>
         ${Number.isFinite(fusion.effective_min_stir_s) ? `<div><dt>최소 교반 (온도 보정)</dt><dd>${fmt(fusion.effective_min_stir_s, 1)} 초${Number.isFinite(fusion.temp_c) ? ` · ${fmt(fusion.temp_c, 1)} °C` : ''}</dd></div>` : ''}
         <div><dt>다시 교반</dt><dd>${(run.events ?? []).filter((e) => e.code === 'restir_started').length}회</dd></div>
+        ${sm?.pauses ? `<div><dt>일시정지 · 다시 시작</dt><dd>${sm.pauses}회 · ${sm.resumes ?? 0}회 (멈춘 ${fmt(sm.pause_total_s, 0)}초 제외)</dd></div>` : ''}
       </dl>
+      ${energyExplain({ wh, onS, avgW: sm?.power_avg_w, soluteG: Number(sm?.solute_g),
+    estimated: sm?.energy_measured === false, ratedW: sm?.motor_rated_w })}
     </div>`;
   }
 
@@ -295,12 +354,17 @@ function init() {
     }
   }
 
+  let cmpBody = null;
   function renderCompare(items) {
     if (!cmpRoot) return;
+    if (!cmpBody) {
+      cmpRoot.innerHTML = `<div class="cmp-body"></div>${energyExplain()}`;
+      cmpBody = cmpRoot.querySelector('.cmp-body');
+    }
     const item = items.find((c) => c.material === 'caco3_top') ?? items.find((c) => c.material === 'caco3') ?? items[0];
     cmpRoot.hidden = false;
     if (!item) {
-      cmpRoot.innerHTML = `<div class="rv-head"><span class="label">결과 비교</span><a class="rv-csv" href="/results">실험 기록</a></div>
+      cmpBody.innerHTML = `<div class="rv-head"><span class="label">결과 비교</span><a class="rv-csv" href="/results">실험 기록</a></div>
         <p class="rv-note">RUNNING(작업자 판단) 한 번과 RULE 또는 AI 한 번을 같은 양으로 돌리면 여기서 비교됩니다.</p>`;
       return;
     }
@@ -322,7 +386,7 @@ function init() {
     const warn = item.amount_mismatch ? '<p class="rv-warn">넣은 양이 다른 실험이 섞여 있어요 (참고용 비교)</p>' : '';
     const headline = Number.isFinite(item.energy_saved_pct)
       ? `<p class="cmp-headline"><strong>${Math.abs(item.energy_saved_pct).toFixed(1)}%</strong> ${item.energy_saved_pct >= 0 ? '전력 절약' : '전력 더 씀'} <span>RUNNING 대비 · ${item.vs?.rule ? 'RULE' : 'AI'}</span></p>` : '';
-    cmpRoot.innerHTML = `<div class="rv-head"><span class="label">결과 비교 · ${esc(MATERIAL[item.material] ?? item.material)}</span>
+    cmpBody.innerHTML = `<div class="rv-head"><span class="label">결과 비교 · ${esc(MATERIAL[item.material] ?? item.material)}</span>
         <a class="rv-csv" href="/results">실험 기록 →</a></div>
       <p class="rv-note">${esc(amountText)} · 모드마다 최근 1회</p>${warn}${headline}
       <table class="cmp-table"><thead><tr><th></th>${modes.map((m) => `<th>${MODE[m]}</th>`).join('')}</tr></thead><tbody>
@@ -343,6 +407,7 @@ function buildKpis() {
   kpiRoot.innerHTML = `
     <article class="kpi kpi-hero">
       <div class="kpi-top"><span class="kpi-label">혼합 지수 <small>Mixing Index</small></span><span class="kpi-chip" data-k="state">대기</span></div>
+      <button type="button" class="kpi-info" data-k="info" aria-controls="mi-explain">ⓘ 계산 방법</button>
       <strong class="kpi-value"><span data-k="mi">—</span><span class="kpi-unit">%</span></strong>
       <span class="kpi-meter" aria-hidden="true"><i data-k="meter"></i></span>
       <ul class="kpi-parts">
@@ -375,6 +440,12 @@ function buildKpis() {
       <span data-k="spark-cond"></span>
     </article>`;
   const q = (k) => kpiRoot.querySelector(`[data-k="${k}"]`);
+  q('info')?.addEventListener('click', () => {
+    const box = document.querySelector('#mi-explain');
+    if (!box) return;
+    box.open = true;
+    box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  });
   return {
     mi: q('mi'), meter: q('meter'), state: q('state'), pTurb: q('p-turb'), pPower: q('p-power'), pTime: q('p-time'),
     power: q('power'), powerLabel: q('power-label'), wh: q('wh'), turb: q('turb'), turbSub: q('turb-sub'),
@@ -403,7 +474,7 @@ function paintKpis(k, v) {
   const mi = v?.mi?.value;
   showNumber(k.mi, mi, 0);
   k.meter.style.transform = `scaleX(${Number.isFinite(mi) ? mi / 100 : 0})`;
-  k.state.textContent = !v ? '대기' : v.running ? (mi >= 90 ? '거의 다 섞임' : '교반 중') : '정지';
+  k.state.textContent = !v ? '대기' : v.paused ? '일시정지' : v.running ? (mi >= 90 ? '거의 다 섞임' : '교반 중') : '정지';
   k.state.dataset.on = v?.running ? 'true' : 'false';
   k.pTurb.textContent = v?.mi?.turb?.saturated ? '포화' : pct(v?.mi?.turb?.score);
   k.pPower.textContent = pct(v?.mi?.power?.score);

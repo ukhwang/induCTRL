@@ -529,6 +529,8 @@ class Agent:
                 self._handle_stop(command)
             elif command["action"] == "START":
                 self._handle_start(command)
+            elif command["action"] in ("PAUSE", "RESUME"):
+                self._handle_pause(command)
             else:
                 self.queue.finish(command["id"], "FAILED", "알 수 없는 명령입니다: {}".format(command["action"]))
         self.heartbeat()
@@ -571,6 +573,20 @@ class Agent:
             self.control.begin(self.batch_id, payload)
         self.state = "running"
         self._log("교반 시작: 명령 {} · 배치 {}".format(command["id"], self.batch_id))
+        self.heartbeat(force=True)
+
+    def _handle_pause(self, command: Dict[str, Any]) -> None:
+        """RUNNING(작업자 판단): PAUSE = 모터만 끄고 같은 실험 유지, RESUME = 다시 켜기(최대 횟수 제한)."""
+        control = self.control
+        if control is None or not control.active or self.active_command is None:
+            self.queue.finish(command["id"], "FAILED", "진행 중인 실험이 없습니다.")
+            return
+        result = control.pause() if command["action"] == "PAUSE" else control.resume()
+        if not result.get("ok"):
+            self.queue.finish(command["id"], "FAILED", result.get("message"))
+            return
+        self.state = "paused" if control.paused else "running"
+        self.queue.finish(command["id"], "COMPLETED", None, result)
         self.heartbeat(force=True)
 
     def _handle_stop(self, command: Dict[str, Any]) -> None:
@@ -625,6 +641,13 @@ class Agent:
         self._log("명령 {} 종료 → {} (배치 {})".format(command["id"], status, batch_id))
 
     # ── 생존 신호 ───────────────────────────────────────────────────────
+    def _pause_info(self) -> Optional[Dict[str, Any]]:
+        control = self.control
+        if control is None or not getattr(control, "active", False) or control.mode != "fixed":
+            return None
+        return {"paused": bool(control.paused), "pauses": control.pauses, "resumes": control.resumes,
+                "resumes_left": control.resumes_left(), "max_resumes": int(control.s.get("max_resumes", 5) or 0)}
+
     def heartbeat(self, force: bool = False) -> None:
         now = self._clock()
         if not force and now - self._last_heartbeat < self.heartbeat_seconds:
@@ -636,7 +659,8 @@ class Agent:
                 mode=self.mode,
                 batch_id=self.batch_id,
                 command_id=self.active_command["id"] if self.active_command else None,
-                detail={"last_error": self.last_error, "runner": self.runner.last_exit},
+                detail={"last_error": self.last_error, "runner": self.runner.last_exit,
+                        "pause": self._pause_info()},
             )
         except Exception as error:
             self._log("생존 신호 실패: {}: {}".format(type(error).__name__, error))
