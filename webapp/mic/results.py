@@ -389,6 +389,16 @@ def delete_batch(db_path: str, batch_id: str) -> Tuple[bool, str]:
         con.close()
 
 
+def delete_many(db_path: str, ids: List[str]) -> Tuple[bool, str]:
+    """선택한 기록들 지우기. 교반 중인 기록은 건너뜀."""
+    ids = [str(i)[:250] for i in ids if i][:1000]
+    if not ids:
+        return False, "선택한 기록이 없습니다."
+    gone = sum(1 for bid in dict.fromkeys(ids) if delete_batch(db_path, bid)[0])
+    skipped = len(set(ids)) - gone
+    return gone > 0, "기록 {}개를 지웠습니다.{}".format(gone, "" if not skipped else " ({}개는 못 지움: 교반 중이거나 없음)".format(skipped))
+
+
 def delete_all(db_path: str) -> Tuple[bool, str]:
     """끝난 기록을 모두 지웁니다(지금 교반 중인 기록은 남김)."""
     con = _write_connect(db_path)
@@ -590,12 +600,10 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
                                                          else " · 100g당 {} Wh".format(_fmt(r["wh_per_100g"], 3))),
                 reason=e(REASON_TEXT.get(r["stop_reason"] or "", r["stop_reason"] or ("진행 중" if not r["finished"] else "—"))),
                 status=e(r["final_status"] or ""), qid=e(r["id"])))
-        rows[-1] = rows[-1].replace("<tr>", (    # 맨 왼쪽: 기록 삭제(확인 창)
-            "<tr><td><form class='inline' method='post' action='/api/batch/delete' "
-            "onsubmit=\"return confirm('이 기록을 지울까요? 되돌릴 수 없습니다.')\">"
-            "<input type='hidden' name='id' value='{}'><button class='small danger' type='submit'>삭제</button>"
-            "</form></td>").format(e(r["id"])), 1)
-    table = ("<table class='runs'><tr><th>삭제</th><th>시작</th><th>재료</th><th>넣은 양</th><th>모드</th><th>이름</th><th>켜진 시간(초)</th>"
+        rows[-1] = rows[-1].replace("<tr>", (    # 맨 왼쪽: 선택 칸(쇼핑몰 장바구니처럼)
+            "<tr><td><input type='checkbox' class='pick' name='id' value='{}' form='pick-form' "
+            "aria-label='이 기록 선택'></td>").format(e(r["id"])), 1)
+    table = ("<table class='runs'><tr><th><input type='checkbox' id='pick-all' aria-label='전체 선택' title='전체 선택'></th><th>시작</th><th>재료</th><th>넣은 양</th><th>모드</th><th>이름</th><th>켜진 시간(초)</th>"
              "<th>다 섞임 판정(초)</th><th>멈춤 · 다시</th><th>모터 전력 사용 (총량 · 총합 · 평균)</th><th>상부 탁도 (평균 / 멈춘 순간)</th><th>멈춘 이유</th><th>상태</th><th>CSV</th></tr>{}</table>"
              ).format("".join(rows) if rows else "<tr><td colspan='14' class='muted'>아직 기록이 없습니다.</td></tr>")
 
@@ -629,7 +637,7 @@ button{{font-size:16px;padding:8px 16px;border-radius:8px;border:0;background:#1
 .note{{padding:8px 12px;border-radius:8px}}
 form.inline{{display:flex;gap:4px;margin:0}} form.inline input{{font-size:14px;padding:4px 6px;border:1px solid #c8d0d7;border-radius:6px;min-width:110px}}
 .warn{{background:#fff4e5;border-radius:8px;padding:6px 10px;font-size:13px}} .amt{{margin:0 0 6px;font-size:13px}}
-button.small{{font-size:13px;padding:4px 10px;white-space:nowrap}} .runs th,.runs td{{white-space:nowrap}} button.danger{{background:#b3261e}} .ok{{background:#e5f6ea}} .bad{{background:#fdeaea}}
+button.small{{font-size:13px;padding:4px 10px;white-space:nowrap}} .runs th,.runs td{{white-space:nowrap}} button.danger{{background:#b3261e}} button.danger:disabled{{opacity:.45;cursor:not-allowed}} .pick-bar{{display:flex;gap:8px;margin:6px 0}} input.pick,#pick-all{{width:18px;height:18px}} .ok{{background:#e5f6ea}} .bad{{background:#fdeaea}}
 </style></head><body><main>
 <p><a href="/">← 실시간 화면</a></p>
 <h1>실험 기록</h1>
@@ -639,7 +647,26 @@ button.small{{font-size:13px;padding:4px 10px;white-space:nowrap}} .runs th,.run
 <div class="cards">{cards}</div>
 <h2>모든 실험</h2>
 <p class="muted">이름 칸에 쓰고 <b>바꾸기</b>. CSV = 그 실험의 1초마다 센서 값(상부 탁도·전도도·온도·전력·모터·판정). <a href="/api/csv/summary">모든 실험 요약 CSV</a></p>
-<form class="inline" method="post" action="/api/batch/delete-all" onsubmit="return confirm('기록을 전부 지울까요? 되돌릴 수 없습니다.')"><input type="hidden" name="all" value="1"><button class="small danger" type="submit">기록 전체 삭제</button></form>
+<div class="pick-bar"><form id="pick-form" class="inline" method="post" action="/api/batch/delete-selected" onsubmit="return pickConfirm()"><button class="small danger" type="submit" id="pick-btn" disabled>선택 삭제 (0)</button></form>
+<form class="inline" method="post" action="/api/batch/delete-all" onsubmit="return confirm('기록을 전부 지울까요? 되돌릴 수 없습니다.')"><input type="hidden" name="all" value="1"><button class="small danger" type="submit">기록 전체 삭제</button></form></div>
+<script>
+document.addEventListener('DOMContentLoaded', function () {{
+  var all = document.getElementById('pick-all'), btn = document.getElementById('pick-btn');
+  var boxes = function () {{ return Array.prototype.slice.call(document.querySelectorAll('input.pick')); }};
+  function paint() {{
+    var b = boxes(), n = b.filter(function (x) {{ return x.checked; }}).length;
+    btn.textContent = '선택 삭제 (' + n + ')'; btn.disabled = n === 0;
+    if (all) {{ all.checked = b.length > 0 && n === b.length; all.indeterminate = n > 0 && n < b.length; }}
+  }}
+  window.pickConfirm = function () {{
+    var n = boxes().filter(function (x) {{ return x.checked; }}).length;
+    return n > 0 && confirm('선택한 기록 ' + n + '개를 지울까요? 되돌릴 수 없습니다.');
+  }};
+  if (all) all.addEventListener('change', function () {{ boxes().forEach(function (x) {{ x.checked = all.checked; }}); paint(); }});
+  document.addEventListener('change', function (ev) {{ if (ev.target.classList && ev.target.classList.contains('pick')) paint(); }});
+  paint();
+}});
+</script>
 {table}
 <h2>기준값 바꾸기 (다음 교반부터 적용)</h2>
 <form class="settings" method="post" action="/api/settings">{fields}<div><button type="submit">저장</button></div></form>

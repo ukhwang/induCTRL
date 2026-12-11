@@ -635,6 +635,15 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
                     self._json(200 if ok else 400, {"ok": ok, "message": message, "settings": ctx.settings()})
                 else:
                     self._results_page(message, ok)
+            elif route == "/api/batch/delete-selected" and ctx is not None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0 or length > 262144:
+                    self._results_page("선택한 기록이 없거나 너무 많습니다.", False)
+                    return
+                ids = parse_qs(self.rfile.read(length).decode("utf-8", "replace")).get("id") or []
+                ok, message = results.delete_many(ctx.db_path, ids)
+                LOGGER.info("기록 선택 삭제: %s", message)
+                self._results_page(message, ok)
             elif route == "/api/batch/delete-all" and ctx is not None:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length > 4096:
