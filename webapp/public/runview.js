@@ -13,7 +13,7 @@
  */
 import { drawChart } from './chart.js';
 import {
-  MI_DEFAULTS, cumulativeWh, energyPer100g, mixingIndexAt, mixingIndexSeries, sensorBadge,
+  MI_DEFAULTS, cumulativeWh, offIntervals, energyPer100g, mixingIndexAt, mixingIndexSeries, sensorBadge,
 } from './metrics.js';
 import { tweenNumber } from './ui.js';
 
@@ -91,13 +91,15 @@ const MI_EXPLAIN = `<details class="explain" id="mi-explain">
   <div class="explain-body">
     <p class="explain-formula">혼합 지수 = ( ${W.turb} × 탁도 안정 + ${W.power} × 전력 안정 + ${W.time} × 최소 교반 달성 ) × 100</p>
     <ul>
-      <li><b>탁도 안정</b> = 1 − (최근 10초 탁도 최대−최소) ÷ ${MI_DEFAULTS.turbAllowV} V<br>
+      <li><b>탁도 안정</b> = 1 − (최근 10초 탁도 흔들림) ÷ ${MI_DEFAULTS.turbAllowV} V<br>
         <span>가루가 떠다니면 탁도 값이 흔들리고, 다 섞이면 거의 안 흔들립니다. 0.05 V 는 판정 기준(편차 허용폭)과 같은 값입니다.</span></li>
-      <li><b>전력 안정</b> = 1 − (최근 10초 전력 (최대−최소) ÷ 평균) ÷ ${MI_DEFAULTS.powerStableRange}<br>
+      <li><b>전력 안정</b> = 1 − (최근 10초 전력 흔들림 ÷ 평균) ÷ ${MI_DEFAULTS.powerStableRange}<br>
         <span>바닥에 덩어리가 있으면 모터 부하가 출렁입니다. 출렁임이 평균의 15% 이상이면 0점, 일정하면 1점.</span></li>
-      <li><b>최소 교반 달성</b> = 지금까지 돌린 시간 ÷ 최소 교반 시간<br>
+      <li><b>최소 교반 달성</b> = 모터가 돈 시간(멈춘 시간 뺌) ÷ 최소 교반 시간<br>
         <span>최소 교반 시간 = 30초 + 1.5초 × (25°C − 수온), 최대 +30초. 물이 차가우면 끈적해져(1°C 당 약 2.6%) 늦게 섞이기 때문입니다.</span></li>
     </ul>
+    <p><b>튀는 값 줄이기:</b> 흔들림 = 두 번째로 큰 값 − 두 번째로 작은 값(노이즈 1개는 무시). 화면 숫자는 최근 5초 평균입니다.
+      PAUSE·멈춘 뒤 확인 중에는 멈추기 직전 값을 그대로 두고, 다시 켠 뒤 처음 몇 초(전력 6초·탁도 3초)는 모터가 자리 잡는 중이라 빼고 봅니다.</p>
     <p><b>왜 곱하지 않고 더하나요?</b> 곱하면 센서 하나만 0이어도 전체가 0이 됩니다. 더하면 각 근거가 얼마나 채워졌는지 그대로 보이고,
       값이 없는 센서(예: 전도도 미연결, 전력 미수신)는 빼고 나머지 가중치로 다시 나눠 계산합니다.</p>
     <p><b>왜 ${W.turb} · ${W.power} · ${W.time} 인가요?</b> 탁도는 '섞였는지'를 직접 보는 센서라 가장 크게, 전력은 간접 근거라 그다음으로 두었습니다
@@ -233,7 +235,7 @@ function init() {
       cond: seriesOf(run.samples, 'conductivity'),
     };
     const end = Number.isFinite(run.elapsed_s) ? run.elapsed_s : 0;
-    const opts = miOptions();
+    const opts = { ...miOptions(), offs: offIntervals(run.events, end) };
     const now = mixingIndexAt(series, end, opts);
     const sm = run.summary ?? null;
     const onPower = series.power;

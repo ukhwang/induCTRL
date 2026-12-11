@@ -80,3 +80,25 @@ test('sensor badge shows waiting until a value arrives', () => {
   assert.equal(sensorBadge(0.004, 0.05).waiting, true);                       // 선 빠진 AI_2 ≈ 0 V
   assert.equal(sensorBadge(1.3, 0.05).waiting, false);                        // 값이 들어오면 자동 활성화
 });
+
+test('one noise spike does not crash the score (trimmed range)', () => {
+  const pts = line(0, 20, () => 3.2);
+  pts[15] = [15, 3.5];                                   // 튀는 값 1개
+  assert.equal(turbidityStability(pts, 20).score, 1);
+});
+
+test('pause: power 0 and spin-up spike do not move the index; value is held while off', async () => {
+  const { offIntervals, onTimeAt } = await import('../public/metrics.js');
+  const events = [{ code: 'paused', elapsed_s: 40 }, { code: 'resumed', elapsed_s: 60 }];
+  const power = line(0, 90, (t) => (t > 40 && t <= 60 ? 0 : t === 61 || t === 62 ? 15 : 7));
+  const turb = line(0, 90, () => 3.2);
+  const series = { turb, power, temp: [] };
+  const offs = offIntervals(events, 90);
+  assert.deepEqual(offs, [[40, 60]]);
+  assert.equal(onTimeAt(70, offs), 50);
+  const before = mixingIndexAt(series, 40, { offs }).value;
+  const during = mixingIndexAt(series, 50, { offs });
+  assert.equal(during.held, true);
+  assert.equal(during.value, before);
+  for (let t = 61; t <= 90; t += 1) assert.ok(mixingIndexAt(series, t, { offs }).value >= 99, `t=${t}`);
+});

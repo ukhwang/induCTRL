@@ -26,7 +26,55 @@ export const MI_DEFAULTS = Object.freeze({
   tempPerC: 1.5,
   tempMaxExtraS: 30,
   weights: Object.freeze({ turb: 0.45, power: 0.30, time: 0.25 }),
+  smoothS: 5,             // 화면 값 = 최근 5초 혼합 지수 평균(튐 줄이기)
+  powerSettleS: 6,        // 모터가 켜지고 이 시간 동안의 전력은 안 봄(돌기 시작할 때 출렁임)
+  turbSettleS: 3,         // 다시 켜고 이 시간 동안의 탁도는 안 봄
 });
+
+/** 튀는 값 1개는 무시하는 흔들림: 표본 5개 이상이면 (두 번째로 큰 값 − 두 번째로 작은 값). */
+export function trimmedRange(values) {
+  const v = values.filter((x) => typeof x === 'number' && Number.isFinite(x)).sort((a, b) => a - b);
+  if (v.length < 2) return 0;
+  return v.length >= 5 ? v[v.length - 2] - v[1] : v[v.length - 1] - v[0];
+}
+
+/**
+ * 모터가 꺼져 있던 구간 [[멈춘 시각, 다시 켠 시각]]. PAUSE→다시 시작, 자동 정지(확인)→다시 교반.
+ * 아직 꺼져 있으면 끝 = endS.
+ */
+export function offIntervals(events, endS = Infinity) {
+  const out = [];
+  let start = null;
+  for (const e of events ?? []) {
+    const t = Number(e.elapsed_s);
+    if (!Number.isFinite(t)) continue;
+    if ((e.code === 'paused' || e.code === 'recheck_started') && start === null) start = t;
+    else if ((e.code === 'resumed' || e.code === 'restir_started') && start !== null) {
+      out.push([start, Math.max(start, t)]);
+      start = null;
+    }
+  }
+  if (start !== null) out.push([start, Math.max(start, endS)]);
+  return out;
+}
+
+const inOff = (t, offs) => (offs ?? []).some(([a, b]) => t > a && t <= b);
+
+/** 경과 시간 → 모터가 켜져 있던 시간(꺼진 구간 뺌). */
+export function onTimeAt(t, offs) {
+  let off = 0;
+  for (const [a, b] of offs ?? []) {
+    if (t >= b) off += b - a;
+    else if (t > a) off += t - a;
+  }
+  return Math.max(0, t - off);
+}
+
+/** 꺼진 구간과, 다시 켠 직후 settleS 초(처음 시작 포함)를 뺀 표본만. */
+function onlySteady(points, offs, settleS) {
+  const starts = [0, ...(offs ?? []).map(([, b]) => b)];
+  return (points ?? []).filter(([t]) => !inOff(t, offs) && !starts.some((b) => t > b - 1e-9 && t < b + settleS));
+}
 
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 const finite = (v) => typeof v === 'number' && Number.isFinite(v);
@@ -45,10 +93,10 @@ export function turbidityStability(points, t, opts = {}) {
   const o = { ...MI_DEFAULTS, ...opts };
   const win = windowOf(points, t, o.windowS);
   if (win.length < 3) return { score: null, saturated: false, range: null, mean: null };
-  let lo = Infinity; let hi = -Infinity; let sum = 0;
-  for (const [, v] of win) { lo = Math.min(lo, v); hi = Math.max(hi, v); sum += v; }
+  let sum = 0;
+  for (const [, v] of win) sum += v;
   const mean = sum / win.length;
-  const range = hi - lo;
+  const range = trimmedRange(win.map(([, v]) => v));
   if (finite(o.saturationV) && mean <= o.saturationV) return { score: null, saturated: true, range, mean };
   return { score: clamp01(1 - range / Math.max(o.turbAllowV, 1e-6)), saturated: false, range, mean };
 }
@@ -58,10 +106,10 @@ export function powerStability(points, t, opts = {}) {
   const o = { ...MI_DEFAULTS, ...opts };
   const win = windowOf(points, t, o.windowS).filter(([, v]) => v > o.powerFloorW);
   if (win.length < o.powerMinSamples) return { score: null, variation: null, avg: null };
-  let lo = Infinity; let hi = -Infinity; let sum = 0;
-  for (const [, v] of win) { lo = Math.min(lo, v); hi = Math.max(hi, v); sum += v; }
+  let sum = 0;
+  for (const [, v] of win) sum += v;
   const avg = sum / win.length;
-  const variation = (hi - lo) / Math.max(avg, o.powerFloorW);
+  const variation = trimmedRange(win.map(([, v]) => v)) / Math.max(avg, o.powerFloorW);
   return { score: clamp01(1 - variation / Math.max(o.powerStableRange, 1e-6)), variation, avg };
 }
 
@@ -91,15 +139,41 @@ const lastBefore = (points, t) => {
   return found ? found[1] : null;
 };
 
-/** 시각 t 의 혼합 지수와 구성요소. series = { turb, power, temp } 각 [t, v] 목록(시간순). */
-export function mixingIndexAt(series, t, opts = {}) {
-  const turb = turbidityStability(series.turb, t, opts);
-  const power = powerStability(series.power, t, opts);
-  const time = minStirProgress(t, lastBefore(series.temp, t), opts);
+/** 모터가 켜져 있던 시간 축으로 옮김: 멈춘 구간을 건너뛰어, 다시 켠 직후에도 '최근 10초 돌던 동안' 을 봄. */
+const toOnAxis = (points, offs) => (offs?.length ? points.map(([t, v]) => [onTimeAt(t, offs), v]) : points);
+
+function rawAt(series, t, o, offs) {
+  const tOn = onTimeAt(t, offs);
+  const turb = turbidityStability(toOnAxis(onlySteady(series.turb, offs, o.turbSettleS), offs), tOn, o);
+  const power = powerStability(toOnAxis(onlySteady(series.power, offs, o.powerSettleS), offs), tOn, o);
+  const time = minStirProgress(tOn, lastBefore(series.temp, t), o);
   return {
-    value: mixingIndex({ turb: turb.score, power: power.score, time: time.score }, opts.weights ?? MI_DEFAULTS.weights),
+    value: mixingIndex({ turb: turb.score, power: power.score, time: time.score }, o.weights ?? MI_DEFAULTS.weights),
     turb, power, time,
   };
+}
+
+/**
+ * 시각 t 의 혼합 지수와 구성요소. series = { turb, power, temp } 각 [t, v] 목록(시간순).
+ * opts.offs = offIntervals(events): 모터가 꺼진 동안은 멈추기 직전 값을 그대로 둠(held).
+ * value 는 최근 smoothS 초 평균(노이즈 하나에 튀지 않게), raw 는 그 순간 값.
+ */
+export function mixingIndexAt(series, t, opts = {}) {
+  const o = { ...MI_DEFAULTS, ...opts };
+  const offs = o.offs ?? [];
+  const off = offs.find(([a, b]) => t > a && t <= b);
+  const at = off ? off[0] : t;
+  const base = rawAt(series, at, o, offs);
+  const vals = [];
+  for (let k = 0; k < Math.max(1, o.smoothS); k += 1) {
+    const tk = at - k;
+    if (tk <= 0) break;
+    if (inOff(tk, offs)) continue;
+    const v = k === 0 ? base.value : rawAt(series, tk, o, offs).value;
+    if (finite(v)) vals.push(v);
+  }
+  const value = vals.length ? Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10 : base.value;
+  return { ...base, value, raw: base.value, held: Boolean(off) };
 }
 
 /** 그래프용 혼합 지수 추이 [[t, %]]. 최대 points 개로 균등 샘플. */
