@@ -25,6 +25,8 @@ if os.path.exists(mine_p):
     for k, v in (mine.get("control") or {}).items():
         if k == "motor_rated_w" and v == 24:
             continue   # 24 는 예전 임시값 → 새 값(35W) 사용
+        if k == "ai_max_restirs":
+            continue   # 이제 RULE·AI 같은 다시 교반 횟수(max_restirs) 사용
         if not k.startswith("_") and v is not None:
             new.setdefault("control", {})[k] = v
     for k in ("conductivity_max_range", "window_seconds", "hold_seconds", "min_stir_seconds"):

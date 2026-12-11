@@ -75,6 +75,8 @@
             </label>
           </div>
 
+          <p id="live-ref" class="sim-note live-ref" role="status"></p>
+
           <div class="sim-block">
             <span class="label">제어 모드</span>
             <div class="segment" id="live-mode" role="group" aria-label="제어 모드">
@@ -127,6 +129,7 @@
           <div class="live-actions">
             <button id="live-start" class="control primary" type="submit">교반 시작</button>
             <button id="live-pause" class="control pause" type="button" hidden>PAUSE</button>
+            <button id="live-powder" class="control powder" type="button" hidden title="맹물을 돌리다가 가루를 넣는 순간 누르세요. 직전 10초 탁도가 이번 맹물 값이 됩니다.">가루 넣음</button>
             <button id="live-stop" class="control danger" type="button">비상 정지</button>
           </div>
           <p id="live-mode-help" class="sim-note">RULE: 센서가 다 섞임을 판단해 자동 정지 · AI: 빠르게 시작 후 자동 정지</p>

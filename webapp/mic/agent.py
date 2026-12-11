@@ -531,6 +531,8 @@ class Agent:
                 self._handle_start(command)
             elif command["action"] in ("PAUSE", "RESUME"):
                 self._handle_pause(command)
+            elif command["action"] == "POWDER":
+                self._handle_powder(command)
             else:
                 self.queue.finish(command["id"], "FAILED", "알 수 없는 명령입니다: {}".format(command["action"]))
         self.heartbeat()
@@ -586,6 +588,19 @@ class Agent:
             self.queue.finish(command["id"], "FAILED", result.get("message"))
             return
         self.state = "paused" if control.paused else "running"
+        self.queue.finish(command["id"], "COMPLETED", None, result)
+        self.heartbeat(force=True)
+
+    def _handle_powder(self, command: Dict[str, Any]) -> None:
+        """[가루 넣음]: 그 직전 10초 탁도 = 이번 실험의 맹물 값, 최소 시간·판정은 지금부터."""
+        control = self.control
+        if control is None or not control.active or self.active_command is None:
+            self.queue.finish(command["id"], "FAILED", "진행 중인 실험이 없습니다.")
+            return
+        result = control.mark_powder()
+        if not result.get("ok"):
+            self.queue.finish(command["id"], "FAILED", result.get("message"))
+            return
         self.queue.finish(command["id"], "COMPLETED", None, result)
         self.heartbeat(force=True)
 
@@ -648,6 +663,13 @@ class Agent:
         return {"paused": bool(control.paused), "pauses": control.pauses, "resumes": control.resumes,
                 "resumes_left": control.resumes_left(), "max_resumes": int(control.s.get("max_resumes", 5) or 0)}
 
+    def _powder_info(self) -> Optional[Dict[str, Any]]:
+        control = self.control
+        if control is None or not getattr(control, "active", False):
+            return None
+        return {"marked": control.powder_at is not None, "clear_v": control.clear_v,
+                "clear_source": control.clear_source}
+
     def heartbeat(self, force: bool = False) -> None:
         now = self._clock()
         if not force and now - self._last_heartbeat < self.heartbeat_seconds:
@@ -660,7 +682,7 @@ class Agent:
                 batch_id=self.batch_id,
                 command_id=self.active_command["id"] if self.active_command else None,
                 detail={"last_error": self.last_error, "runner": self.runner.last_exit,
-                        "pause": self._pause_info()},
+                        "pause": self._pause_info(), "powder": self._powder_info()},
             )
         except Exception as error:
             self._log("생존 신호 실패: {}: {}".format(type(error).__name__, error))

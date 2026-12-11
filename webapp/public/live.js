@@ -42,6 +42,8 @@ function init(root) {
     start: root.querySelector('#live-start'),
     stop: root.querySelector('#live-stop'),
     pause: root.querySelector('#live-pause'),
+    powder: root.querySelector('#live-powder'),
+    ref: root.querySelector('#live-ref'),
     fold: root.querySelector('#live-fold'),
     foldNote: root.querySelector('#live-fold-note'),
     title: root.querySelector('.live-title'),
@@ -144,7 +146,7 @@ function init(root) {
   const MODE_HELP = {
     fixed: 'RUNNING: 다 섞였다고 보이면 PAUSE. 덜 섞였으면 START 로 다시(최대 5번). STOP 을 누르면 마지막 PAUSE 가 실험 끝.',
     rule: 'RULE: 탁도·전력·온도를 함께 보고 다 섞이면 자동 정지',
-    ai: 'AI: 1초마다 "지금 멈추면 유지될 확률" 계산 → 넘으면 멈추고 확인, 변하면 다시 교반(최대 5번)',
+    ai: 'AI: 도달률·흔들림·온도·시간으로 "지금 멈추면 30초 확인 합격할 확률" 계산 → 넘으면 멈추고 확인, 불합격이면 다시 교반(RULE 과 같은 횟수)',
   };
   /** 버튼 글자: RUNNING = START · PAUSE · STOP, RULE/AI = 교반 시작 · 비상 정지. 실험 중이면 그 실험의 모드 기준. */
   function paintButtons() {
@@ -202,7 +204,7 @@ function init(root) {
     if (show) loadAi();
   }
   function aiModelText(m) {
-    if (!m) return '학습된 모델 없음 → 학습 전에는 RULE 방식으로 멈춰요.';
+    if (!m) return '학습된 모델 없음(또는 예전 모델) → 학습 전에는 RULE 방식으로 멈춰요.';
     const acc = m.cv_accuracy == null ? '—' : `${m.cv_accuracy}%`;
     const base = m.baseline_accuracy == null ? '' : ` (찍기 ${m.baseline_accuracy}%)`;
     return `모델: 샘플 ${m.samples}개 · 실험 ${m.runs}회 · 검증 정확도 ${acc}${base} · ${m.trained_at ?? ''}`;
@@ -214,8 +216,8 @@ function init(root) {
       if (!response.ok) throw new Error(String(response.status));
       const data = await response.json();
       ai.samples.textContent = `멈춤 샘플 ${data.samples}/${data.min_samples}개`;
-      ai.need.textContent = data.enough ? `(실험 ${data.runs}회 · 유지 ${data.holds} / 덜 섞임 ${data.samples - data.holds})`
-        : '데이터 부족 — RUNNING 에서 PAUSE 를 여러 번(일찍도, 늦게도) 해 주세요';
+      ai.need.textContent = data.enough ? `(실험 ${data.runs}회 · 합격 ${data.holds} / 불합격 ${data.samples - data.holds})`
+        : '데이터 부족 — 기준값 만든 양으로 RUNNING: [가루 넣음] 뒤 PAUSE 30초씩 여러 번(일찍도, 늦게도)';
       ai.model.textContent = aiModelText(data.model);
       ai.train.disabled = Boolean(data.training) || !data.enough;
       ai.train.textContent = data.training ? '학습 중…' : '학습하기';
@@ -330,12 +332,39 @@ function init(root) {
   });
   el.stop.addEventListener('click', () => send('STOP'));
   el.pause?.addEventListener('click', () => send('PAUSE'));
+  el.powder?.addEventListener('click', () => send('POWDER'));
+
+  /* 기준값: 지금 입력한 물·가루 양에 저장된 기준값이 있는지 (RULE 판정에 씀) */
+  let refCache = null;
+  async function loadRefs() {
+    try {
+      const r = await fetch('/api/results', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+      if (r.ok) refCache = (await r.json()).settings ?? null;
+    } catch { /* MIC 가 아니면 조용히 */ }
+    paintRef();
+  }
+  function paintRef() {
+    if (!el.ref) return;
+    const f = readForm();
+    if (!refCache || !(f.solute_g > 0)) { el.ref.textContent = ''; return; }
+    const key = (w, g) => `${Number(w).toFixed(3)}|${Number(g).toFixed(1)}`;
+    const ref = (refCache.references ?? []).find((r) => key(r.water_l, r.solute_g) === key(f.water_l, f.solute_g));
+    el.ref.dataset.has = ref ? 'true' : 'false';
+    el.ref.innerHTML = ref
+      ? `기준값 <b>${Number(ref.turb_v).toFixed(3)} V</b> (${ref.n}회) · ` + (state.powder?.marked
+        ? `가루 넣음 ✓ 맹물 ${state.powder.clear_v == null ? '—' : Number(state.powder.clear_v).toFixed(3) + ' V'} · 도달률 판정 중`
+        : 'START 후 맹물을 돌리다가 가루를 넣을 때 <b>[가루 넣음]</b>')
+      : '이 양의 기준값 없음 → 예전 판정 · <a href="/reference">기준값 만들기</a>';
+  }
+  el.form.addEventListener('input', paintRef);
+  loadRefs();
 
   /* ── 명령 전송 ─────────────────────────────────────────────────────── */
   async function send(action) {
     if (state.busy || state.mode === 'sim_only') return;
     const body = action === 'START' ? { action, ...readForm() } : { action };
-    const quiet = { PAUSE: '일시정지 신호를 보내는 중입니다…', RESUME: '다시 시작 신호를 보내는 중입니다…' };
+    const quiet = { PAUSE: '일시정지 신호를 보내는 중입니다…', RESUME: '다시 시작 신호를 보내는 중입니다…',
+      POWDER: '가루 넣음을 기록하는 중입니다…' };
     if (state.pinRequired) {
       const pin = el.pin.value.trim();
       if (action === 'START' && !pin) {
@@ -458,6 +487,14 @@ function init(root) {
       ? state.busy || !online || !((buttons.pause?.resumes_left ?? 0) > 0)
       : state.busy || !online || running || !mic;
     if (el.pause) el.pause.disabled = state.busy || !online || !running || buttons.paused || !buttons.fixed;
+    if (el.powder) {
+      const marked = Boolean(mic?.powder?.marked);
+      const prev = state.powder?.marked;
+      state.powder = running ? (mic?.powder ?? null) : null;
+      if (Boolean(state.powder?.marked) !== Boolean(prev)) paintRef();
+      el.powder.hidden = !running || marked || active?.status !== 'RUNNING';
+      el.powder.disabled = state.busy || !online || buttons.paused;
+    }
     el.stop.disabled = state.busy;
     el.form.classList.toggle('is-locked', running);
     el.form.setAttribute('aria-busy', String(state.busy));

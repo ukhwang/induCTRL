@@ -87,27 +87,21 @@ export function smoothSeries(points, windowS) {
 /* ── '눌러서 보는' 계산 설명 (발표·전시용, 쉬운 말) ─────────────────────── */
 const W = MI_DEFAULTS.weights;
 const MI_EXPLAIN = `<details class="explain" id="mi-explain">
-  <summary>안정 지수는 어떻게 계산하나요?</summary>
+  <summary>도달률 · 안정 지수는 어떻게 계산하나요?</summary>
   <div class="explain-body">
-    <p><b>무엇을 재나요?</b> '다 섞였다'를 직접 재는 값이 아니라, 다 섞일 때 나타나는 현상인 <b>위쪽 탁도와 모터 전력이 잔잔해진 정도</b>를 0~100%로 나타낸 값입니다.
-      잔잔함의 기준(허용폭)은 맹물을 돌려서 잰 센서 흔들림의 3배로 맞춥니다(실험 기록 → '맹물 기준으로').</p>
-    <p class="explain-formula">안정 지수 = ( ${W.turb} × 탁도 안정 + ${W.power} × 전력 안정 ) × 100 &nbsp;— 단, 최소 교반 달성률을 넘지 못함</p>
+    <p><b>기준값이 있는 양일 때 (RULE 정지 판정과 같은 식)</b></p>
+    <p class="explain-formula">도달률 = (맹물 V − 지금 V) ÷ (맹물 V − 기준 V) × 100</p>
     <ul>
-      <li><b>탁도 안정</b> = 1 − (최근 10초 탁도 흔들림) ÷ 허용폭<br>
-        <span>가루가 떠다니면 탁도 값이 흔들리고, 다 섞이면 거의 안 흔들립니다. 허용폭은 실제 정지 판정과 같은 값(기본 0.05 V, 맹물 측정으로 다시 맞춤)입니다.</span></li>
-      <li><b>전력 안정</b> = 1 − (최근 10초 전력 흔들림 ÷ 평균) ÷ ${MI_DEFAULTS.powerStableRange}<br>
-        <span>바닥에 덩어리가 있으면 모터 부하가 출렁입니다. 출렁임이 평균의 15% 이상이면 0점, 일정하면 1점.</span></li>
-      <li><b>온도 → 최소 교반 시간(상한)</b> = 30초 + 1.5초 × (25°C − 수온), 최대 +30초<br>
-        <span>물이 차가우면 끈적해져(1°C 당 약 2.6%) 늦게 섞입니다. 그래서 수온이 낮을수록 최소 시간이 길어지고,
-        그 시간의 절반이 지났으면 지수는 최대 50%, 다 채우면 제한이 풀립니다. 시작 직후 가루가 바닥에 있어 탁도가 평평한 것을 '다 섞임'으로 착각하지 않게 하는 장치입니다.</span></li>
+      <li><b>기준 V</b> = 같은 물·가루 양으로 '눈으로 봐도 다 섞일 때까지' 돌린 실험 3번 이상의 위쪽 탁도 평균(기준값 메뉴).</li>
+      <li><b>맹물 V</b> = 이번 실험에서 [가루 넣음]을 누르기 직전 10초 평균. 안 누르면 저장된 맹물 값.</li>
+      <li><b>정지</b> = 가루 넣은 뒤 최소 교반 시간(수온 보정, 최소 30초) 지남 + 도달률 95~105% + 최근 10초 탁도 흔들림 ≤ 허용폭 + 이 상태 5초 유지.</li>
+      <li><b>멈춘 뒤</b> 30초 동안 탁도 변화가 기준 실험 때의 1.5배를 넘으면 다시 교반, 횟수를 다 쓰면 '실패'로 기록.</li>
     </ul>
-    <p><b>왜 ${W.turb} : ${W.power} 인가요?</b> MIC 가 실제로 모터를 멈출 때 쓰는 판정(탁도 0.6 + 전력 0.4 점수)과 <b>같은 식</b>입니다.
-      화면 숫자 = 기계가 멈추는 기준이라 따로 설명할 필요가 없습니다. 탁도는 '섞였는지'를 직접 보는 센서라 크게, 전력은 간접 근거라 작게 두었습니다.
-      <b>이 비율은 처음 정한 값이고 아직 실측으로 맞춘 값이 아닙니다.</b> AI 학습이 끝나면 데이터로 배운 'AI 유지 확률'이 함께 나옵니다.</p>
-    <p><b>튀는 값 줄이기:</b> 흔들림 = 두 번째로 큰 값 − 두 번째로 작은 값(노이즈 1개는 무시). 화면 숫자는 최근 8초 평균입니다.
-      PAUSE·멈춘 뒤 확인 중에는 멈추기 직전 값을 그대로 두고, 다시 켠 뒤 처음 몇 초(전력 6초·탁도 3초)는 모터가 자리 잡는 중이라 빼고 봅니다.
-      값이 없는 센서(전력 미수신 등)는 빼고 나머지로 다시 나눠 계산합니다.</p>
-    <p><b>주의:</b> 탁도가 0.2 V 이하로 바닥에 붙으면(너무 진해서 센서 포화) 탁도 항목은 믿지 않고 뺍니다.</p>
+    <p><b>기준값이 없을 때</b>: 안정 지수 = 최근 10초 탁도 흔들림이 허용폭보다 얼마나 작은가(0~100%). 최소 교반 시간의 절반이 지났으면 최대 50%.
+      이것은 '잔잔함'이라 맹물이나 바닥에 가라앉은 상태도 높게 나올 수 있습니다. 그래서 기준값을 만들어 쓰는 것을 권장합니다.</p>
+    <p><b>전력</b>은 점수와 정지 조건에서 뺐습니다. 작은 모터는 다 섞여도 전력이 거의 안 변할 수 있어서, 모터가 실제로 도는지 확인하고 절약량(Wh)을 재는 데만 씁니다.</p>
+    <p><b>허용폭</b>은 맹물을 돌려서 잰 흔들림의 3배(실험 기록 → '맹물 기준으로'). 화면 숫자는 최근 8초 평균이고, PAUSE 중에는 멈추기 직전 값을 그대로 둡니다.
+      <b>숫자(95~105%, 10초, 5초, 30초)는 시작값</b>이고 실험하면서 맞춥니다.</p>
   </div>
 </details>`;
 
@@ -164,7 +158,7 @@ function init() {
   const kpi = buildKpis();
   viewRoot.innerHTML = `<div class="rv-head"><span class="label" id="rv-title">실시간 그래프</span><span class="rv-badge" id="rv-badge">기록 없음</span></div>
     <figure class="rv-chart-box">
-      <figcaption><span class="legend-dot" style="--c:${COLOR.mi}"></span>안정 지수 추이 (%)</figcaption>
+      <figcaption><span class="legend-dot" style="--c:${COLOR.mi}"></span><span id="rv-mi-cap">안정 지수 추이 (%)</span></figcaption>
       <canvas id="rv-chart-mi" class="rv-chart" role="img" aria-label="안정 지수 추이 그래프"></canvas>
     </figure>
     ${MI_EXPLAIN}
@@ -237,6 +231,15 @@ function init() {
     };
     const end = Number.isFinite(run.elapsed_s) ? run.elapsed_s : 0;
     const opts = { ...miOptions(), offs: offIntervals(run.events, end) };
+    if (run.reference && Number.isFinite(run.reference.turb_v)) {       // 기준값 판정 실험: 도달률로 표시
+      const clearV = Number.isFinite(run.powder?.clear_v) ? run.powder.clear_v : run.reference.clear_v;
+      opts.reference = { turb_v: run.reference.turb_v, clear_v: Number.isFinite(clearV) ? clearV : null };
+      if (Number.isFinite(run.reference.allow_v)) opts.turbAllowV = run.reference.allow_v;
+      if (Number.isFinite(run.reference.steady_s)) opts.refSteadyS = run.reference.steady_s;
+      if (Number.isFinite(run.reference.reach_pct)) opts.refReachPct = run.reference.reach_pct;
+    }
+    if (Number.isFinite(run.powder?.elapsed_s)) opts.powderS = run.powder.elapsed_s;
+    state.miMode = opts.reference ? 'reference' : 'stability';
     const now = mixingIndexAt(series, end, opts);
     const sm = run.summary ?? null;
     const onPower = series.power;
@@ -251,6 +254,7 @@ function init() {
     paintKpis(kpi, {
       running,
       paused: running && phaseOf(run.events) === 'paused',
+      powder: Boolean(run.powder),
       mi: now,
       power: running ? latest('power_w', series.power) : (Number.isFinite(sm?.power_avg_w) ? sm.power_avg_w : latest('power_w', series.power)),
       powerIsAvg: !running && Number.isFinite(sm?.power_avg_w),
@@ -275,7 +279,8 @@ function init() {
 
     lastDraw = {
       end: Math.max(end, 10),
-      mi: mixingIndexSeries(series, end, opts).map(([t, v]) => ({ elapsed_s: t, mixing_index: v })),
+      mi: mixingIndexSeries(series, end, opts).map(([t, v]) => ({ elapsed_s: t, mixing_index: Math.max(0, Math.min(120, v)) })),
+      miMode: state.miMode,
       turb: turbSmooth.map(([t, v]) => ({ elapsed_s: t, turbidity: v })),
     };
     drawCharts();
@@ -303,9 +308,12 @@ function init() {
   function drawCharts() {
     const d = lastDraw;
     const end = d?.end ?? 60;
+    const refMode = d?.miMode === 'reference';
+    const cap = viewRoot.querySelector('#rv-mi-cap');
+    if (cap) cap.textContent = refMode ? '도달률 추이 (%, 기준값 = 100)' : '안정 지수 추이 (%)';
     drawChart(chartMi, [{ samples: d?.mi ?? [], color: COLOR.mi }], {
-      key: 'mixing_index', unit: '%', min: 0, max: end, formatTime: clock, yMin: 0, yMax: 100,
-      fill: ['#d5e4da', '#f4f8f5'], emptyText: '교반을 시작하면 안정 지수가 그려집니다',
+      key: 'mixing_index', unit: '%', min: 0, max: end, formatTime: clock, yMin: 0, yMax: refMode ? 120 : 100,
+      fill: ['#d5e4da', '#f4f8f5'], emptyText: refMode ? '교반을 시작하면 도달률이 그려집니다' : '교반을 시작하면 안정 지수가 그려집니다',
     });
     drawChart(chartTurb, [{ samples: d?.turb ?? [], color: COLOR.turb }], {
       key: 'turbidity', unit: 'V', min: 0, max: end, formatTime: clock,
@@ -406,6 +414,7 @@ function init() {
         <tr><th>사용 전력량 (Wh)</th>${modes.map((m) => cell(m, (r) => fmt(r.energy_wh, 3))).join('')}</tr>
         <tr class="cmp-em"><th>가루 100g당 (Wh)</th>${modes.map((m) => cell(m, per100)).join('')}</tr>
         <tr><th>멈춤 · 다시 교반</th>${modes.map((m) => cell(m, stopsText)).join('')}</tr>
+        <tr><th>합격 (같은 양)</th>${modes.map((m) => { const p = item.pass?.[m]; return `<td>${p?.total ? `${p.total}회 중 ${p.ok}회` : '—'}</td>`; }).join('')}</tr>
         <tr><th>RUNNING 대비</th>${modes.map((m) => `<td>${vs(m)}</td>`).join('')}</tr>
       </tbody></table>`;
   }
@@ -419,15 +428,15 @@ function buildKpis() {
   if (!kpiRoot) return null;
   kpiRoot.innerHTML = `
     <article class="kpi kpi-hero">
-      <div class="kpi-top"><span class="kpi-label">안정 지수 <small>Stability Index</small></span><span class="kpi-chip" data-k="state">대기</span></div>
+      <div class="kpi-top"><span class="kpi-label" data-k="mi-label">안정 지수 <small>Stability Index</small></span><span class="kpi-chip" data-k="state">대기</span></div>
       <button type="button" class="kpi-info" data-k="info" aria-controls="mi-explain">ⓘ 계산 방법</button>
       <strong class="kpi-value"><span data-k="mi">—</span><span class="kpi-unit">%</span></strong>
       <span class="kpi-meter" aria-hidden="true"><i data-k="meter"></i></span>
       <ul class="kpi-parts">
         <li>탁도 안정 <b data-k="p-turb">—</b></li>
-        <li>전력 안정 <b data-k="p-power">—</b></li>
-        <li>시간 상한 <b data-k="p-time">—</b></li>
-        <li data-k="ai-li" hidden>AI 유지 확률 <b data-k="p-ai">—</b></li>
+        <li data-k="power-li">전력 (참고) <b data-k="p-power">—</b></li>
+        <li>최소 시간 <b data-k="p-time">—</b></li>
+        <li data-k="ai-li" hidden>AI 합격 확률 <b data-k="p-ai">—</b></li>
       </ul>
     </article>
     <article class="kpi" style="--c:${COLOR.power}">
@@ -461,7 +470,7 @@ function buildKpis() {
     box.scrollIntoView({ behavior: 'smooth', block: 'center' });
   });
   return {
-    mi: q('mi'), meter: q('meter'), state: q('state'), pTurb: q('p-turb'), pPower: q('p-power'), pTime: q('p-time'),
+    mi: q('mi'), miLabel: q('mi-label'), meter: q('meter'), state: q('state'), pTurb: q('p-turb'), pPower: q('p-power'), pTime: q('p-time'),
     aiLi: q('ai-li'), pAi: q('p-ai'),
     power: q('power'), powerLabel: q('power-label'), wh: q('wh'), turb: q('turb'), turbSub: q('turb-sub'),
     temp: q('temp'), tempSub: q('temp-sub'), cond: q('cond'), condBadge: q('cond-badge'),
@@ -487,11 +496,17 @@ const pct = (score) => (Number.isFinite(score) ? `${Math.round(score * 100)}%` :
 function paintKpis(k, v) {
   if (!k) return;
   const mi = v?.mi?.value;
+  const refMode = v?.mi?.mode === 'reference';
+  const label = refMode ? '도달률 <small>기준값 = 100%</small>' : '안정 지수 <small>Stability Index</small>';
+  if (k.miLabel.innerHTML !== label) k.miLabel.innerHTML = label;
   showNumber(k.mi, mi, 0);
-  k.meter.style.transform = `scaleX(${Number.isFinite(mi) ? mi / 100 : 0})`;
-  k.state.textContent = !v ? '대기' : v.paused ? '일시정지' : v.running ? (mi >= 90 ? '거의 다 섞임' : '교반 중') : '정지';
+  k.meter.style.transform = `scaleX(${Number.isFinite(mi) ? Math.min(1, Math.max(0, mi / 100)) : 0})`;
+  k.state.textContent = !v ? '대기' : v.paused ? '일시정지' : !v.running ? '정지'
+    : refMode ? (v.mi?.done ? '정지 조건 충족' : !v.powder ? '맹물 교반 중' : '교반 중')
+      : (mi >= 90 ? '잔잔함' : '교반 중');
   k.state.dataset.on = v?.running ? 'true' : 'false';
-  k.pTurb.textContent = v?.mi?.turb?.saturated ? '포화' : pct(v?.mi?.turb?.score);
+  k.pTurb.textContent = refMode ? (v.mi.stable?.spread == null ? '—' : `${v.mi.stable.ok ? '✓' : '✗'} ${v.mi.stable.spread.toFixed(3)} V`)
+    : v?.mi?.turb?.saturated ? '포화' : pct(v?.mi?.turb?.score);
   k.pPower.textContent = pct(v?.mi?.power?.score);
   k.pTime.textContent = pct(v?.mi?.time?.score);
   const ai = Number.isFinite(v?.mlProb) ? v.mlProb : null;

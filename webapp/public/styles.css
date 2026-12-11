@@ -540,3 +540,10 @@ tr:last-child td { border: 0; }
 .ai-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .ai-actions .rule-toggle:disabled { opacity: .5; cursor: not-allowed; }
 .kpi-parts li[hidden] { display: none; }
+
+/* 가루 넣음 · 기준값 안내 */
+.control.powder { background: #7a5a1f; color: #fff; border-color: #7a5a1f; }
+.control.powder[hidden] { display: none; }
+.live-ref { margin: 0; }
+.live-ref[data-has="true"] { color: var(--green); }
+.live-ref a { color: inherit; }

@@ -1,24 +1,23 @@
-"""AI 모드: '지금 멈추면 탁도가 그대로 유지될까?'를 배우는 지도학습 (MIC 안에서, 추가 설치 없이).
+"""AI 모드: '지금 멈추면 30초 동안 기준만큼 안정적일까?'를 배우는 지도학습 (MIC 안에서, 추가 설치 없이).
+
+기준값(같은 물·가루 양, 실험 3회 이상 평균)이 있어야 씁니다. 없으면 AI 모드 = RULE 판정.
 
 학습 데이터 = 모터를 멈춘 순간 하나하나
     RUNNING 의 PAUSE, RULE/AI 의 자동 정지(다시 교반 뒤 정지 포함)마다 샘플 1개.
-    한 실험에서 여러 번 멈추면 샘플도 여러 개입니다.
+    RUNNING 에서는 [가루 넣음] 뒤 PAUSE 를 30초 이상 해야 샘플이 됩니다.
 
-정답(라벨) = 멈춘 뒤 실제로 일어난 일 (센서가 잰 결과. 사람·규칙의 판단을 베끼지 않음)
-    멈춘 순간 탁도(직전 3초 평균)와 멈춘 뒤 ai_recheck_seconds(5초) 동안의 값을 비교해
-    차이가 recheck_delta(0.3 V) 이하로 유지되면 1(다 섞임, 유지), 넘으면 0(빨리 가라앉음·덜 섞임).
-    탄산칼슘은 녹지 않아 멈추면 결국 바닥에 쌓입니다. 그래서 '오래 안 가라앉나'가 아니라
-    '멈춘 직후 5초 동안 급하게 떨어지지 않나'(잘 퍼진 고운 입자는 천천히, 덩어리는 빨리 가라앉음)를 봅니다.
-    멈춘 뒤 기록이 3초 미만이거나 3개 미만이면 쓰지 않습니다.
+정답(라벨) = 멈춘 뒤 30초 확인 결과 (RULE 의 정지 후 확인과 같은 기준)
+    멈추기 직전 3초 평균과 멈춘 뒤 30초 값의 최대 차이(drift)가
+    max(기준값 drift × 1.5, 0.02 V) 이하면 1(합격), 넘으면 0(다시 교반 필요).
 
 특징 = 멈추기 직전 10초
-    켜진 시간 · 상부 탁도 평균/흔들림/기울기/처음 5초 대비 변화 · 전력 평균/변동률(+전력 있음) ·
-    수온 · 물(L) · 가루(g) · 몇 번째 멈춤인지
+    도달률(%) · 10초 흔들림(최대-최소) · 탁도 기울기 · 수온 · (가루 넣은 뒤 교반 시간 ÷ 최소 교반 시간) · 가루(g)
+    전력은 넣지 않습니다(모터가 도는지 확인·전력량 계산에만 씀).
 
-모델 = 로지스틱 회귀(유지 확률 0~1). 표준화 + L2 + 양/음 균형 가중치.
+모델 = 로지스틱 회귀(합격 확률 0~1). 표준화 + L2 + 양/음 균형 가중치.
     scikit-learn 이 있으면 그것으로, 없으면 표준 라이브러리 구현으로(샘플이 수백 개라 몇 초면 끝).
-AI 모드는 1초마다 '지금 멈추면 유지될 확률'을 계산해 기준(기본 0.6)을 연속으로 넘으면 멈추고,
-멈춘 뒤 다시 확인해 변하면 다시 교반합니다(최대 ai_max_restirs 번).
+AI 모드는 1초마다 '지금 멈추면 합격할 확률'을 계산해 기준(기본 0.6)을 연속으로 넘으면 멈춥니다.
+최소 교반 시간(온도 보정, 30초 이상)은 안전장치로 꼭 지키고, 멈춘 뒤 30초 확인·다시 교반 횟수는 RULE 과 같습니다.
 
 검증 = 실험 단위 k-겹(같은 실험이 학습·검증에 같이 안 들어감) 정확도. 발표에는 이 숫자를 씁니다.
 """
@@ -33,17 +32,16 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-MODEL_VERSION = 2
-FEATURES = ("on_s", "turb_mean", "turb_range", "turb_slope", "turb_change",
-            "power_mean", "power_var", "has_power", "temp_c", "water_l", "solute_g", "stop_index")
+MODEL_VERSION = 3
+FEATURES = ("reach_rate", "turb_range", "turb_slope", "temp_c", "stir_ratio", "solute_g")
 WINDOW_S = 10.0
-BASE_S = 5.0
-POWER_FLOOR_W = 0.5
 DEFAULT_TEMP_C = 25.0
 MIN_SAMPLES = 20
-RECHECK_S = 5.0
-RECHECK_DELTA = 0.3
-MIN_POST_S = 3.0
+CHECK_S = 30.0          # 멈춘 뒤 확인 시간(ref_check_s)
+DRIFT_FACTOR = 1.5      # 기준 drift × 1.5 (ref_drift_factor)
+DRIFT_MIN_V = 0.02      # 최소 허용 (ref_drift_min_v)
+MIN_STIR_S = 30.0       # 최소 교반 시간 바닥(ref_min_stir_floor_s)
+POST_SLACK_S = 2.0      # 확인 시간이 이만큼 모자라도 씀(기록 주기 오차)
 
 
 # --------------------------------------------------------------------------- #
@@ -59,24 +57,37 @@ def _slope(points: Sequence[Tuple[float, float]]) -> float:
     return 0.0 if den <= 0 else sum((p[0] - mt) * (p[1] - mv) for p in points) / den
 
 
-def features(on_s: float, turb: Sequence[Tuple[float, float]], power: Sequence[float],
-             temp_c: Optional[float], water_l: Optional[float], solute_g: Optional[float],
-             base_turb: Optional[float], stop_index: int = 0) -> Optional[List[float]]:
-    """turb = 최근 10초 [(시각, V)], power = 최근 10초 W 값들. 탁도 표본 3개 미만이면 None."""
+def reach_rate(now_v: float, clear_v: Optional[float], ref_v: Optional[float]) -> Optional[float]:
+    """도달률 % = (맹물 − 현재) ÷ (맹물 − 기준) × 100. 계산 못 하면 None."""
+    if clear_v is None or ref_v is None or abs(clear_v - ref_v) < 1e-6:
+        return None
+    return (clear_v - now_v) / (clear_v - ref_v) * 100.0
+
+
+def features(turb: Sequence[Tuple[float, float]], temp_c: Optional[float], solute_g: Optional[float],
+             clear_v: Optional[float], ref_v: Optional[float], stir_s: float,
+             min_stir_s: float) -> Optional[List[float]]:
+    """turb = 최근 10초 [(시각, V)]. 탁도 3개 미만이거나 도달률을 못 구하면 None.
+    stir_s = 가루 넣은 뒤 모터가 돈 시간, min_stir_s = 온도 보정 최소 교반 시간."""
     if len(turb) < 3:
         return None
     vals = [v for _, v in turb]
-    mean = sum(vals) / len(vals)
-    on = [w for w in power if w is not None and w > POWER_FLOOR_W]
-    p_mean = sum(on) / len(on) if len(on) >= 3 else 0.0
-    p_var = (max(on) - min(on)) / max(p_mean, POWER_FLOOR_W) if len(on) >= 3 else 0.0
+    tail = vals[-3:]
+    rate = reach_rate(sum(tail) / len(tail), clear_v, ref_v)
+    if rate is None:
+        return None
     return [
-        float(on_s), mean, max(vals) - min(vals), _slope(turb),
-        0.0 if base_turb is None else mean - base_turb,
-        p_mean, p_var, 1.0 if len(on) >= 3 else 0.0,
+        rate, max(vals) - min(vals), _slope(turb),
         DEFAULT_TEMP_C if temp_c is None else float(temp_c),
-        float(water_l or 0.0), float(solute_g or 0.0), float(stop_index),
+        float(stir_s) / max(float(min_stir_s), 1.0), float(solute_g or 0.0),
     ]
+
+
+def drift_allow(ref_drift_v: Optional[float], factor: float = DRIFT_FACTOR, min_v: float = DRIFT_MIN_V) -> float:
+    """멈춘 뒤 30초 허용 변화 = max(기준 drift × 1.5, 0.02 V). RULE 의 정지 후 확인과 같음."""
+    if ref_drift_v is None:
+        return float(min_v)
+    return max(float(ref_drift_v) * float(factor), float(min_v))
 
 
 # --------------------------------------------------------------------------- #
@@ -122,43 +133,86 @@ def _to_on(t: float, offs: List[Tuple[float, float]]) -> Optional[float]:
     return t - off
 
 
-def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, recheck_s: float = RECHECK_S,
-                  delta: float = RECHECK_DELTA) -> List[Dict[str, Any]]:
-    """실험 하나 → 멈춘 순간마다 {features, label, at_s, drift}."""
+def _amount(v: Any) -> Optional[float]:
+    try:
+        return round(float(v), 3)
+    except (TypeError, ValueError):
+        return None
+
+
+def _find_ref(refs: Any, water_l: Any, solute_g: Any) -> Optional[Dict[str, Any]]:
+    w, g = _amount(water_l), _amount(solute_g)
+    for r in refs or []:
+        if isinstance(r, dict) and _amount(r.get("water_l")) == w and _amount(r.get("solute_g")) == g:
+            return r
+    return None
+
+
+def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs: Any = None,
+                  clear_water_v: Optional[float] = None, check_s: float = CHECK_S,
+                  factor: float = DRIFT_FACTOR, min_v: float = DRIFT_MIN_V,
+                  min_stir_s: float = MIN_STIR_S) -> List[Dict[str, Any]]:
+    """실험 하나 → 멈춘 순간마다 {features, label, at_s, drift}. 기준값·맹물 값이 없으면 []."""
+    ref = summary.get("reference") if isinstance(summary.get("reference"), dict) else None
+    saved = _find_ref(refs, summary.get("water_l"), summary.get("solute_g"))
+    if ref is None or ref.get("turb_v") is None:
+        ref = saved
+    elif ref.get("drift_v") is None and saved:
+        ref = dict(ref, drift_v=saved.get("drift_v"))
+    if not ref or ref.get("turb_v") is None:
+        return []
     con = _ro(db_path)
     try:
         rows = con.execute("SELECT channel, elapsed_s, value FROM readings WHERE batch_id = ? AND status = 'OK' "
-                           "AND value IS NOT NULL AND channel IN ('turbidity_top','turbidity_bottom','power_w','temp_c') "
+                           "AND value IS NOT NULL AND channel IN ('turbidity_top','turbidity_bottom','temp_c') "
                            "ORDER BY elapsed_s, id", (batch_id,)).fetchall()
         last_t = max([float(r[1] or 0) for r in rows] or [0.0])
         offs = _off_intervals(con, batch_id, last_t)
+        powder = con.execute("SELECT elapsed_s, detail_json FROM events WHERE batch_id = ? AND "
+                             "event_type = 'powder_added' ORDER BY id LIMIT 1", (batch_id,)).fetchone()
     finally:
         con.close()
+    clear_v = summary.get("clear_v")
+    powder_at = 0.0
+    if powder:
+        powder_at = float(powder[0] or 0)
+        try:
+            clear_v = (json.loads(powder[1] or "{}") or {}).get("clear_v") or clear_v
+        except ValueError:
+            pass
+    if clear_v is None:
+        clear_v = clear_water_v
+    if clear_v is None:
+        return []
+    powder_on = _to_on(powder_at, offs) or 0.0
+    fusion = summary.get("fusion") if isinstance(summary.get("fusion"), dict) else {}
+    min_on = max(float(fusion.get("effective_min_stir_s") or 0.0), float(min_stir_s))
+    allow = drift_allow(ref.get("drift_v"), factor, min_v)
     turb_ch = "turbidity_top" if any(r[0] == "turbidity_top" for r in rows) else "turbidity_bottom"
     turb = [(float(t or 0), float(v)) for ch, t, v in rows if ch == turb_ch]
-    power = [(float(t or 0), float(v)) for ch, t, v in rows if ch == "power_w"]
     temp = [(float(t or 0), float(v)) for ch, t, v in rows if ch == "temp_c"]
-    base = [v for t, v in turb if t <= BASE_S]
-    base_turb = sum(base) / len(base) if base else None
     out = []
-    for index, (a, b) in enumerate(offs):
-        end = min(b, a + recheck_s)
+    for a, b in offs:
+        if powder and a <= powder_at:
+            continue
+        end = min(b, a + check_s)
         post = [v for t, v in turb if a < t <= end]
         before = [v for t, v in turb if a - 3.0 < t <= a]
-        if end - a < MIN_POST_S or len(post) < 3 or not before:
+        if end - a < check_s - POST_SLACK_S or len(post) < 5 or not before:
             continue
-        ref = sum(before) / len(before)
-        drift = max(abs(v - ref) for v in post)
+        base = sum(before) / len(before)
+        drift = max(abs(v - base) for v in post)
         on_a = _to_on(a, offs)
         win = [(t, v) for t, v in turb if a - WINDOW_S < t <= a]
-        pw = [v for t, v in power if a - WINDOW_S < t <= a]
         temps = [v for t, v in temp if t <= a]
-        f = features(a if on_a is None else on_a, win, pw, temps[-1] if temps else None,
-                     summary.get("water_l"), summary.get("solute_g"), base_turb, stop_index=index)
+        stir_s = max(0.0, (a if on_a is None else on_a) - powder_on)
+        f = features(win, temps[-1] if temps else None, summary.get("solute_g"), float(clear_v),
+                     float(ref["turb_v"]), stir_s, min_on)
         if f is None:
             continue
         out.append({"batch_id": batch_id, "at_s": round(a, 1), "features": f, "drift": round(drift, 4),
-                    "label": 1 if drift <= delta else 0, "mode": summary.get("control_mode")})
+                    "allow": round(allow, 4), "label": 1 if drift <= allow else 0,
+                    "mode": summary.get("control_mode")})
     return out
 
 
@@ -260,8 +314,8 @@ def predict(model: Dict[str, Any], f: Sequence[float]) -> float:
 # --------------------------------------------------------------------------- #
 def train(db_path: str, model_path: str, *, threshold: float = 0.6, consecutive: int = 2,
           min_samples: int = MIN_SAMPLES, folds: int = 5, epochs: int = 400,
-          recheck_s: float = RECHECK_S, delta: float = RECHECK_DELTA, clock: Any = time.time) -> Dict[str, Any]:
-    samples = collect(db_path, recheck_s=recheck_s, delta=delta)
+          clock: Any = time.time, **kw: Any) -> Dict[str, Any]:
+    samples = collect(db_path, **kw)
     runs = sorted({x["batch_id"] for x in samples})
     holds = sum(x["label"] for x in samples)
     if len(samples) < min_samples:
@@ -270,8 +324,8 @@ def train(db_path: str, model_path: str, *, threshold: float = 0.6, consecutive:
                 "message": "데이터 부족: 멈춤 샘플 {}/{}개 (실험 {}회)".format(len(samples), min_samples, len(runs))}
     if holds == 0 or holds == len(samples):
         return {"ok": False, "reason": "one_class", "samples": len(samples), "runs": len(runs),
-                "message": "멈춘 뒤 결과가 전부 '{}' 입니다. 일찍 멈춘(가라앉은) 경우와 다 섞인 경우가 둘 다 있어야 배울 수 있어요."
-                .format("유지" if holds else "변함")}
+                "message": "멈춘 뒤 30초 확인 결과가 전부 '{}' 입니다. 일찍 멈춘(불합격) 경우와 충분히 섞인(합격) 경우가 둘 다 있어야 배울 수 있어요."
+                .format("합격" if holds else "불합격")}
     k = max(2, min(folds, len(runs)))
     correct = total = 0
     for fold in range(k):
@@ -288,7 +342,7 @@ def train(db_path: str, model_path: str, *, threshold: float = 0.6, consecutive:
     info = {
         "version": MODEL_VERSION, "features": list(FEATURES), "threshold": threshold, "consecutive": consecutive,
         "samples": len(samples), "runs": len(runs), "holds": holds, "drifts": len(samples) - holds,
-        "recheck_s": recheck_s, "delta": delta, "cv_folds": k,
+        "check_s": float(kw.get("check_s", CHECK_S)), "cv_folds": k,
         "cv_accuracy": round(100.0 * correct / total, 1) if total else None, "cv_tested": total,
         "baseline_accuracy": round(100.0 * max(holds, len(samples) - holds) / len(samples), 1),
         "trained_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock())),
@@ -324,7 +378,7 @@ def public_info(model: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if not model:
         return None
     keys = ("samples", "runs", "holds", "drifts", "cv_folds", "cv_accuracy", "cv_tested", "baseline_accuracy",
-            "recheck_s", "delta", "threshold", "consecutive", "engine", "trained_at")
+            "check_s", "threshold", "consecutive", "engine", "trained_at")
     out = {k: model.get(k) for k in keys}
     out["weights"] = {name: round(w, 3) for name, w in zip(FEATURES, model.get("weights") or [])}
     return out

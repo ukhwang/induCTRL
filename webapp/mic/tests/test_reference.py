@@ -1,0 +1,201 @@
+"""기준값: 실험 3개 평균 · 저장/삭제 · 도달률 판정(가루 넣음) · 멈춘 뒤 30초 확인 · 실패 · 합격 수."""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+STIRCTL = HERE.parent.parent / "inductrl_stirctl"
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(STIRCTL))
+
+import results  # noqa: E402
+from agent import Agent  # noqa: E402
+from autoctl import AutoControl, control_settings, find_reference  # noqa: E402
+from inductrl import db as stir_db  # noqa: E402
+from tests.test_agent import FakeQueue, FakeRunner  # noqa: E402
+from tests.test_autoctl import Clock, FakeDb, Pwm  # noqa: E402
+
+
+def add_ref_run(con, bid, mixed_v, end=60, post=30, drift=0.05, solute=100.0):
+    con.execute("INSERT INTO batches (batch_id, material, mode, start_trigger, created_at_utc, finished_at_utc, "
+                "config_json, config_hash, final_status) VALUES (?,?,?,?,?,?,?,?,?)",
+                (bid, "caco3_top", "observe", "launch", "t", "t", "{}", "h", "X"))
+    for t in range(0, end + post + 1):
+        v = mixed_v if t <= end else mixed_v + drift * min(1.0, (t - end) / 10.0)
+        con.execute("INSERT INTO readings (batch_id, seq, channel, collected_at_utc, monotonic_s, elapsed_s, raw_json, "
+                    "value, unit, status) VALUES (?,?,?,?,?,?,?,?,?,'OK')", (bid, t, "turbidity_top", "t", t, t, "null", v, "V"))
+    s = {"control_mode": "fixed", "water_l": 1.0, "solute_g": solute, "ended_at_s": end, "on_s": end,
+         "stop_reason": "manual_or_exit", "quality": "ok"}
+    con.execute("INSERT INTO events (batch_id, event_type, at_utc, elapsed_s, detail_json) VALUES (?,?,?,?,?)",
+                (bid, "run_summary", "t", end + post, json.dumps(s)))
+
+
+def make(runs):
+    path = os.path.join(tempfile.mkdtemp(), "d.sqlite3")
+    con = stir_db.connect(path)
+    for args in runs:
+        add_ref_run(con, *args)
+    con.commit()
+    con.close()
+    return path
+
+
+class ReferenceFromRunsTests(unittest.TestCase):
+    def test_average_of_three_runs_with_post_stop_drift(self):
+        path = make([("a", 2.40), ("b", 2.42), ("c", 2.44)])
+        ok, msg, ref = results.reference_from_runs(path, ["a", "b", "c"])
+        self.assertTrue(ok, msg)
+        self.assertAlmostEqual(ref["turb_v"], 2.42, places=3)
+        self.assertAlmostEqual(ref["drift_v"], 0.05, places=3)
+        self.assertEqual((ref["n"], ref["water_l"], ref["solute_g"]), (3, 1.0, 100.0))
+
+    def test_mixed_amounts_and_clear_water_rejected(self):
+        path = make([("a", 2.4), ("b", 2.4, 60, 30, 0.05, 50.0), ("w", 4.1, 60, 30, 0.0, 0.0)])
+        self.assertFalse(results.reference_from_runs(path, ["a", "b"])[0])
+        self.assertFalse(results.reference_from_runs(path, ["w"])[0])
+        self.assertFalse(results.reference_from_runs(path, [])[0])
+
+    def test_save_replace_and_delete_in_config(self):
+        cfg = os.path.join(tempfile.mkdtemp(), "c.json")
+        with open(cfg, "w") as fh:
+            json.dump({"control": {"max_restirs": 2}}, fh)
+        results.save_reference(cfg, {"water_l": 1.0, "solute_g": 100.0, "turb_v": 2.4, "n": 3})
+        results.save_reference(cfg, {"water_l": 1.0, "solute_g": 100.0, "turb_v": 2.5, "n": 4})   # 같은 양 → 바꿈
+        refs = results.current_settings(cfg)["references"]
+        self.assertEqual([r["turb_v"] for r in refs], [2.5])
+        self.assertEqual(find_reference(refs, 1, 100)["turb_v"], 2.5)
+        self.assertIsNone(find_reference(refs, 1, 50))
+        self.assertTrue(results.delete_reference(cfg, "1.0", "100.0")[0])
+        self.assertEqual(results.current_settings(cfg)["references"], [])
+
+    def test_reference_page_lists_runs(self):
+        path = make([("a", 2.4)])
+        page = results.render_reference_page(results.list_runs(path), {"references": []})
+        self.assertIn("data-id='a'", page)
+        self.assertIn("기준값 만들기", page)
+
+
+class RefDb(FakeDb):
+    def __init__(self, clock):
+        super().__init__()
+        self.clock = clock
+        self.turb = lambda t: 4.1
+        self.off = False
+        self.drift = 0.0
+
+    def window_values(self, batch_id, channel, seconds, now=None):
+        t = self.clock.t
+        return [(t - k, self.turb(t - k)) for k in range(int(seconds) - 1, -1, -1)]
+
+    def latest_value(self, batch_id, channel, n=3):
+        return self.turb(self.clock.t) + (self.drift if self.off else 0.0)
+
+
+def build(mode="rule", refs=None, **control):
+    clock = Clock()
+    db = RefDb(clock)
+    pwm = Pwm()
+    cfg = {"max_run_seconds": 600, "after_stop_record_s": 0, "stale_decision_s": 1000, "max_restirs": 2,
+           "references": refs if refs is not None else
+           [{"water_l": 1.0, "solute_g": 100.0, "turb_v": 2.4, "drift_v": 0.05, "n": 3}]}
+    cfg.update(control)
+    ctl = AutoControl(pwm=pwm, db=db, settings=control_settings({"control": cfg}), clock=clock, log=lambda _m: None)
+    queue = FakeQueue([{"id": 1, "action": "START", "payload": {
+        "material": "caco3_top", "control_mode": mode, "target_rpm_pct": 60, "water_l": 1.0, "solute_g": 100}}])
+    agent = Agent(queue=queue, runner=FakeRunner(), pwm=pwm, mode="observe", db_path=None, clock=clock,
+                  sleep=lambda _s: None, log=lambda _m: None, control=ctl)
+    agent.start()
+    pwm.stops = 0
+    agent.tick()
+    return agent, clock, db, pwm, ctl, queue
+
+
+def step(agent, clock, db, seconds, hook=None):
+    end = clock.t + seconds
+    while clock.t < end:
+        clock.t += 1.0
+        db.seq += 1
+        if hook:
+            hook()
+        agent.tick()
+
+
+def ev(db, kind):
+    return [d for k, d in db.events if k == kind]
+
+
+class ReferenceStopTests(unittest.TestCase):
+    def test_reach_rate_stop_after_powder(self):
+        agent, clock, db, pwm, ctl, queue = build()
+        self.assertEqual(len(ev(db, "reference_used")), 1)
+        step(agent, clock, db, 15)                                  # 맹물 4.1 V
+        queue.commands.append({"id": 2, "action": "POWDER", "payload": {}})
+        step(agent, clock, db, 1)
+        powder = ev(db, "powder_added")[0]
+        self.assertAlmostEqual(powder["clear_v"], 4.1, places=3)
+        t0 = clock.t
+        db.turb = lambda t: 2.4 if t > t0 + 5 else 3.5              # 5초 뒤 기준값 도달·안정
+        step(agent, clock, db, 34)
+        self.assertEqual(pwm.stops, 0)                              # 최소 30초 전엔 안 멈춤
+        step(agent, clock, db, 8)
+        self.assertEqual(pwm.stops, 1)
+        stop = [d for d in ev(db, "stop_requested") if d.get("by") == "reference"][0]
+        self.assertAlmostEqual(stop["reach_rate"], 100.0, delta=0.5)
+        self.assertGreaterEqual(stop["on_s"], 30)
+
+    def test_not_reached_keeps_stirring_even_if_calm(self):
+        agent, clock, db, pwm, ctl, queue = build(clear_water_v=4.1)
+        db.turb = lambda t: 4.1                                     # 잔잔하지만 맹물 그대로(도달률 0%)
+        step(agent, clock, db, 120)
+        self.assertEqual(pwm.stops, 0)
+        self.assertAlmostEqual(ctl.ref_detail["reach_rate"], 0.0, delta=0.5)
+
+    def test_post_stop_drift_restirs_then_fails_rule(self):
+        agent, clock, db, pwm, ctl, queue = build(clear_water_v=4.1)
+        db.turb = lambda t: 2.4
+        db.drift = 0.3                                              # 기준 0.05 × 1.5 보다 훨씬 빨리 변함
+
+        def hook():
+            db.off = ctl.stop_sent and ctl.phase == "verify"
+        step(agent, clock, db, 300, hook)
+        self.assertEqual(len(ev(db, "restir_started")), 2)          # RULE·AI 같은 max_restirs
+        s = ev(db, "run_summary")[-1]
+        self.assertEqual(s["stop_reason"], "restir_limit")
+        self.assertEqual(s["quality"], "fail")
+
+    def test_post_stop_similar_drift_passes(self):
+        agent, clock, db, pwm, ctl, queue = build(clear_water_v=4.1)
+        db.turb = lambda t: 2.4
+        db.drift = 0.06                                             # 기준 0.05 와 비슷(≤ 0.075)
+
+        def hook():
+            db.off = ctl.stop_sent and ctl.phase == "verify"
+        step(agent, clock, db, 120, hook)
+        s = ev(db, "run_summary")[-1]
+        self.assertEqual((s["stop_reason"], s["quality"], s["restirs"]), ("mix_complete", "ok", 0))
+        self.assertEqual(ev(db, "recheck_started")[0]["seconds"], 30.0)
+
+    def test_without_reference_logs_missing(self):
+        agent, clock, db, pwm, ctl, queue = build(refs=[])
+        self.assertEqual(len(ev(db, "reference_missing")), 1)
+        self.assertIsNone(ctl.ref)
+
+
+class PassCountTests(unittest.TestCase):
+    def test_compare_shows_n_of_m(self):
+        def r(rid, mode, q):
+            return {"id": rid, "material": "caco3_top", "control_mode": mode, "has_summary": True, "on_s": 30,
+                    "energy_wh": 0.05, "stop_reason": "mix_complete", "water_l": 1.0, "solute_g": 100,
+                    "wh_per_100g": 0.05, "label": "", "created_at": "", "finished": True, "final_status": "X",
+                    "decided_at_s": None, "quality": q}
+        runs = [r("a", "rule", "ok"), r("b", "rule", "fail"), r("c", "rule", "ok"), r("f", "fixed", "ok")]
+        item = results.compare(runs)[0]
+        self.assertEqual(item["pass"]["rule"], {"ok": 2, "total": 3})
+        self.assertIn("3회 중 2회", results.render_page(runs, {}))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -83,7 +83,7 @@ def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(data, dict):
         return None
     action = str(data.get("action") or "").strip().upper()
-    if action in ("STOP", "PAUSE", "RESUME"):
+    if action in ("STOP", "PAUSE", "RESUME", "POWDER"):
         return {"action": action, "payload": {}}
     if action != "START":
         return None
@@ -149,6 +149,7 @@ class LocalQueue:
                 "last_seen_at": now_iso(),
                 "detail": fields.get("detail") or {},
                 "pause": (fields.get("detail") or {}).get("pause"),
+                "powder": (fields.get("detail") or {}).get("powder"),
             }
 
     def cancel_pending_starts(self, reason: str) -> int:
@@ -210,6 +211,12 @@ class LocalQueue:
         if self.pin and str(pin if pin is not None else (data or {}).get("pin", "")) != self.pin:
             return 401, {"ok": False, "error": "pin", "message": "운영 PIN 이 필요합니다."}
         with self._lock:
+            if command["action"] == "POWDER":
+                running = next((c for c in self.commands
+                                if c["action"] == "START" and c["status"] == "RUNNING"), None)
+                if running is None:
+                    return 409, {"ok": False, "error": "no_run",
+                                 "message": "진행 중인 실험이 없습니다. 먼저 START 로 맹물을 돌려 주세요."}
             if command["action"] in ("PAUSE", "RESUME"):
                 running = next((c for c in self.commands
                                 if c["action"] == "START" and c["status"] == "RUNNING"), None)
@@ -239,7 +246,8 @@ class LocalQueue:
                      "command": {"id": row["id"], "action": row["action"], "status": "PENDING",
                                  "created_at": row["created_at"]},
                      "message": {"START": "시작 명령을 보냈습니다.", "PAUSE": "일시정지했습니다. START 로 다시 돌릴 수 있어요.",
-                                 "RESUME": "다시 시작합니다."}.get(command["action"], "정지 명령을 보냈습니다.")}
+                                 "RESUME": "다시 시작합니다.",
+                                 "POWDER": "가루 넣음을 기록했습니다. 지금부터 판정을 시작해요."}.get(command["action"], "정지 명령을 보냈습니다.")}
 
 
 # --------------------------------------------------------------------------- #
@@ -260,7 +268,8 @@ LABELS = {
     "no_material": "섞을 재료 없음(맑은 물)", "recheck_started": "멈추고 확인 중", "restir_started": "덜 섞임 → 다시 교반", "recheck_ok": "확인 끝: 다 섞임 유지",
     "fusion_hold": "퓨전 보류", "fusion_ready": "퓨전 조건 충족", "fusion_timeout": "퓨전 우회 정지",
     "turbidity_saturated": "탁도 포화(전력으로 확인)", "paused": "일시정지", "resumed": "다시 시작",
-    "ml_stop": "AI 판단: 멈춰도 유지", "restir_limit": "재교반 최대 도달", "ml_missing": "AI 모델 없음(RULE 방식)",
+    "powder_added": "가루 넣음", "reference_used": "기준값 판정", "reference_missing": "기준값 없음(예전 판정)",
+    "ml_stop": "AI 판단: 멈춰도 합격 예상", "restir_limit": "재교반 최대 도달", "ml_missing": "AI 못 씀(RULE 방식)",
 }
 BATCH_COLUMNS = "batch_id, material, mode, scenario, created_at_utc, finished_at_utc, final_status"
 
@@ -275,6 +284,20 @@ def _iso(text: Any) -> Optional[str]:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _detail_of(events: Any, code: str) -> Optional[Dict[str, Any]]:
+    """그 이벤트의 마지막 detail(JSON) — 화면 계산용(기준값·가루 넣은 시각)."""
+    for e in reversed(list(events)):
+        if e["event_type"] == code:
+            try:
+                d = json.loads(e["detail_json"] or "{}")
+            except ValueError:
+                return None
+            if isinstance(d, dict):
+                d["elapsed_s"] = e["elapsed_s"]
+                return d
+    return None
 
 
 def _event_detail(event_type: str, detail_json: Optional[str]) -> str:
@@ -371,6 +394,8 @@ class LocalStore:
                         "detail": _event_detail(e["event_type"], e["detail_json"])} for e in events],
             "entries": [dict(e, source="MIC") for e in entries],
             "summary": _summary_of(events),
+            "reference": _detail_of(events, "reference_used"),
+            "powder": _detail_of(events, "powder_added"),
         })
         return run
 
@@ -438,7 +463,7 @@ class NoMotor:
 # HTTP
 # --------------------------------------------------------------------------- #
 NAV_OLD = '<a href="#compare" data-page="compare">결과 비교</a>'
-NAV_NEW = '<a href="/results">실험 기록</a>'   # 잘 안 쓰던 '결과 비교' 자리를 실험 기록으로
+NAV_NEW = '<a href="/results">실험 기록</a> <a href="/reference">기준값</a>'   # 잘 안 쓰던 '결과 비교' 자리를 실험 기록·기준값으로
 
 
 class ResultsContext:
@@ -455,15 +480,25 @@ class ResultsContext:
         self.ml_training = False
         self.ml_last = None  # type: Optional[Dict[str, Any]]
 
-    def _recheck(self) -> Dict[str, float]:
+    def _recheck(self) -> Dict[str, Any]:
+        """AI 학습 라벨 = RULE 의 정지 후 확인과 같은 기준(기준값 drift × 배수, 30초)."""
         s = self.settings()
         try:
             with open(self.config_path, encoding="utf-8") as fh:
-                ai_s = (json.load(fh).get("control") or {}).get("ai_recheck_seconds")
+                control = json.load(fh).get("control") or {}
         except (OSError, ValueError, AttributeError):
-            ai_s = None
-        return {"recheck_s": float(ai_s or mlstop.RECHECK_S),
-                "delta": float(s.get("recheck_delta") or mlstop.RECHECK_DELTA)}
+            control = {}
+
+        def num(key: str, default: float) -> float:
+            v = control.get(key, s.get(key))
+            return float(v) if isinstance(v, (int, float)) else float(default)
+        cw = control.get("clear_water_v", s.get("clear_water_v"))
+        return {"refs": control.get("references") or [],
+                "clear_water_v": float(cw) if isinstance(cw, (int, float)) else None,
+                "check_s": num("ref_check_s", mlstop.CHECK_S),
+                "factor": num("ref_drift_factor", mlstop.DRIFT_FACTOR),
+                "min_v": num("ref_drift_min_v", mlstop.DRIFT_MIN_V),
+                "min_stir_s": num("ref_min_stir_floor_s", mlstop.MIN_STIR_S)}
 
     def ml_status(self) -> Dict[str, Any]:
         try:
@@ -579,6 +614,11 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
                 safe = "".join(ch for ch in bid if ch.isalnum() or ch in "-_")[:80] or "batch"
                 self._send(200, text.encode("utf-8"), "text/csv; charset=utf-8",
                            {"Content-Disposition": 'attachment; filename="{}.csv"'.format(safe)})
+            elif route == "/reference" and ctx is not None:
+                q = parse_qs(url.query)
+                page = results.render_reference_page(results.list_runs(ctx.db_path), ctx.settings(),
+                                                     (q.get("msg") or [""])[0][:300], (q.get("ok") or ["1"])[0] == "1")
+                self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
             elif route == "/api/ml" and ctx is not None:
                 self._json(200, ctx.ml_status())
             elif route == "/api/sim/status":
@@ -635,6 +675,37 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
                     self._json(200 if ok else 400, {"ok": ok, "message": message, "settings": ctx.settings()})
                 else:
                     self._results_page(message, ok)
+            elif route in ("/api/reference/preview", "/api/reference/save") and ctx is not None:
+                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if 0 < length <= 65536 else None
+                except ValueError:
+                    body = None
+                ids = body.get("ids") if isinstance(body, dict) else None
+                if not isinstance(ids, list):
+                    self._json(400, {"ok": False, "message": "실험 목록이 필요합니다."})
+                    return
+                ok, message, ref = results.reference_from_runs(ctx.db_path, [str(i) for i in ids])
+                if route.endswith("save") and ok:
+                    if ref["n"] < 3:
+                        ok, message = False, "기준값은 실험 3개 이상으로 만들어 주세요."
+                    else:
+                        try:
+                            results.save_reference(ctx.config_path, ref)
+                            message = "저장했습니다: " + message
+                            LOGGER.info("기준값 저장: %s", message)
+                        except (OSError, ValueError) as error:
+                            ok, message = False, "저장 실패: {}".format(error)
+                self._json(200 if ok else 400, {"ok": ok, "message": message, "ref": ref})
+            elif route == "/api/reference/delete" and ctx is not None:
+                length = int(self.headers.get("Content-Length") or 0)
+                form = {k: v[0] for k, v in parse_qs(self.rfile.read(min(length, 4096)).decode("utf-8", "replace")).items()}
+                try:
+                    ok, message = results.delete_reference(ctx.config_path, form.get("water_l"), form.get("solute_g"))
+                except (OSError, ValueError) as error:
+                    ok, message = False, "지우기 실패: {}".format(error)
+                page = results.render_reference_page(results.list_runs(ctx.db_path), ctx.settings(), message, ok)
+                self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
             elif route == "/api/batch/delete-selected" and ctx is not None:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length <= 0 or length > 262144:

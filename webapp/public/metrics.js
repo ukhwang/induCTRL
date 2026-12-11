@@ -146,14 +146,43 @@ const lastBefore = (points, t) => {
 /** 모터가 켜져 있던 시간 축으로 옮김: 멈춘 구간을 건너뛰어, 다시 켠 직후에도 '최근 10초 돌던 동안' 을 봄. */
 const toOnAxis = (points, offs) => (offs?.length ? points.map(([t, v]) => [onTimeAt(t, offs), v]) : points);
 
+/** 도달률 % = (맹물 V − 지금 V) ÷ (맹물 V − 기준 V) × 100. 계산할 수 없으면 null. */
+export function reachRate(nowV, clearV, refV) {
+  if (!finite(nowV) || !finite(clearV) || !finite(refV) || Math.abs(clearV - refV) < 1e-6) return null;
+  return ((clearV - nowV) / (clearV - refV)) * 100;
+}
+
 function rawAt(series, t, o, offs) {
   const tOn = onTimeAt(t, offs);
-  const turb = turbidityStability(toOnAxis(onlySteady(series.turb, offs, o.turbSettleS), offs), tOn, o);
+  const turbPts = toOnAxis(onlySteady(series.turb, offs, o.turbSettleS), offs);
+  const turb = turbidityStability(turbPts, tOn, o);
   const power = powerStability(toOnAxis(onlySteady(series.power, offs, o.powerSettleS), offs), tOn, o);
-  const time = minStirProgress(tOn, lastBefore(series.temp, t), o);
+  // 최소 교반 시간은 [가루 넣음] 뒤부터(없으면 처음부터). 기준값 판정은 최소 30초.
+  const fromS = finite(o.powderS) ? onTimeAt(o.powderS, offs) : 0;
+  const ref = o.reference;
+  const timeOpts = ref ? { ...o, minStirS: Math.max(o.minStirS, o.refMinStirFloorS ?? 30) } : o;
+  const time = minStirProgress(Math.max(0, tOn - fromS), lastBefore(series.temp, t), timeOpts);
+  if (ref && finite(ref.turb_v)) {
+    // 기준값 판정과 같은 계산: 최근 3초 평균으로 도달률, 최근 refSteadyS 초 (최대−최소) ≤ 허용폭이면 안정
+    const now3 = windowOf(turbPts, tOn, 3).map(([, v]) => v);
+    const nowV = now3.length ? now3.reduce((a, b) => a + b, 0) / now3.length : null;
+    const steadyWin = windowOf(turbPts, tOn, o.refSteadyS ?? 10).map(([, v]) => v);
+    const spread = steadyWin.length >= 5 ? Math.max(...steadyWin) - Math.min(...steadyWin) : null;
+    const rate = reachRate(nowV, ref.clear_v, ref.turb_v);
+    const tol = o.refReachPct ?? 5;
+    const reached = rate !== null ? Math.abs(rate - 100) <= tol
+      : finite(nowV) ? (Math.abs(nowV - ref.turb_v) / ref.turb_v) * 100 <= tol : false;
+    const stable = spread !== null && spread <= o.turbAllowV;
+    return {
+      value: rate === null ? null : Math.round(rate * 10) / 10,
+      mode: 'reference', reach: { rate, reached, nowV }, stable: { spread, ok: stable },
+      done: reached && stable && time.score >= 1, turb, power, time,
+    };
+  }
+  // 기준값이 없을 때: 탁도 안정만(전력은 점수에서 뺌), 최소 교반 시간은 상한
   return {
-    value: mixingIndex({ turb: turb.score, power: power.score, time: time.score }, o.weights ?? MI_DEFAULTS.weights),
-    turb, power, time,
+    value: mixingIndex({ turb: turb.score, power: null, time: time.score }, o.weights ?? MI_DEFAULTS.weights),
+    mode: 'stability', turb, power, time,
   };
 }
 

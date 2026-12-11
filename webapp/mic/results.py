@@ -13,6 +13,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -60,6 +61,12 @@ SETTINGS_FIELDS = (
     ("temp_min_stir_per_c", ("control", "temp_min_stir_per_c"), "퓨전: 25°C 아래 1°C당 추가 교반 (초)", 0.0, 20.0),
     ("temp_min_stir_max_extra_s", ("control", "temp_min_stir_max_extra_s"), "퓨전: 온도 추가 교반 최대 (초)", 0.0, 300.0),
     ("fusion_max_hold_seconds", ("control", "fusion_max_hold_seconds"), "퓨전: 판정 뒤 최대 보류 (안전판, 초)", 5.0, 600.0),
+    # 기준값 판정 (기준값이 저장된 물·가루 양일 때 RULE 이 씀)
+    ("ref_reach_pct", ("control", "ref_reach_pct"), "기준값: 도달 허용 (±%)", 0.5, 50.0),
+    ("ref_steady_s", ("control", "ref_steady_s"), "기준값: 안정을 보는 시간 (초)", 5.0, 120.0),
+    ("ref_hold_s", ("control", "ref_hold_s"), "기준값: 조건 유지 시간 (초)", 0.0, 120.0),
+    ("ref_check_s", ("control", "ref_check_s"), "기준값: 정지 후 확인 시간 (초)", 5.0, 120.0),
+    ("ref_drift_factor", ("control", "ref_drift_factor"), "기준값: 기준 실험보다 몇 배 빨리 변하면 다시 교반", 1.0, 10.0),
 )
 
 # 비우면 '안 씀'(null)으로 저장되는 칸
@@ -244,7 +251,12 @@ def compare(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "amount_mismatch": any(v is False for v in match.values()),
                 "amount_unknown": any(v is None and pick[m] is not None and base is not None
                                       for m, v in match.items()),
-                "wh_per_100g": {m: (pick[m] or {}).get("wh_per_100g") for m in ("fixed", "rule", "ai")}}
+                "wh_per_100g": {m: (pick[m] or {}).get("wh_per_100g") for m in ("fixed", "rule", "ai")},
+                "pass": {}}
+        for m in ("fixed", "rule", "ai"):           # 실패도 빼지 않고 'N회 중 M회 합격'
+            same = [r for r in mine if r["control_mode"] == m and r.get("quality") in ("ok", "fail")
+                    and (want is None or _amount(r) == want)]
+            item["pass"][m] = {"ok": sum(1 for r in same if r["quality"] == "ok"), "total": len(same)}
         for m in ("rule", "ai"):
             r = pick[m]
             if base and r and r.get("quality") == "fail":
@@ -275,7 +287,7 @@ EVENT_TEXT = {"batch_started": "교반 시작", "candidate": "다 섞임 판정"
               "run_finished": "기록 끝", "fusion_hold": "퓨전 보류", "fusion_ready": "퓨전 조건 충족",
               "fusion_timeout": "퓨전 우회 정지", "turbidity_saturated": "탁도 포화(전력으로 확인)",
               "paused": "일시정지", "resumed": "다시 시작",
-              "ml_stop": "AI 판단: 멈춰도 유지", "restir_limit": "재교반 최대 도달", "ml_missing": "AI 모델 없음(RULE 방식)"}
+              "ml_stop": "AI 판단: 멈춰도 합격 예상", "restir_limit": "재교반 최대 도달", "ml_missing": "AI 못 씀(RULE 방식)"}
 
 
 def _kst(text: Any) -> str:
@@ -436,6 +448,114 @@ def delete_many(db_path: str, ids: List[str]) -> Tuple[bool, str]:
     return gone > 0, "기록 {}개를 지웠습니다.{}".format(gone, "" if not skipped else " ({}개는 못 지움: 교반 중이거나 없음)".format(skipped))
 
 
+# --------------------------------------------------------------------------- #
+# 기준값: '눈으로 봐도 다 섞일 때까지' 돌린 실험들 → 위쪽 탁도 기준값 (물·가루 양마다)
+# 실험 방법: RUNNING 으로 충분히 돌리고 PAUSE → 30초 기다린 뒤 STOP (멈춘 뒤 변화도 같이 잼)
+# --------------------------------------------------------------------------- #
+REF_TAIL_S = 20.0           # 멈추기 직전 이 시간 평균 = 그 실험의 기준값
+REF_POST_S = 30.0           # 멈춘 뒤 이 시간 동안 변한 양
+
+
+def _run_reference(con: sqlite3.Connection, bid: str, summary: Dict[str, Any]) -> Optional[Dict[str, float]]:
+    pts = [(float(x[0] or 0), float(x[1])) for x in con.execute(
+        "SELECT elapsed_s, value FROM readings WHERE batch_id = ? AND channel = 'turbidity_top' AND status = 'OK' "
+        "AND value IS NOT NULL ORDER BY elapsed_s", (bid,))]
+    if not pts:
+        return None
+    end = summary.get("ended_at_s")
+    end = float(end) if isinstance(end, (int, float)) and end > 0 else pts[-1][0]
+    tail = [v for t, v in pts if end - REF_TAIL_S < t <= end]
+    if len(tail) < 5:
+        return None
+    at_stop = [v for t, v in pts if end - 3.0 < t <= end] or tail[-3:]
+    ref_stop = sum(at_stop) / len(at_stop)
+    post = [v for t, v in pts if end < t <= end + REF_POST_S]
+    return {"turb_v": sum(tail) / len(tail),
+            "drift_v": max(abs(v - ref_stop) for v in post) if len(post) >= 5 else None,
+            "post_s": (max(t for t, _ in pts) - end) if post else 0.0}
+
+
+def reference_from_runs(db_path: str, ids: List[str]) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """선택한 실험들(같은 물·가루 양)의 기준값. 3회 이상을 권장."""
+    ids = list(dict.fromkeys(str(i)[:250] for i in ids if i))
+    if not ids:
+        return False, "기준값으로 쓸 실험을 골라 주세요.", None
+    con = _connect(db_path)
+    if con is None:
+        return False, "기록 파일이 없습니다.", None
+    try:
+        found = []
+        amounts = set()
+        for bid in ids:
+            row = con.execute("SELECT detail_json FROM events WHERE batch_id = ? AND event_type = 'run_summary' "
+                              "ORDER BY id DESC LIMIT 1", (bid,)).fetchone()
+            try:
+                s = json.loads(row[0] or "{}") if row else {}
+            except ValueError:
+                s = {}
+            amt = _amount(s)
+            if amt is None or not amt[1]:
+                return False, "물·가루 양이 없거나 가루 0 g 인 실험은 기준값으로 못 씁니다.", None
+            amounts.add(amt)
+            one = _run_reference(con, bid, s)
+            if one is None:
+                return False, "탁도 기록이 너무 짧은 실험이 있습니다(멈추기 전 20초 필요).", None
+            found.append(one)
+    except sqlite3.Error as error:
+        return False, "기록 읽기 실패: {}".format(error), None
+    finally:
+        con.close()
+    if len(amounts) != 1:
+        return False, "물·가루 양이 같은 실험끼리만 골라 주세요.", None
+    water, solute = amounts.pop()
+    drifts = [f["drift_v"] for f in found if f["drift_v"] is not None]
+    vals = [f["turb_v"] for f in found]
+    mean = sum(vals) / len(vals)
+    ref = {"water_l": water, "solute_g": solute, "turb_v": round(mean, 4),
+           "spread_pct": round((max(vals) - min(vals)) / mean * 100.0, 2) if mean else None,
+           "drift_v": round(sum(drifts) / len(drifts), 4) if drifts else None,
+           "n": len(found), "runs": ids, "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M")}
+    note = "" if len(found) >= 3 else " (3회 이상 권장)"
+    if not drifts:
+        note += " · 멈춘 뒤 기록이 없어 정지 후 확인은 기본값(0.3 V) 사용. PAUSE 후 30초 기다린 뒤 STOP 해 주세요"
+    return True, "기준값 {:.3f} V (물 {} L · 가루 {} g, {}회){}".format(mean, water, solute, len(found), note), ref
+
+
+def _load_cfg(config_path: str) -> Dict[str, Any]:
+    with open(config_path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _write_cfg(config_path: str, cfg: Dict[str, Any]) -> None:
+    tmp = config_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(tmp, config_path)
+
+
+def save_reference(config_path: str, ref: Dict[str, Any]) -> None:
+    cfg = _load_cfg(config_path)
+    control = cfg.setdefault("control", {})
+    refs = [r for r in (control.get("references") or []) if isinstance(r, dict)
+            and _amount(r) != _amount(ref)]
+    refs.append(ref)
+    control["references"] = refs
+    _write_cfg(config_path, cfg)
+
+
+def delete_reference(config_path: str, water_l: Any, solute_g: Any) -> Tuple[bool, str]:
+    cfg = _load_cfg(config_path)
+    control = cfg.setdefault("control", {})
+    want = _amount({"water_l": water_l, "solute_g": solute_g})
+    before = control.get("references") or []
+    control["references"] = [r for r in before if not (isinstance(r, dict) and _amount(r) == want)]
+    if len(control["references"]) == len(before):
+        return False, "그 기준값이 없습니다."
+    _write_cfg(config_path, cfg)
+    return True, "기준값을 지웠습니다."
+
+
 def delete_all(db_path: str) -> Tuple[bool, str]:
     """끝난 기록을 모두 지웁니다(지금 교반 중인 기록은 남김)."""
     con = _write_connect(db_path)
@@ -465,7 +585,10 @@ def _get(cfg: Dict[str, Any], path: Tuple[str, ...]) -> Any:
 def current_settings(config_path: str) -> Dict[str, Any]:
     with open(config_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
-    return {key: _get(cfg, path) for key, path, _label, _lo, _hi in SETTINGS_FIELDS}
+    out = {key: _get(cfg, path) for key, path, _label, _lo, _hi in SETTINGS_FIELDS}
+    refs = (cfg.get("control") or {}).get("references")
+    out["references"] = refs if isinstance(refs, list) else []
+    return out
 
 
 def save_settings(config_path: str, form: Dict[str, Any],
@@ -582,17 +705,160 @@ def _stops_text(r: Dict[str, Any]) -> str:
     return "멈춤 {} · 다시 {}".format("—" if stops is None else int(stops), "—" if again is None else int(again))
 
 
+def _ref_rows(references: Any) -> List[str]:
+    e = html.escape
+    out = []
+    for r in references or []:
+        if not isinstance(r, dict):
+            continue
+        out.append(
+            "<tr><td>물 {w} L · 가루 {g} g</td><td><b>{v} V</b></td><td>{d}</td><td>{n}회{sp}</td><td>{at}</td>"
+            "<td><form class='inline' method='post' action='/api/reference/delete' "
+            "onsubmit=\"return confirm('이 기준값을 지울까요?')\"><input type='hidden' name='water_l' value='{w}'>"
+            "<input type='hidden' name='solute_g' value='{g}'><button class='small danger' type='submit'>지우기</button>"
+            "</form></td></tr>".format(
+                w=e(str(r.get("water_l"))), g=e(str(r.get("solute_g"))), v=_fmt(r.get("turb_v"), 3),
+                d="—" if r.get("drift_v") is None else "{} V".format(_fmt(r["drift_v"], 3)),
+                n=e(str(r.get("n") or "—")),
+                sp="" if r.get("spread_pct") is None else " (차이 {}%)".format(_fmt(r["spread_pct"], 1)),
+                at=e(str(r.get("saved_at") or ""))))
+    return out
+
+
+REF_PAGE = """<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>기준값 · InduCTRL</title>
+<style>
+body{font-family:system-ui,-apple-system,'Noto Sans KR',sans-serif;margin:0;background:#f6f7f5;color:#1d2a23}
+main{max-width:1200px;margin:0 auto;padding:20px}
+h1{margin:6px 0 4px} h2{margin:22px 0 8px;font-size:18px} .muted{color:#5d6b63}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px} @media (max-width:820px){.grid{grid-template-columns:1fr}}
+.box{background:#fff;border:1px solid #dfe5df;border-radius:12px;padding:12px}
+.item{display:flex;align-items:center;gap:8px;padding:8px;border:1px solid #e6ebe6;border-radius:8px;margin:6px 0;background:#fbfcfb;cursor:grab}
+.item .meta{flex:1;font-size:13px} .item b{font-size:14px}
+#drop{min-height:180px;border:2px dashed #9db5a6;border-radius:12px;padding:10px;background:#f2f7f3}
+#drop.over{background:#e2efe6;border-color:#2c5544}
+#drop .empty{color:#6b7d72;text-align:center;padding:40px 8px}
+button{font:inherit;border:0;border-radius:8px;padding:6px 12px;background:#2c5544;color:#fff;cursor:pointer}
+button.ghost{background:#e9efe9;color:#2c5544} button.danger{background:#b3261e} button:disabled{opacity:.45;cursor:not-allowed}
+.result{margin-top:10px;padding:10px;border-radius:8px;background:#eef5f0} .result.bad{background:#fdeaea}
+.big{font-size:28px;font-weight:800;color:#2c5544}
+table{border-collapse:collapse;width:100%;background:#fff} th,td{border-bottom:1px solid #e6ebe6;padding:6px 8px;text-align:left;font-size:13px}
+.note{padding:8px 12px;border-radius:8px} .ok{background:#e5f6ea} .bad{background:#fdeaea}
+form.inline{display:inline}
+</style></head><body><main>
+<p><a href="/">← 실시간 화면</a> · <a href="/results">실험 기록</a></p>
+<h1>기준값 만들기</h1>
+<p class="muted"><b>기준값 = 그 물·가루 양에서 '다 섞였을 때' 위쪽 탁도 값</b>입니다. RULE 은 탁도가 이 값에 도달해 안정되면 멈춥니다.
+만드는 법: 같은 물·가루 양으로 <b>눈으로 봐도 다 섞일 때까지</b> RUNNING 으로 돌리고 PAUSE → 30초 기다린 뒤 STOP. 이렇게 3번 이상.</p>
+@@NOTE@@
+<div class="grid">
+  <section class="box"><h2>실험 기록 <small class="muted">(끌어서 오른쪽에 놓거나 [추가])</small></h2><div id="runs">@@RUNS@@</div></section>
+  <section class="box"><h2>기준 실험 <small class="muted">(같은 양 3개 이상)</small></h2>
+    <div id="drop"><div class="empty">여기에 실험을 끌어다 놓으세요</div></div>
+    <div id="result" class="result" hidden></div>
+    <p><button id="save" type="button" disabled>기준값 저장</button> <button id="clear" type="button" class="ghost">비우기</button></p>
+  </section>
+</div>
+<h2>저장된 기준값</h2>
+@@REFS@@
+<p class="muted">판정: [가루 넣음] 뒤 최소 교반 시간(수온, 30초 이상) + 도달률 100±@@REACH@@% + 최근 @@STEADY_S@@초 흔들림이 허용폭 이내 + @@HOLD@@초 유지 → 정지. AI 는 같은 값을 보고 배워서 판단합니다.
+멈춘 뒤 @@CHECK@@초 동안 기준 실험보다 @@FACTOR@@배 넘게 빨리 변하면 다시 교반. 전력은 정지 조건이 아니라 모터 확인과 절약 계산에 씁니다. 숫자는 실험 기록 아래 설정에서 바꿀 수 있어요.</p>
+<script>
+(function () {
+  var picked = [];
+  var drop = document.getElementById('drop'), result = document.getElementById('result'), save = document.getElementById('save');
+  var runs = {}; document.querySelectorAll('#runs .item').forEach(function (el) { runs[el.dataset.id] = el; });
+  function render() {
+    drop.innerHTML = picked.length ? '' : '<div class="empty">여기에 실험을 끌어다 놓으세요</div>';
+    picked.forEach(function (id) {
+      var src = runs[id]; if (!src) return;
+      var el = document.createElement('div'); el.className = 'item';
+      el.innerHTML = '<span class="meta">' + src.querySelector('.meta').innerHTML + '</span>';
+      var b = document.createElement('button'); b.type = 'button'; b.className = 'ghost'; b.textContent = '빼기';
+      b.onclick = function () { picked = picked.filter(function (x) { return x !== id; }); render(); };
+      el.appendChild(b); drop.appendChild(el);
+    });
+    Object.keys(runs).forEach(function (id) { runs[id].style.opacity = picked.indexOf(id) >= 0 ? .4 : 1; });
+    preview();
+  }
+  function add(id) { if (id && picked.indexOf(id) < 0) { picked.push(id); render(); } }
+  function post(url) {
+    return fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids: picked }) })
+      .then(function (r) { return r.json(); });
+  }
+  function preview() {
+    save.disabled = true;
+    if (!picked.length) { result.hidden = true; return; }
+    post('/api/reference/preview').then(function (d) {
+      result.hidden = false; result.className = 'result' + (d.ok ? '' : ' bad');
+      if (!d.ok) { result.textContent = d.message; return; }
+      var r = d.ref;
+      result.innerHTML = '<div>물 ' + r.water_l + ' L · 가루 ' + r.solute_g + ' g · ' + r.n + '회</div>' +
+        '<div class="big">' + r.turb_v.toFixed(3) + ' V</div>' +
+        '<div>실험끼리 차이 ' + (r.spread_pct == null ? '—' : r.spread_pct + '%') +
+        ' · 멈춘 뒤 30초 변화 ' + (r.drift_v == null ? '— (기록 없음)' : r.drift_v.toFixed(3) + ' V') + '</div>' +
+        (r.n < 3 ? '<div>3회 이상 넣어야 저장할 수 있어요.</div>' : '');
+      save.disabled = r.n < 3;
+    }).catch(function () { result.hidden = false; result.className = 'result bad'; result.textContent = '계산 실패'; });
+  }
+  document.querySelectorAll('#runs .item').forEach(function (el) {
+    el.addEventListener('dragstart', function (ev) { ev.dataTransfer.setData('text/plain', el.dataset.id); });
+    el.querySelector('button').addEventListener('click', function () { add(el.dataset.id); });
+  });
+  drop.addEventListener('dragover', function (ev) { ev.preventDefault(); drop.classList.add('over'); });
+  drop.addEventListener('dragleave', function () { drop.classList.remove('over'); });
+  drop.addEventListener('drop', function (ev) { ev.preventDefault(); drop.classList.remove('over'); add(ev.dataTransfer.getData('text/plain')); });
+  document.getElementById('clear').onclick = function () { picked = []; render(); };
+  save.onclick = function () {
+    save.disabled = true;
+    post('/api/reference/save').then(function (d) { location.href = '/reference?msg=' + encodeURIComponent(d.message) + '&ok=' + (d.ok ? 1 : 0); });
+  };
+})();
+</script>
+</main></body></html>
+"""
+
+
+def render_reference_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: str = "", ok: bool = True) -> str:
+    e = html.escape
+    items = []
+    for r in runs:
+        if not r.get("has_summary") or not r.get("solute_g"):
+            continue                                   # 가루 0 g(맹물)·진행 중 기록은 기준값 후보 아님
+        items.append("<div class='item' draggable='true' data-id='{id}'><span class='meta'><b>{mode}</b> · 물 {w} L · 가루 {g} g · "
+                     "{on}초 · 멈춘 순간 {v} V<br><small>{t} {label}</small></span>"
+                     "<button type='button' class='ghost'>추가</button></div>".format(
+                         id=e(r["id"]), mode=e(MODE_TEXT.get(r.get("control_mode") or "", "—")),
+                         w=_fmt(r.get("water_l"), 2), g=_fmt(r.get("solute_g"), 0), on=_fmt(r.get("on_s")),
+                         v=_fmt(r.get("stop_turbidity_v"), 3), t=e(_local_time(r.get("created_at"))),
+                         label=e(r.get("label") or "")))
+    rows = _ref_rows(settings.get("references"))
+    refs = ("<table><tr><th>양</th><th>기준 탁도</th><th>멈춘 뒤 30초 변화</th><th>실험 수</th><th>저장</th><th></th></tr>{}</table>"
+            .format("".join(rows)) if rows else "<p class='muted'>아직 저장된 기준값이 없습니다. (기준값이 없으면 예전 판정을 씁니다)</p>")
+    note = "<p class='note {}' role='status'>{}</p>".format("ok" if ok else "bad", e(message)) if message else ""
+    val = lambda k, d: _fmt(settings.get(k) if settings.get(k) is not None else d, 0)   # noqa: E731
+    return (REF_PAGE.replace("@@NOTE@@", note)
+            .replace("@@RUNS@@", "".join(items) or "<p class='muted'>가루를 넣고 끝난 실험이 아직 없습니다.</p>")
+            .replace("@@REFS@@", refs).replace("@@REACH@@", val("ref_reach_pct", 5))
+            .replace("@@STEADY_S@@", val("ref_steady_s", 10))
+            .replace("@@HOLD@@", val("ref_hold_s", 5)).replace("@@CHECK@@", val("ref_check_s", 30))
+            .replace("@@FACTOR@@", _fmt(settings.get("ref_drift_factor") or 1.5, 1)))
+
+
 def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: str = "", ok: bool = True) -> str:
     e = html.escape
     cards = []
     for item in compare(runs):
-        heads, trow, erow, grow, srow, crow = [], [], [], [], [], []
+        heads, trow, erow, grow, srow, crow, prow = [], [], [], [], [], [], []
         for m, name in (("fixed", "RUNNING"), ("rule", "RULE"), ("ai", "AI")):
             r = item[m]
             heads.append("<th>{}</th>".format(name))
             trow.append("<td>{}</td>".format("—" if not r else _fmt(r["on_s"]) + " 초"))
             erow.append("<td>{}</td>".format("—" if not r else _fmt(r["energy_wh"], 3) + " Wh"))
             crow.append("<td>{}</td>".format("—" if not r else _stops_text(r)))
+            ps = (item.get("pass") or {}).get(m) or {}
+            prow.append("<td>{}</td>".format("{}회 중 {}회".format(ps["total"], ps["ok"]) if ps.get("total") else "—"))
             grow.append("<td>{}</td>".format("—" if not r or r.get("wh_per_100g") is None
                                             else _fmt(r["wh_per_100g"], 3) + " Wh"))
             vs = item["vs"].get(m)
@@ -601,9 +867,9 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
                                              if vs.get("quality_fail") else "시간 {} · 에너지 {}".format(
                                                 _pct(vs["time_saved_pct"]), _pct(vs["energy_saved_pct"])))))
         body = ("<table><tr><th></th>{}</tr><tr><td>교반 시간</td>{}</tr><tr><td>에너지</td>{}</tr>"
-                "<tr><td>가루 100g당</td>{}</tr><tr><td>멈춤 · 다시 교반</td>{}</tr>"
+                "<tr><td>가루 100g당</td>{}</tr><tr><td>멈춤 · 다시 교반</td>{}</tr><tr><td>합격 (같은 양)</td>{}</tr>"
                 "<tr><td>RUNNING 대비</td>{}</tr></table>").format("".join(heads), "".join(trow), "".join(erow),
-                                                                 "".join(grow), "".join(crow), "".join(srow))
+                                                                 "".join(grow), "".join(crow), "".join(prow), "".join(srow))
         amount = item.get("amount") or {}
         sub = ""
         if amount.get("water_l") is not None or amount.get("solute_g") is not None:
@@ -661,7 +927,8 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
     note = ""
     if message:
         note = "<p class='note {}' role='status'>{}</p>".format("ok" if ok else "bad", e(message))
-    return PAGE.format(cards="".join(cards), table=table, fields="".join(fields), note=note)
+    ref_rows = _ref_rows(settings.get("references"))
+    return PAGE.format(cards="".join(cards), table=table, fields="".join(fields), note=note, nrefs=len(ref_rows))
 
 
 PAGE = """<!doctype html>
@@ -685,7 +952,7 @@ form.inline{{display:flex;gap:4px;margin:0}} form.inline input{{font-size:14px;p
 .warn{{background:#fff4e5;border-radius:8px;padding:6px 10px;font-size:13px}} .amt{{margin:0 0 6px;font-size:13px}}
 button.small{{font-size:13px;padding:4px 10px;white-space:nowrap}} .runs th,.runs td{{white-space:nowrap}} button.danger{{background:#b3261e}} button.danger:disabled{{opacity:.45;cursor:not-allowed}} .pick-bar{{display:flex;gap:8px;margin:6px 0}} input.pick,#pick-all{{width:18px;height:18px}} .ok{{background:#e5f6ea}} .bad{{background:#fdeaea}}
 </style></head><body><main>
-<p><a href="/">← 실시간 화면</a></p>
+<p><a href="/">← 실시간 화면</a> · <a href="/reference">기준값</a></p>
 <h1>실험 기록</h1>
 <p class="muted">에너지: 전력 센서(INA226) 값이 있으면 <b>측정값</b>, 없으면 <b>모터 정격 전력 × 켜진 시간</b> 추정입니다.</p>
 {note}
@@ -693,7 +960,7 @@ button.small{{font-size:13px;padding:4px 10px;white-space:nowrap}} .runs th,.run
 <div class="cards">{cards}</div>
 <h2>모든 실험</h2>
 <p class="muted">이름 칸에 쓰고 <b>바꾸기</b>. CSV = 그 실험의 1초마다 센서 값(상부 탁도·전도도·온도·전력·모터·판정). <a href="/api/csv/summary">모든 실험 요약 CSV</a></p>
-<div class="pick-bar"><form id="pick-form" class="inline" method="post" action="/api/batch/delete-selected" onsubmit="return pickConfirm()"><button class="small danger" type="submit" id="pick-btn" disabled>선택 삭제 (0)</button></form>
+<div class="pick-bar"><form id="pick-form" class="inline" method="post" action="/api/batch/delete-selected" onsubmit="return pickConfirm(event)"><button class="small danger" type="submit" id="pick-btn" disabled>선택 삭제 (0)</button></form>
 <form class="inline" method="post" action="/api/batch/delete-all" onsubmit="return confirm('기록을 전부 지울까요? 되돌릴 수 없습니다.')"><input type="hidden" name="all" value="1"><button class="small danger" type="submit">기록 전체 삭제</button></form></div>
 <script>
 document.addEventListener('DOMContentLoaded', function () {{
@@ -704,7 +971,7 @@ document.addEventListener('DOMContentLoaded', function () {{
     btn.textContent = '선택 삭제 (' + n + ')'; btn.disabled = n === 0;
     if (all) {{ all.checked = b.length > 0 && n === b.length; all.indeterminate = n > 0 && n < b.length; }}
   }}
-  window.pickConfirm = function () {{
+  window.pickConfirm = function (ev) {{
     var n = boxes().filter(function (x) {{ return x.checked; }}).length;
     return n > 0 && confirm('선택한 기록 ' + n + '개를 지울까요? 되돌릴 수 없습니다.');
   }};
@@ -714,7 +981,9 @@ document.addEventListener('DOMContentLoaded', function () {{
 }});
 </script>
 {table}
-<h2>기준값 바꾸기 (다음 교반부터 적용)</h2>
+<h2>기준값</h2>
+<p class="muted">저장된 기준값 {nrefs}개 · <a href="/reference">기준값 만들기·보기 →</a></p>
+<h2>설정 바꾸기 (다음 교반부터 적용)</h2>
 <form class="settings" method="post" action="/api/settings">{fields}<div><button type="submit">저장</button></div></form>
 </main></body></html>
 """
