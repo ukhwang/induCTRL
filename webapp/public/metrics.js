@@ -26,7 +26,7 @@ export const MI_DEFAULTS = Object.freeze({
   tempPerC: 1.5,
   tempMaxExtraS: 30,
   weights: Object.freeze({ turb: 0.45, power: 0.30, time: 0.25 }),
-  smoothS: 5,             // 화면 값 = 최근 5초 혼합 지수 평균(튐 줄이기)
+  smoothS: 8,             // 화면 값 = 최근 8초 혼합 지수 평균(튐 줄이기)
   powerSettleS: 6,        // 모터가 켜지고 이 시간 동안의 전력은 안 봄(돌기 시작할 때 출렁임)
   turbSettleS: 3,         // 다시 켜고 이 시간 동안의 탁도는 안 봄
 });

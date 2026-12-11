@@ -445,7 +445,10 @@ function init(root) {
     state.liveActive = !folded;
     syncSim();
     if (el.title) {
-      const title = folded ? 'MIC가 연결되면 실제 교반을 시작할 수 있습니다' : liveTitle;
+      // 위쪽 제목도 상태에 맞게(START 뒤에 '버튼을 누르면…' 이 남지 않게)
+      const title = folded ? 'MIC가 연결되면 실제 교반을 시작할 수 있습니다'
+        : kind === 'running' ? '교반 진행 중…' : kind === 'pending' && mic?.pause?.paused ? '일시정지 중'
+          : kind === 'pending' ? '교반 시작 중…' : kind === 'stop' ? '정지 처리 중…' : liveTitle;
       if (el.title.textContent !== title) el.title.textContent = title;
     }
 
