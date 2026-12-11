@@ -29,6 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 DEFAULT_CONTROL = {
     "fixed_seconds": 120.0,     # fixed: 이 시간 동안 돌리고 정지(비교 기준)
+    "timed_seconds": 90.0,      # 고정 시간(TIMED) 비교 모드: [가루 넣음](없으면 START) 뒤 이 시간 돌리고 정지 → 30초 확인
     "motor_rated_w": 24.0,      # 전력 센서가 없어 에너지 = 정격 전력 × 켜진 시간 으로 추정
     "high_pct": 90,             # ai: 처음 빠르게
     "cruise_pct": 50,           # ai: Njs 근처로 감속
@@ -51,8 +52,8 @@ DEFAULT_CONTROL = {
     "fixed_auto_stop": False,   # MANUAL(작업자 판단) 모드는 시간으로 안 멈춤. True 면 예전 FIXED(fixed_seconds)
     "max_resumes": 5,           # RUNNING: PAUSE 뒤 다시 START 할 수 있는 최대 횟수(한 실험 안에서)
     # ── AI(지도학습, mlstop.py): '지금 멈추면 유지될 확률' 로 멈추고, 변하면 다시 교반 ──
-    "ml_threshold": None,       # 유지 확률 기준(비우면 모델에 저장된 값, 기본 0.6)
-    "ml_consecutive": None,     # 기준을 몇 초 연속 넘어야 정지(비우면 모델 값, 기본 2)
+    "ml_threshold": 0.9,        # 합격 확률 기준. 비교 실험 전에 정하고 바꾸지 않기
+    "ml_consecutive": 3,        # 기준을 몇 초 연속 넘어야 정지
     # ── 기준값 판정(RULE): 같은 물·가루 양으로 '눈으로 봐도 다 섞일 때까지' 돌린 실험의 위쪽 탁도 평균 ──
     # 도달률 = (맹물 V − 지금 V) ÷ (맹물 V − 기준 V) × 100. 맹물 V = [가루 넣음] 직전 10초 평균(없으면 clear_water_v).
     # 정지 = 최소 교반(수온, 최소 30초) + 도달률 100±ref_reach_pct % + 최근 ref_steady_s 초 탁도 흔들림 ≤ 허용폭 + ref_hold_s 초 유지.
@@ -62,6 +63,8 @@ DEFAULT_CONTROL = {
     "ref_steady_s": 10.0,
     "ref_hold_s": 5.0,
     "ref_min_stir_floor_s": 30.0,   # 아무리 따뜻해도 최소 이만큼은 돌림
+    "ref_min_stir_max_s": 60.0,     # 아무리 차가워도 최소 시간은 여기까지
+    "ref_noise_factor": 1.5,        # 안정 허용폭 = 기준 실험(다 섞였을 때) 10초 흔들림 × 1.5
     "ref_check_s": 30.0,        # 정지 후 확인 시간
     "ref_drift_factor": 1.5,    # 기준 실험보다 이 배 넘게 빨리 변하면 다시 교반
     "ref_drift_min_v": 0.02,    # 허용 변화의 최소값(V)
@@ -357,6 +360,8 @@ class AutoControl:
         self.ml_stopped = False
         self.ml_restir_stops = 0
         self.recheck_failed = False        # 멈춘 뒤 확인에서 변했는데 다시 교반을 못 함(품질 미달)
+        self.stop_reach_ok = None  # type: Optional[bool]   # 멈춘 순간 도달률 95~105 % 인가(합격 조건)
+        self.stop_reach = None  # type: Optional[float]
         self.motor_stops = 0                # 모터가 멈춘 횟수(PAUSE · 자동 정지 · 다시 교반 뒤 정지)
         self.ref = None  # type: Optional[Dict[str, Any]]
         self.ref_ok_since = None  # type: Optional[float]
@@ -413,13 +418,13 @@ class AutoControl:
         cw = self.s.get("clear_water_v")
         if isinstance(cw, (int, float)):
             self.clear_v, self.clear_source = float(cw), "saved"
-        if self.mode in ("rule", "ai"):
+        if self.mode in ("rule", "ai", "timed"):
             self.ref = find_reference(self.s.get("references"), payload.get("water_l"), payload.get("solute_g"))
             if self.ref is not None:
                 self.db.add_event(batch_id, EV_REF_USED, 0.0, {
                     "turb_v": self.ref.get("turb_v"), "drift_v": self.ref.get("drift_v"), "n": self.ref.get("n"),
                     "water_l": self.ref.get("water_l"), "solute_g": self.ref.get("solute_g"),
-                    "reach_pct": float(self.s["ref_reach_pct"]), "allow_v": self._turb_max_range(),
+                    "reach_pct": float(self.s["ref_reach_pct"]), "allow_v": self._ref_allow(),
                     "steady_s": float(self.s["ref_steady_s"]), "hold_s": float(self.s["ref_hold_s"]),
                     "clear_v": self.clear_v})
             elif payload.get("solute_g"):
@@ -489,6 +494,9 @@ class AutoControl:
         return RECHECK_CHANNEL.get(str(self.material or ""))
 
     def _recheck_enabled(self, reason: str) -> bool:
+        if self.mode == "timed":                   # 고정 시간: 다시 교반 없이 30초 확인만(합격/불합격 기록)
+            return reason == "fixed_time" and self.stop_ok and hasattr(self.db, "latest_value") \
+                and self._recheck_channel() is not None
         return (reason == "mix_complete" and self.stop_ok and self.mode in ("rule", "ai")
                 and hasattr(self.db, "latest_value")
                 and self._max_restirs() > 0 and self._recheck_channel() is not None)
@@ -497,10 +505,12 @@ class AutoControl:
         self.phase = "verify"
         self.phase_started = self._clock()
         self.ref_value = self.db.latest_value(self.batch_id, self._recheck_channel())
+        self.stop_reach_ok, self.stop_reach = self._reach_ok(self.ref_value)
         self.db.add_event(self.batch_id, EV_RECHECK, self._elapsed(), {
             "channel": self._recheck_channel(), "ref": self.ref_value,
             "seconds": self._verify_s(), "delta": self._verify_delta(),
-            "restirs": self.restirs})
+            "reach_rate": None if self.stop_reach is None else round(self.stop_reach, 1),
+            "reach_ok": self.stop_reach_ok, "restirs": self.restirs})
         self._log("멈춘 뒤 확인 {}초 (기준 {} = {})".format(self._verify_s(), self._recheck_channel(),
                                                        None if self.ref_value is None else round(self.ref_value, 3)))
 
@@ -510,12 +520,15 @@ class AutoControl:
             self.ref_value = value
         drift = None if value is None or self.ref_value is None else abs(value - self.ref_value)
         within_time = (now - self.started) < float(self.s["max_run_seconds"])
+        if drift is not None and self.stop_reach_ok is False:
+            drift = max(drift, self._verify_delta() + 1e-6)   # 멈춘 순간 도달률 95~105% 밖 → 불합격(바닥에 깔림 등)
         if drift is not None and drift > self._verify_delta() and \
                 self.restirs < self._max_restirs() and within_time:
             applied = self.pwm.set_speed(self.start_pct(self.payload))
             self.restirs += 1
             self.db.add_event(self.batch_id, EV_RESTIR, self._elapsed(), {
                 "count": self.restirs, "ref": self.ref_value, "value": value, "drift": round(drift, 4),
+                "reach_rate": None if self.stop_reach is None else round(self.stop_reach, 1),
                 "seconds": float(self.s["restir_seconds"]), "ok": applied is not None})
             self._log("센서 값이 {:.3f} 바뀜 → 덜 섞임, 다시 교반 {}회째".format(drift, self.restirs))
             if applied is not None:
@@ -538,7 +551,8 @@ class AutoControl:
         if now - self.phase_started >= self._verify_s():
             self.phase = "done"
             self.db.add_event(self.batch_id, EV_RECHECK_OK, self._elapsed(), {
-                "value": value, "ref": self.ref_value, "restirs": self.restirs})
+                "value": value, "ref": self.ref_value, "restirs": self.restirs, "passed": not self.recheck_failed,
+                "reach_rate": None if self.stop_reach is None else round(self.stop_reach, 1)})
             self._log("확인 끝: 다 섞인 상태 유지 (다시 교반 {}회)".format(self.restirs))
 
     def _quality(self) -> Optional[str]:
@@ -548,6 +562,9 @@ class AutoControl:
             return None
         if self.mode == "fixed":                  # RUNNING: 작업자가 보고 판단한 것이 기준
             return "fail" if reason == "sensor_stale" else "ok"
+        if self.mode == "timed":
+            return "ok" if reason == "fixed_time" and self.stop_ok and not self.recheck_failed \
+                and self.phase == "done" else "fail"
         if reason != "mix_complete" or self.recheck_failed or not self.stop_ok:
             return "fail"
         return "ok"
@@ -594,6 +611,26 @@ class AutoControl:
             return None
         return (self.clear_v - now_v) / span * 100.0
 
+    def _reach_ok(self, value: Optional[float]):
+        """멈춘 순간 값이 기준값에 도달했나: (True/False/None, 도달률). 기준값 없으면 (None, None)."""
+        if self.ref is None or value is None:
+            return None, None
+        tol = float(self.s["ref_reach_pct"])
+        rate = self.reach_rate(value)
+        if rate is not None:
+            return abs(rate - 100.0) <= tol, rate
+        ref_v = float(self.ref.get("turb_v") or 0.0)
+        if ref_v <= 0:
+            return None, None
+        return abs(value - ref_v) / ref_v * 100.0 <= tol, None
+
+    def _ref_allow(self) -> float:
+        """안정 허용폭: 기준 실험(다 섞였을 때) 10초 흔들림 × 1.5. 없으면 설정값(turbidity_max_range)."""
+        noise = None if self.ref is None else self.ref.get("noise_v")
+        if isinstance(noise, (int, float)) and noise > 0:
+            return max(float(noise) * float(self.s["ref_noise_factor"]), 0.005)
+        return self._turb_max_range()
+
     def _ref_step(self, elapsed: float) -> bool:
         """기준값 판정. True 면 이번 주기에 정지."""
         ch = self._recheck_channel()
@@ -614,7 +651,7 @@ class AutoControl:
         else:                                            # 맹물 값 없음 → 기준값 ±tol %
             reached = abs(mean_now - ref_v) / ref_v * 100.0 <= tol
         spread = max(win) - min(win)
-        allow = self._turb_max_range()
+        allow = self._ref_allow()
         on_s = self._on_s(now) - self.powder_on_s       # 가루 넣은 뒤 돈 시간
         min_on = self._ref_min_stir()
         ok = on_s >= min_on and reached and spread <= allow
@@ -646,6 +683,8 @@ class AutoControl:
 
     def _max_restirs(self) -> int:
         """RULE·AI 같은 횟수(공평 비교). ai_max_restirs 를 따로 넣었을 때만 AI 가 다름."""
+        if self.mode == "timed":
+            return 0
         value = self.s.get("ai_max_restirs") if self.mode == "ai" else None
         return int(self.s.get("max_restirs") or 0) if value is None else int(value)
 
@@ -760,6 +799,13 @@ class AutoControl:
             self.candidate_at = elapsed          # 판정 시각(FIXED 에서도 기록만)
         if self.mode == "fixed" and self.s.get("fixed_auto_stop") and elapsed >= float(self.s["fixed_seconds"]):
             self._stop("fixed_time", {"fixed_s": self.s["fixed_seconds"]})
+        elif self.mode == "timed":
+            ran = self._on_s(now) - self.powder_on_s
+            if ran >= float(self.s["timed_seconds"]):
+                self._stop("fixed_time", {"fixed_s": float(self.s["timed_seconds"]), "on_s": round(ran, 1),
+                                          "from": "powder" if self.powder_at is not None else "start"})
+            elif now - self.last_seq_change >= float(self.s["stale_decision_s"]):
+                self._stop("sensor_stale", {"no_decision_s": round(now - self.last_seq_change, 1)})
         elif self.mode == "ai" and self.model is not None and self._ml_step(elapsed):
             pass
         elif self.ref is not None and not (self.mode == "ai" and self.model is not None) and \
@@ -1035,10 +1081,11 @@ class AutoControl:
     def _ref_min_stir(self) -> float:
         """기준값 판정·AI 공통 최소 교반 시간: 온도 보정값, 바닥 ref_min_stir_floor_s(30초)."""
         min_on, _temp = self._effective_min_stir()
-        return max(min_on, float(self.s.get("ref_min_stir_floor_s") or 0.0))
+        min_on = max(min_on, float(self.s.get("ref_min_stir_floor_s") or 0.0))
+        return min(min_on, float(self.s.get("ref_min_stir_max_s") or min_on))
 
     def _ml_features(self, on_s: float) -> Optional[List[float]]:
-        """학습(mlstop.batch_samples)과 같은 특징: 도달률·10초 흔들림·기울기·수온·교반시간÷최소시간·가루."""
+        """학습(mlstop.batch_samples)과 같은 특징 3개: |100 − 도달률| · 10초 흔들림 · 기울기."""
         import mlstop
         ch = self._recheck_channel()
         reader = getattr(self.db, "window_values", None)
@@ -1046,21 +1093,21 @@ class AutoControl:
             return None
         now = self._clock()
         turb = reader(self.batch_id, ch, mlstop.WINDOW_S, now=now)
-        temp, _source = self._latest_temp()
-        stir_s = max(0.0, on_s - self.powder_on_s)
-        min_on = self._ref_min_stir()
-        f = mlstop.features(turb, temp, self.payload.get("solute_g"), self.clear_v, self.ref.get("turb_v"),
-                            stir_s, min_on)
+        f = mlstop.features(turb, self.clear_v, self.ref.get("turb_v"))
         if f is not None:
-            self.ref_detail = {"ref_v": self.ref.get("turb_v"), "reach_rate": round(f[0], 1),
-                               "spread_v": round(f[1], 4), "on_s": round(stir_s, 1), "min_stir_s": round(min_on, 1),
+            tail = [v for _, v in turb][-3:]
+            rate = self.reach_rate(sum(tail) / len(tail))
+            self.ref_detail = {"ref_v": self.ref.get("turb_v"),
+                               "reach_rate": None if rate is None else round(rate, 1),
+                               "spread_v": round(f[1], 4), "on_s": round(max(0.0, on_s - self.powder_on_s), 1),
+                               "min_stir_s": round(self._ref_min_stir(), 1),
                                "clear_v": None if self.clear_v is None else round(self.clear_v, 4),
                                "clear_source": self.clear_source}
         return f
 
     def _ml_limits(self):
         threshold = self.s.get("ml_threshold")
-        threshold = float(self.model.get("threshold", 0.6) if threshold is None else threshold)
+        threshold = float(self.model.get("threshold", 0.9) if threshold is None else threshold)
         need = self.s.get("ml_consecutive")
         need = int(self.model.get("consecutive", 2) if need is None else need)
         return threshold, max(1, need)

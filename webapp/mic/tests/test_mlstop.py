@@ -26,7 +26,8 @@ REF = {"turb_v": 2.0, "drift_v": 0.05}     # 기준값 2.0 V, 멈춘 뒤 30초 �
 
 
 def add_run(con, bid, stops, solute=100.0, mode="fixed", ref=True):
-    """stops = [(멈춘 시각, 다시 켠 시각 또는 None, 멈춘 뒤 탁도 변화 V)]. 켜져 있는 동안 2.0 V 근처(맹물 4.0 V)."""
+    """stops = [(멈춘 시각, 다시 켠 시각 또는 None, 멈춘 뒤 탁도 변화 V)].
+    맹물 4.0 V, 기준 2.0 V. 처음 40초 동안 3.0 → 2.0 V 로 내려감(15초에 멈추면 도달률 약 69 %)."""
     con.execute("INSERT INTO batches (batch_id, material, mode, start_trigger, created_at_utc, finished_at_utc, "
                 "config_json, config_hash, final_status) VALUES (?,?,?,?,?,?,?,?,?)",
                 (bid, "caco3_top", "observe", "launch", "t-" + bid, "t", "{}", "h", "AUTO_STOP_CONFIRMED"))
@@ -40,7 +41,8 @@ def add_run(con, bid, stops, solute=100.0, mode="fixed", ref=True):
         wobble = 0.002 * ((int(t) % 3) - 1)
         con.execute("INSERT INTO readings (batch_id, seq, channel, collected_at_utc, monotonic_s, elapsed_s, raw_json, "
                     "value, unit, status) VALUES (?,?,?,?,?,?,?,?,?,'OK')",
-                    (bid, int(t), "turbidity_top", "t", t, t, "null", 2.0 - drop + wobble, "V"))
+                    (bid, int(t), "turbidity_top", "t", t, t, "null",
+                     2.0 + max(0.0, 1.0 - t / 40.0) - drop + wobble, "V"))
         t += 1.0
     for a, b, _ in stops:
         con.execute("INSERT INTO events (batch_id, event_type, at_utc, elapsed_s, detail_json) VALUES (?,?,?,?,?)",
@@ -71,13 +73,18 @@ class SampleTests(unittest.TestCase):
         path = make_db([("b1", [(15, 50, 0.8), (70, 105, 0.05), (120, None, 0.05)])])
         samples = mlstop.collect(path)
         self.assertEqual(len(samples), 3)
-        self.assertEqual([s["label"] for s in samples], [0, 1, 1])     # 0.8 V 변함 > 허용 0.075 V = 불합격
+        self.assertEqual([s["label"] for s in samples], [0, 1, 1])     # 15초: 도달률 69 % → 불합격
         self.assertEqual(samples[0]["allow"], 0.075)
-        f = dict(zip(mlstop.FEATURES, samples[0]["features"]))
-        self.assertAlmostEqual(f["reach_rate"], 100.0, delta=0.5)      # (4.0 − 2.0) ÷ (4.0 − 2.0)
-        self.assertEqual(f["solute_g"], 100.0)
-        ratio = [round(s["features"][mlstop.FEATURES.index("stir_ratio")] * 30) for s in samples]
-        self.assertEqual(ratio, [15, 35, 50])                           # 멈춰 있던 시간은 뺌, ÷ 최소 30초
+        self.assertAlmostEqual(samples[0]["reach_rate"], 69.0, delta=1.5)
+        self.assertEqual(mlstop.FEATURES, ("reach_dev", "turb_range", "turb_slope"))
+        self.assertAlmostEqual(samples[1]["features"][0], 0.0, delta=0.5)    # |100 − 도달률|
+        self.assertGreater(samples[0]["features"][0], 25)
+
+    def test_reached_but_drifting_is_fail(self):
+        path = make_db([("b1", [(70, None, 0.3)])])                    # 도달률 100 %, 30초에 0.3 V 변함
+        s = mlstop.collect(path)[0]
+        self.assertAlmostEqual(s["reach_rate"], 100.0, delta=0.5)
+        self.assertEqual(s["label"], 0)
 
     def test_short_stops_clear_water_and_no_reference_skipped(self):
         path = make_db([("b1", [(15, 25, 0.8)])])                     # 멈춘 뒤 10초뿐 → 30초 확인 못 함
@@ -88,7 +95,7 @@ class SampleTests(unittest.TestCase):
         con.commit()
         con.close()
         self.assertEqual(mlstop.collect(path), [])
-        path = make_db([("b1", [(40, None, 0.05)])], ref=False)       # 기준값 없음
+        path = make_db([("b1", [(50, None, 0.05)])], ref=False)       # 기준값 없음
         self.assertEqual(mlstop.collect(path), [])
         refs = [{"water_l": 1.0, "solute_g": 100.0, "turb_v": 2.0, "drift_v": 0.05}]
         out = mlstop.collect(path, refs=refs, clear_water_v=4.0)      # 저장된 기준값·맹물 값으로 계산
@@ -121,6 +128,7 @@ class TrainTests(unittest.TestCase):
         self.assertIn("데이터 부족", out["message"])
         st = mlstop.status(path, None)
         self.assertEqual((st["samples"], st["runs"], st["enough"]), (6, 3, False))
+        self.assertIn("40개", st["advice"])
 
     def test_one_class(self):
         path = make_db([("b{:02d}".format(i), [(15, 50, 0.8), (90, None, 0.9)]) for i in range(12)])
@@ -136,6 +144,11 @@ class TrainTests(unittest.TestCase):
         self.assertEqual((out["samples"], out["runs"], out["holds"]), (24, 12, 12))
         self.assertGreaterEqual(out["cv_accuracy"], 90.0)
         self.assertEqual(out["baseline_accuracy"], 50.0)
+        self.assertEqual((out["cv"], out["cv_folds"]), ("leave_one_run_out", 12))   # 실험 1개씩 통째로 뺌
+        self.assertEqual(out["tested_fails"], 12)
+        self.assertLessEqual(out["false_stops"], 1)
+        self.assertIn("권장", out["advice"])                         # 24개 < 40개
+        self.assertIn("불합격인데 멈추라 한 횟수", out["message"])
         model = mlstop.load(model_path)
         self.assertIsNotNone(model)
         samples = mlstop.collect(path)

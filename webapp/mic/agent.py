@@ -73,6 +73,8 @@ def build_stirctl_args(*, mode: str, material: str, batch_id: str, db: str,
     if mode == "mock":
         payload = payload or {}
         control = payload.get("control_mode", "rule")
+        if control == "timed":
+            control = "fixed"        # 시뮬레이터는 고정 시간 모드를 모름(정지는 autoctl 이 함)
         args += ["--water-l", str(payload.get("water_l", 10)),
                  "--solute-g", str(payload.get("solute_g", 500)),
                  "--control-mode", str(control),

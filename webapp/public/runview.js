@@ -18,7 +18,7 @@ import {
 import { tweenNumber } from './ui.js';
 
 const MATERIAL = { saltwater: '소금물', caco3: '탄산칼슘', caco3_top: '탄산칼슘(상부 탁도)', caco3_bottom: '탄산칼슘(하부 탁도)' };
-const MODE = { fixed: 'RUNNING', rule: 'RULE', ai: 'AI' };
+const MODE = { fixed: 'RUNNING', timed: '고정 시간', rule: 'RULE', ai: 'AI' };
 const DONE_TEXT = {
   AUTO_STOP_CONFIRMED: '다 섞여서 자동 정지',
   STOP_UNCONFIRMED: '정지 응답 없음 — 모터 확인',
@@ -404,11 +404,21 @@ function init() {
     const a = item.amount ?? {};
     const amountText = a.water_l != null || a.solute_g != null ? `물 ${a.water_l ?? '—'} L · 가루 ${a.solute_g ?? '—'} g 기준` : '투입량 미입력';
     const warn = item.amount_mismatch ? '<p class="rv-warn">넣은 양이 다른 실험이 섞여 있어요 (참고용 비교)</p>' : '';
-    const headline = Number.isFinite(item.energy_saved_pct)
+    const fair = item.fair;
+    const fairBest = fair ? ['rule', 'ai'].find((m) => Number.isFinite(fair.saved_pct?.[m])) : null;
+    const fairTable = fair ? `<p class="rv-note">공평 비교 · 물 ${fair.water_l ?? '—'} L · 가루 ${fair.solute_g ?? '—'} g · 기준값 실험 제외 · 실패·다시 교반 전력 포함</p>
+      <table class="cmp-table"><thead><tr><th></th>${['timed', 'rule', 'ai'].map((m) => `<th>${MODE[m]}</th>`).join('')}</tr></thead><tbody>
+        <tr><th>실험 · 합격</th>${['timed', 'rule', 'ai'].map((m) => { const v = fair.modes[m]; return `<td>${v.runs ? `${v.runs}회 중 ${v.passes}회` : '—'}</td>`; }).join('')}</tr>
+        <tr class="cmp-em"><th>합격 1회당 (Wh)</th>${['timed', 'rule', 'ai'].map((m) => { const v = fair.modes[m]; return `<td>${v.wh_per_pass != null ? fmt(v.wh_per_pass, 3) : (v.runs ? '합격 0회' : '—')}</td>`; }).join('')}</tr>
+        <tr><th>고정 시간 대비</th>${['timed', 'rule', 'ai'].map((m) => { if (m === 'timed') return `<td>${fair.modes.timed.runs ? '기준' : '—'}</td>`; const x = fair.saved_pct?.[m]; return `<td>${Number.isFinite(x) ? `${Math.abs(x).toFixed(1)}% ${x >= 0 ? '↓' : '↑'}` : '—'}</td>`; }).join('')}</tr>
+      </tbody></table>` : '';
+    const headline = fairBest
+      ? `<p class="cmp-headline"><strong>${Math.abs(fair.saved_pct[fairBest]).toFixed(1)}%</strong> ${fair.saved_pct[fairBest] >= 0 ? '전력 절약' : '전력 더 씀'} <span>고정 시간 대비 · 합격 1회당 · ${MODE[fairBest]}</span></p>`
+      : Number.isFinite(item.energy_saved_pct)
       ? `<p class="cmp-headline"><strong>${Math.abs(item.energy_saved_pct).toFixed(1)}%</strong> ${item.energy_saved_pct >= 0 ? '전력 절약' : '전력 더 씀'} <span>RUNNING 대비 · ${item.vs?.rule ? 'RULE' : 'AI'}</span></p>` : '';
     cmpBody.innerHTML = `<div class="rv-head"><span class="label">결과 비교 · ${esc(MATERIAL[item.material] ?? item.material)}</span>
         <a class="rv-csv" href="/results">실험 기록 →</a></div>
-      <p class="rv-note">${esc(amountText)} · 모드마다 최근 1회</p>${warn}${headline}
+      ${headline}${fairTable}<p class="rv-note">${esc(amountText)} · 모드마다 최근 1회</p>${warn}
       <table class="cmp-table"><thead><tr><th></th>${modes.map((m) => `<th>${MODE[m]}</th>`).join('')}</tr></thead><tbody>
         <tr><th>교반 시간</th>${modes.map((m) => cell(m, (r) => clock(r.on_s))).join('')}</tr>
         <tr><th>사용 전력량 (Wh)</th>${modes.map((m) => cell(m, (r) => fmt(r.energy_wh, 3))).join('')}</tr>

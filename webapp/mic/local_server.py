@@ -41,7 +41,7 @@ DEFAULT_SOURCE_ID = "mic-01"
 MATERIALS = ("saltwater", "caco3", "caco3_top")
 # 2026-12-10: 하부 탁도 삭제 → 웹의 "탄산칼슘"은 상부 탁도만 보는 caco3_top 으로 돌립니다.
 MATERIAL_ALIAS = {"caco3": "caco3_top"}
-CONTROL_MODES = ("fixed", "rule", "ai")
+CONTROL_MODES = ("fixed", "timed", "rule", "ai")
 MIC_ONLINE_SECONDS = 20.0
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -498,11 +498,23 @@ class ResultsContext:
                 "check_s": num("ref_check_s", mlstop.CHECK_S),
                 "factor": num("ref_drift_factor", mlstop.DRIFT_FACTOR),
                 "min_v": num("ref_drift_min_v", mlstop.DRIFT_MIN_V),
-                "min_stir_s": num("ref_min_stir_floor_s", mlstop.MIN_STIR_S)}
+                "reach_pct": num("ref_reach_pct", mlstop.REACH_PCT)}
+
+    def _ml_stop_rule(self) -> Dict[str, Any]:
+        """AI 멈춤 기준(설정에 고정). 비교 실험 중에는 바꾸지 않기."""
+        try:
+            with open(self.config_path, encoding="utf-8") as fh:
+                control = json.load(fh).get("control") or {}
+        except (OSError, ValueError, AttributeError):
+            control = {}
+        th, need = control.get("ml_threshold"), control.get("ml_consecutive")
+        return {"threshold": float(th) if isinstance(th, (int, float)) else mlstop.THRESHOLD,
+                "consecutive": int(need) if isinstance(need, (int, float)) else mlstop.CONSECUTIVE}
 
     def ml_status(self) -> Dict[str, Any]:
         try:
             out = mlstop.status(self.db_path, self.model_path, **self._recheck())
+            out["stop_rule"] = self._ml_stop_rule()
         except Exception as error:  # 기록이 깨져도 화면은 뜨게
             out = {"samples": 0, "runs": 0, "holds": 0, "min_samples": mlstop.MIN_SAMPLES, "enough": False,
                    "model": None, "error": str(error)}
@@ -518,7 +530,7 @@ class ResultsContext:
 
         def work() -> None:
             try:
-                result = mlstop.train(self.db_path, self.model_path, **self._recheck())
+                result = mlstop.train(self.db_path, self.model_path, **self._ml_stop_rule(), **self._recheck())
             except Exception as error:
                 result = {"ok": False, "reason": "error", "message": "학습 실패: {}".format(error)}
             LOGGER.info("AI 학습: %s", result.get("message"))
@@ -600,7 +612,9 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
                 self._results_page()
             elif route == "/api/results" and ctx is not None:
                 runs = results.list_runs(ctx.db_path)
-                self._json(200, {"runs": runs, "compare": results.compare(runs), "settings": ctx.settings(),
+                settings = ctx.settings()
+                self._json(200, {"runs": runs, "compare": results.compare(runs, results.reference_run_ids(settings)),
+                                 "settings": settings,
                                  "hint": results.running_hint(runs)})
             elif route == "/api/csv/summary" and ctx is not None:
                 self._send(200, results.summary_csv(ctx.db_path).encode("utf-8"), "text/csv; charset=utf-8",

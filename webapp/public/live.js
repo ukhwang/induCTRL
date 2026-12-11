@@ -143,10 +143,12 @@ function init(root) {
     paintModeText();
   });
   // RUNNING(작업자 판단): 팀원이 보고 다 섞였다고 판단할 때 '교반 정지'를 누릅니다(그 시간이 기준값).
+  let refCache = null;   // /api/results 의 settings(기준값·고정 시간)
   const MODE_HELP = {
     fixed: 'RUNNING: 다 섞였다고 보이면 PAUSE. 덜 섞였으면 START 로 다시(최대 5번). STOP 을 누르면 마지막 PAUSE 가 실험 끝.',
-    rule: 'RULE: 탁도·전력·온도를 함께 보고 다 섞이면 자동 정지',
-    ai: 'AI: 도달률·흔들림·온도·시간으로 "지금 멈추면 30초 확인 합격할 확률" 계산 → 넘으면 멈추고 확인, 불합격이면 다시 교반(RULE 과 같은 횟수)',
+    timed: '고정 시간(비교용): [가루 넣음] 뒤 @@T@@초 돌리고 멈춤 → 30초 확인해서 합격/불합격만 기록(다시 교반 없음)',
+    rule: 'RULE: [가루 넣음] 뒤 최소 시간(30~60초) + 도달률 95~105% + 10초 안정 → 자동 정지 → 30초 확인, 불합격이면 다시 교반',
+    ai: 'AI: |100−도달률|·흔들림·기울기로 "지금 멈추면 합격할 확률" 계산 → 기준을 연속으로 넘으면 멈추고 30초 확인(RULE 과 같은 다시 교반 횟수)',
   };
   /** 버튼 글자: RUNNING = START · PAUSE · STOP, RULE/AI = 교반 시작 · 비상 정지. 실험 중이면 그 실험의 모드 기준. */
   function paintButtons() {
@@ -170,7 +172,7 @@ function init(root) {
       : readForm().control_mode;
     paintButtons();
     const help = document.getElementById('live-mode-help');
-    if (help) help.textContent = MODE_HELP[mode] ?? '';
+    if (help) help.textContent = (MODE_HELP[mode] ?? '').replace('@@T@@', String(refCache?.timed_seconds ?? 90));
     paintRule();
   }
 
@@ -206,8 +208,9 @@ function init(root) {
   function aiModelText(m) {
     if (!m) return '학습된 모델 없음(또는 예전 모델) → 학습 전에는 RULE 방식으로 멈춰요.';
     const acc = m.cv_accuracy == null ? '—' : `${m.cv_accuracy}%`;
-    const base = m.baseline_accuracy == null ? '' : ` (찍기 ${m.baseline_accuracy}%)`;
-    return `모델: 샘플 ${m.samples}개 · 실험 ${m.runs}회 · 검증 정확도 ${acc}${base} · ${m.trained_at ?? ''}`;
+    const base = m.baseline_accuracy == null ? '' : ` (모두 한쪽으로 찍으면 ${m.baseline_accuracy}%)`;
+    const fs = m.false_stops == null ? '' : ` · 불합격인데 멈추라 한 횟수 ${m.false_stops}/${m.tested_fails ?? '—'}`;
+    return `모델: 샘플 ${m.samples}개 · 실험 ${m.runs}회 · 정확도 ${acc}${base}${fs} (실험 1개씩 통째로 빼고 시험) · ${m.trained_at ?? ''}`;
   }
   async function loadAi() {
     if (!ai.panel) return;
@@ -218,7 +221,10 @@ function init(root) {
       ai.samples.textContent = `멈춤 샘플 ${data.samples}/${data.min_samples}개`;
       ai.need.textContent = data.enough ? `(실험 ${data.runs}회 · 합격 ${data.holds} / 불합격 ${data.samples - data.holds})`
         : '데이터 부족 — 기준값 만든 양으로 RUNNING: [가루 넣음] 뒤 PAUSE 30초씩 여러 번(일찍도, 늦게도)';
-      ai.model.textContent = aiModelText(data.model);
+      const rule = data.stop_rule;
+      ai.model.textContent = aiModelText(data.model) + (rule
+        ? ` · 멈춤 기준: 합격 확률 ${Math.round(rule.threshold * 100)}% 이상 ${rule.consecutive}초 연속 (비교 실험 중엔 바꾸지 마세요)` : '')
+        + (data.advice ? ` · ${data.advice}` : '');
       ai.train.disabled = Boolean(data.training) || !data.enough;
       ai.train.textContent = data.training ? '학습 중…' : '학습하기';
       if (data.last?.message && !data.training) ai.msg.textContent = data.last.message;
@@ -335,13 +341,13 @@ function init(root) {
   el.powder?.addEventListener('click', () => send('POWDER'));
 
   /* 기준값: 지금 입력한 물·가루 양에 저장된 기준값이 있는지 (RULE 판정에 씀) */
-  let refCache = null;
   async function loadRefs() {
     try {
       const r = await fetch('/api/results', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
       if (r.ok) refCache = (await r.json()).settings ?? null;
     } catch { /* MIC 가 아니면 조용히 */ }
     paintRef();
+    paintModeText();
   }
   function paintRef() {
     if (!el.ref) return;

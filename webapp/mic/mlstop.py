@@ -6,13 +6,15 @@
     RUNNING 의 PAUSE, RULE/AI 의 자동 정지(다시 교반 뒤 정지 포함)마다 샘플 1개.
     RUNNING 에서는 [가루 넣음] 뒤 PAUSE 를 30초 이상 해야 샘플이 됩니다.
 
-정답(라벨) = 멈춘 뒤 30초 확인 결과 (RULE 의 정지 후 확인과 같은 기준)
-    멈추기 직전 3초 평균과 멈춘 뒤 30초 값의 최대 차이(drift)가
-    max(기준값 drift × 1.5, 0.02 V) 이하면 1(합격), 넘으면 0(다시 교반 필요).
+정답(라벨) = 합격/불합격 (RULE·AI·고정 시간의 정지 후 확인과 같은 기준)
+    합격 = 멈춘 순간(직전 3초 평균) 도달률 95~105 %
+           그리고 멈춘 뒤 30초 값의 최대 차이(drift) ≤ max(기준값 drift × 1.5, 0.02 V).
+    (변화만 보면 가루가 바닥에 깔린 채 일찍 멈춰도 '합격'이 되므로 도달률을 같이 봅니다.)
 
-특징 = 멈추기 직전 10초
-    도달률(%) · 10초 흔들림(최대-최소) · 탁도 기울기 · 수온 · (가루 넣은 뒤 교반 시간 ÷ 최소 교반 시간) · 가루(g)
-    전력은 넣지 않습니다(모터가 도는지 확인·전력량 계산에만 씀).
+특징 = 멈추기 직전 10초, 3개만
+    |100 − 도달률| (120 % 도 좋은 값으로 보지 않게) · 10초 흔들림(최대-최소) · 탁도 기울기
+    온도·가루 양·경과 시간은 넣지 않습니다(같은 조건 실험에선 배울 수 없고, 시간은 타이머가 되어 버림).
+    온도는 최소 교반 시간(30~60초) 계산에만 씁니다. 전력은 모터 확인·전력량 계산에만 씁니다.
 
 모델 = 로지스틱 회귀(합격 확률 0~1). 표준화 + L2 + 양/음 균형 가중치.
     scikit-learn 이 있으면 그것으로, 없으면 표준 라이브러리 구현으로(샘플이 수백 개라 몇 초면 끝).
@@ -33,14 +35,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 MODEL_VERSION = 3
-FEATURES = ("reach_rate", "turb_range", "turb_slope", "temp_c", "stir_ratio", "solute_g")
+FEATURES = ("reach_dev", "turb_range", "turb_slope")
 WINDOW_S = 10.0
 DEFAULT_TEMP_C = 25.0
-MIN_SAMPLES = 20
+MIN_SAMPLES = 20        # 이보다 적으면 학습 안 함
+REC_SAMPLES = 40        # 권장: 40개, 합격·불합격 각각 15개 이상
+REC_EACH = 15
+REACH_PCT = 5.0         # 합격: 멈춘 순간 도달률 100 ± 5 % (ref_reach_pct)
+THRESHOLD = 0.9         # AI 멈춤: 합격 확률 ≥ 0.9 가 3초 연속 (ml_threshold / ml_consecutive)
+CONSECUTIVE = 3
 CHECK_S = 30.0          # 멈춘 뒤 확인 시간(ref_check_s)
 DRIFT_FACTOR = 1.5      # 기준 drift × 1.5 (ref_drift_factor)
 DRIFT_MIN_V = 0.02      # 최소 허용 (ref_drift_min_v)
-MIN_STIR_S = 30.0       # 최소 교반 시간 바닥(ref_min_stir_floor_s)
 POST_SLACK_S = 2.0      # 확인 시간이 이만큼 모자라도 씀(기록 주기 오차)
 
 
@@ -64,11 +70,9 @@ def reach_rate(now_v: float, clear_v: Optional[float], ref_v: Optional[float]) -
     return (clear_v - now_v) / (clear_v - ref_v) * 100.0
 
 
-def features(turb: Sequence[Tuple[float, float]], temp_c: Optional[float], solute_g: Optional[float],
-             clear_v: Optional[float], ref_v: Optional[float], stir_s: float,
-             min_stir_s: float) -> Optional[List[float]]:
-    """turb = 최근 10초 [(시각, V)]. 탁도 3개 미만이거나 도달률을 못 구하면 None.
-    stir_s = 가루 넣은 뒤 모터가 돈 시간, min_stir_s = 온도 보정 최소 교반 시간."""
+def features(turb: Sequence[Tuple[float, float]], clear_v: Optional[float],
+             ref_v: Optional[float]) -> Optional[List[float]]:
+    """turb = 최근 10초 [(시각, V)] → [|100 − 도달률|, 흔들림, 기울기]. 탁도 3개 미만이거나 도달률 못 구하면 None."""
     if len(turb) < 3:
         return None
     vals = [v for _, v in turb]
@@ -76,11 +80,7 @@ def features(turb: Sequence[Tuple[float, float]], temp_c: Optional[float], solut
     rate = reach_rate(sum(tail) / len(tail), clear_v, ref_v)
     if rate is None:
         return None
-    return [
-        rate, max(vals) - min(vals), _slope(turb),
-        DEFAULT_TEMP_C if temp_c is None else float(temp_c),
-        float(stir_s) / max(float(min_stir_s), 1.0), float(solute_g or 0.0),
-    ]
+    return [abs(100.0 - rate), max(vals) - min(vals), _slope(turb)]
 
 
 def drift_allow(ref_drift_v: Optional[float], factor: float = DRIFT_FACTOR, min_v: float = DRIFT_MIN_V) -> float:
@@ -151,7 +151,7 @@ def _find_ref(refs: Any, water_l: Any, solute_g: Any) -> Optional[Dict[str, Any]
 def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs: Any = None,
                   clear_water_v: Optional[float] = None, check_s: float = CHECK_S,
                   factor: float = DRIFT_FACTOR, min_v: float = DRIFT_MIN_V,
-                  min_stir_s: float = MIN_STIR_S) -> List[Dict[str, Any]]:
+                  reach_pct: float = REACH_PCT) -> List[Dict[str, Any]]:
     """실험 하나 → 멈춘 순간마다 {features, label, at_s, drift}. 기준값·맹물 값이 없으면 []."""
     ref = summary.get("reference") if isinstance(summary.get("reference"), dict) else None
     saved = _find_ref(refs, summary.get("water_l"), summary.get("solute_g"))
@@ -164,7 +164,7 @@ def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs:
     con = _ro(db_path)
     try:
         rows = con.execute("SELECT channel, elapsed_s, value FROM readings WHERE batch_id = ? AND status = 'OK' "
-                           "AND value IS NOT NULL AND channel IN ('turbidity_top','turbidity_bottom','temp_c') "
+                           "AND value IS NOT NULL AND channel IN ('turbidity_top','turbidity_bottom') "
                            "ORDER BY elapsed_s, id", (batch_id,)).fetchall()
         last_t = max([float(r[1] or 0) for r in rows] or [0.0])
         offs = _off_intervals(con, batch_id, last_t)
@@ -184,13 +184,9 @@ def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs:
         clear_v = clear_water_v
     if clear_v is None:
         return []
-    powder_on = _to_on(powder_at, offs) or 0.0
-    fusion = summary.get("fusion") if isinstance(summary.get("fusion"), dict) else {}
-    min_on = max(float(fusion.get("effective_min_stir_s") or 0.0), float(min_stir_s))
     allow = drift_allow(ref.get("drift_v"), factor, min_v)
     turb_ch = "turbidity_top" if any(r[0] == "turbidity_top" for r in rows) else "turbidity_bottom"
     turb = [(float(t or 0), float(v)) for ch, t, v in rows if ch == turb_ch]
-    temp = [(float(t or 0), float(v)) for ch, t, v in rows if ch == "temp_c"]
     out = []
     for a, b in offs:
         if powder and a <= powder_at:
@@ -202,16 +198,15 @@ def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs:
             continue
         base = sum(before) / len(before)
         drift = max(abs(v - base) for v in post)
-        on_a = _to_on(a, offs)
         win = [(t, v) for t, v in turb if a - WINDOW_S < t <= a]
-        temps = [v for t, v in temp if t <= a]
-        stir_s = max(0.0, (a if on_a is None else on_a) - powder_on)
-        f = features(win, temps[-1] if temps else None, summary.get("solute_g"), float(clear_v),
-                     float(ref["turb_v"]), stir_s, min_on)
+        f = features(win, float(clear_v), float(ref["turb_v"]))
         if f is None:
             continue
+        rate = reach_rate(base, float(clear_v), float(ref["turb_v"]))
+        reached = rate is not None and abs(rate - 100.0) <= reach_pct
         out.append({"batch_id": batch_id, "at_s": round(a, 1), "features": f, "drift": round(drift, 4),
-                    "allow": round(allow, 4), "label": 1 if drift <= allow else 0,
+                    "allow": round(allow, 4), "reach_rate": None if rate is None else round(rate, 1),
+                    "label": 1 if reached and drift <= allow else 0,
                     "mode": summary.get("control_mode")})
     return out
 
@@ -312,8 +307,17 @@ def predict(model: Dict[str, Any], f: Sequence[float]) -> float:
 # --------------------------------------------------------------------------- #
 # 학습 · 저장 · 상태
 # --------------------------------------------------------------------------- #
-def train(db_path: str, model_path: str, *, threshold: float = 0.6, consecutive: int = 2,
-          min_samples: int = MIN_SAMPLES, folds: int = 5, epochs: int = 400,
+def advice(samples: int, passes: int) -> Optional[str]:
+    """권장(40개, 합격·불합격 각 15개 이상)에 못 미치면 안내 문구. 학습은 20개부터 됩니다."""
+    fails = samples - passes
+    if samples >= REC_SAMPLES and passes >= REC_EACH and fails >= REC_EACH:
+        return None
+    return "권장: 샘플 {}개 이상, 합격·불합격 각각 {}개 이상 (지금 {}개 · 합격 {} · 불합격 {})".format(
+        REC_SAMPLES, REC_EACH, samples, passes, fails)
+
+
+def train(db_path: str, model_path: str, *, threshold: float = THRESHOLD, consecutive: int = CONSECUTIVE,
+          min_samples: int = MIN_SAMPLES, epochs: int = 400,
           clock: Any = time.time, **kw: Any) -> Dict[str, Any]:
     samples = collect(db_path, **kw)
     runs = sorted({x["batch_id"] for x in samples})
@@ -324,27 +328,32 @@ def train(db_path: str, model_path: str, *, threshold: float = 0.6, consecutive:
                 "message": "데이터 부족: 멈춤 샘플 {}/{}개 (실험 {}회)".format(len(samples), min_samples, len(runs))}
     if holds == 0 or holds == len(samples):
         return {"ok": False, "reason": "one_class", "samples": len(samples), "runs": len(runs),
-                "message": "멈춘 뒤 30초 확인 결과가 전부 '{}' 입니다. 일찍 멈춘(불합격) 경우와 충분히 섞인(합격) 경우가 둘 다 있어야 배울 수 있어요."
+                "message": "멈춘 뒤 확인 결과가 전부 '{}' 입니다. 일찍 멈춘(불합격) 경우와 충분히 섞인(합격) 경우가 둘 다 있어야 배울 수 있어요."
                 .format("합격" if holds else "불합격")}
-    k = max(2, min(folds, len(runs)))
-    correct = total = 0
-    for fold in range(k):
-        test = set(runs[fold::k])
-        tr = [x for x in samples if x["batch_id"] not in test]
-        te = [x for x in samples if x["batch_id"] in test]
+    # 정확도: 실험 1개를 통째로 빼고 나머지로 학습 → 뺀 실험을 맞혀 봄 (같은 실험 샘플이 섞이면 부풀려짐)
+    correct = total = false_stops = tested_fails = 0
+    for run in runs:
+        tr = [x for x in samples if x["batch_id"] != run]
+        te = [x for x in samples if x["batch_id"] == run]
         if not te or len({x["label"] for x in tr}) < 2:
             continue
         m = _fit_any([x["features"] for x in tr], [x["label"] for x in tr], epochs)
         for x in te:
-            correct += int((predict(m, x["features"]) >= 0.5) == bool(x["label"]))
+            p = predict(m, x["features"])
+            correct += int((p >= 0.5) == bool(x["label"]))
             total += 1
+            if not x["label"]:
+                tested_fails += 1
+                false_stops += int(p >= threshold)      # 불합격인데 '멈춰도 된다'고 한 횟수
     model = _fit_any([x["features"] for x in samples], [x["label"] for x in samples], epochs)
     info = {
         "version": MODEL_VERSION, "features": list(FEATURES), "threshold": threshold, "consecutive": consecutive,
         "samples": len(samples), "runs": len(runs), "holds": holds, "drifts": len(samples) - holds,
-        "check_s": float(kw.get("check_s", CHECK_S)), "cv_folds": k,
+        "check_s": float(kw.get("check_s", CHECK_S)), "cv": "leave_one_run_out", "cv_folds": len(runs),
         "cv_accuracy": round(100.0 * correct / total, 1) if total else None, "cv_tested": total,
         "baseline_accuracy": round(100.0 * max(holds, len(samples) - holds) / len(samples), 1),
+        "false_stops": false_stops, "tested_fails": tested_fails,
+        "advice": advice(len(samples), holds),
         "trained_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock())),
     }
     data = dict(model, **info)
@@ -354,9 +363,12 @@ def train(db_path: str, model_path: str, *, threshold: float = 0.6, consecutive:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=1)
     os.replace(tmp, model_path)
-    return dict(info, ok=True, engine=model.get("engine"),
-                message="학습 완료: 멈춤 샘플 {}개(실험 {}회) · 검증 정확도 {}%".format(
-                    info["samples"], info["runs"], "—" if info["cv_accuracy"] is None else info["cv_accuracy"]))
+    msg = "학습 완료: 샘플 {}개(실험 {}회) · 정확도 {}% (모두 '{}'로 찍으면 {}%) · 불합격인데 멈추라 한 횟수 {}/{}".format(
+        info["samples"], info["runs"], "—" if info["cv_accuracy"] is None else info["cv_accuracy"],
+        "합격" if holds * 2 >= len(samples) else "불합격", info["baseline_accuracy"], false_stops, tested_fails)
+    if info["advice"]:
+        msg += " · " + info["advice"]
+    return dict(info, ok=True, engine=model.get("engine"), message=msg)
 
 
 def load(model_path: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -377,8 +389,8 @@ def load(model_path: Optional[str]) -> Optional[Dict[str, Any]]:
 def public_info(model: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if not model:
         return None
-    keys = ("samples", "runs", "holds", "drifts", "cv_folds", "cv_accuracy", "cv_tested", "baseline_accuracy",
-            "check_s", "threshold", "consecutive", "engine", "trained_at")
+    keys = ("samples", "runs", "holds", "drifts", "cv", "cv_folds", "cv_accuracy", "cv_tested", "baseline_accuracy",
+            "false_stops", "tested_fails", "advice", "check_s", "threshold", "consecutive", "engine", "trained_at")
     out = {k: model.get(k) for k in keys}
     out["weights"] = {name: round(w, 3) for name, w in zip(FEATURES, model.get("weights") or [])}
     return out
@@ -386,6 +398,8 @@ def public_info(model: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
 
 def status(db_path: str, model_path: Optional[str], min_samples: int = MIN_SAMPLES, **kw: Any) -> Dict[str, Any]:
     samples = collect(db_path, **kw)
+    holds = sum(x["label"] for x in samples)
     return {"samples": len(samples), "runs": len({x["batch_id"] for x in samples}),
-            "holds": sum(x["label"] for x in samples), "min_samples": min_samples,
+            "holds": holds, "min_samples": min_samples, "rec_samples": REC_SAMPLES, "rec_each": REC_EACH,
+            "advice": advice(len(samples), holds),
             "enough": len(samples) >= min_samples, "model": public_info(load(model_path))}

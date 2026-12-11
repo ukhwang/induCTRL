@@ -184,6 +184,78 @@ class ReferenceStopTests(unittest.TestCase):
         self.assertIsNone(ctl.ref)
 
 
+class ThirdReviewTests(unittest.TestCase):
+    def test_allowance_from_reference_noise(self):
+        refs = [{"water_l": 1.0, "solute_g": 100.0, "turb_v": 2.4, "drift_v": 0.05, "noise_v": 0.01, "n": 3}]
+        agent, clock, db, pwm, ctl, queue = build(refs=refs)
+        self.assertAlmostEqual(ev(db, "reference_used")[0]["allow_v"], 0.015)    # 기준 흔들림 × 1.5
+
+    def test_min_stir_clamped_30_to_60(self):
+        agent, clock, db, pwm, ctl, queue = build(min_stir_seconds=10)
+        self.assertEqual(ctl._ref_min_stir(), 30.0)
+        ctl.s["min_stir_seconds"] = 200
+        self.assertEqual(ctl._ref_min_stir(), 60.0)
+
+    def test_stop_without_reach_fails_check_and_restirs(self):
+        agent, clock, db, pwm, ctl, queue = build(clear_water_v=4.1)
+        db.turb = lambda t: 2.4
+        step(agent, clock, db, 40)                                   # 기준값 판정으로 정지
+        self.assertEqual(pwm.stops, 1)
+        db.turb = lambda t: 3.25                                     # (가정) 멈춘 순간 도달률 50 %
+        ctl.stop_sent, ctl.phase = True, "verify"
+        ctl._begin_verify()
+        self.assertFalse(ctl.stop_reach_ok)
+        step(agent, clock, db, 1)
+        self.assertEqual(len(ev(db, "restir_started")), 1)          # 변화가 없어도 도달률 밖이면 불합격
+        self.assertAlmostEqual(ev(db, "restir_started")[0]["reach_rate"], 50.0, delta=1)
+
+    def _timed(self, drift):
+        agent, clock, db, pwm, ctl, queue = build(mode="timed", clear_water_v=4.1, timed_seconds=40)
+        db.turb = lambda t: 2.4
+        db.drift = drift
+
+        def hook():
+            db.off = ctl.stop_sent and ctl.phase == "verify"
+        step(agent, clock, db, 39, hook)
+        self.assertEqual(pwm.stops, 0)                               # 도달·안정이어도 시간 전엔 안 멈춤
+        step(agent, clock, db, 60, hook)
+        self.assertEqual(pwm.stops, 1)
+        self.assertEqual(ev(db, "restir_started"), [])               # 고정 시간은 다시 교반 없음
+        return ev(db, "run_summary")[-1]
+
+    def test_timed_mode_pass(self):
+        s = self._timed(0.0)
+        self.assertEqual((s["stop_reason"], s["quality"]), ("fixed_time", "ok"))
+
+    def test_timed_mode_fail_recorded(self):
+        s = self._timed(0.3)
+        self.assertEqual((s["stop_reason"], s["quality"]), ("fixed_time", "fail"))
+
+    def test_reference_noise_saved(self):
+        path = make([("a", 2.40), ("b", 2.42), ("c", 2.44)])
+        ok, msg, ref = results.reference_from_runs(path, ["a", "b", "c"])
+        self.assertIsNotNone(ref["noise_v"])
+
+    def test_fair_compare_wh_per_pass_and_reference_excluded(self):
+        def r(rid, mode, q, wh):
+            return {"id": rid, "material": "caco3_top", "control_mode": mode, "has_summary": True, "on_s": 30,
+                    "energy_wh": wh, "stop_reason": "x", "water_l": 1.0, "solute_g": 100,
+                    "wh_per_100g": wh, "label": "", "created_at": "", "finished": True, "final_status": "X",
+                    "decided_at_s": None, "quality": q}
+        runs = [r("t1", "timed", "ok", 0.2), r("t2", "timed", "fail", 0.2), r("u1", "rule", "ok", 0.1),
+                r("u2", "rule", "fail", 0.1), r("u3", "rule", "ok", 0.1), r("ref", "fixed", "ok", 0.9)]
+        settings = {"references": [{"water_l": 1, "solute_g": 100, "turb_v": 2.4, "runs": ["ref"]}]}
+        item = results.compare(runs, results.reference_run_ids(settings))[0]
+        fair = item["fair"]
+        self.assertEqual(fair["modes"]["timed"], {"runs": 2, "passes": 1, "total_wh": 0.4, "wh_per_pass": 0.4})
+        self.assertEqual(fair["modes"]["rule"]["wh_per_pass"], 0.15)      # 0.3 Wh ÷ 합격 2회
+        self.assertEqual(fair["saved_pct"]["rule"], 62.5)
+        self.assertIsNone(item["fixed"])                                   # 기준값 실험은 비교에서 빠짐
+        page = results.render_page(runs, settings)
+        self.assertIn("합격 1회당 전력량", page)
+        self.assertIn("62.5% 절약", page)
+
+
 class PassCountTests(unittest.TestCase):
     def test_compare_shows_n_of_m(self):
         def r(rid, mode, q):

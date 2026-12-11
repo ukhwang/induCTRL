@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 CSV_CHANNELS = ("turbidity_top", "conductivity", "temp_c", "power_w", "motor_on")
-MODE_TEXT = {"fixed": "RUNNING(작업자 판단)", "rule": "RULE(자동 정지)", "ai": "AI(지도학습)"}
+MODE_TEXT = {"fixed": "RUNNING(작업자 판단)", "timed": "고정 시간(비교용)", "rule": "RULE(자동 정지)", "ai": "AI(지도학습)"}
 MATERIAL_TEXT = {"saltwater": "소금물", "caco3": "탄산칼슘", "caco3_top": "탄산칼슘(상부 탁도)",
                  "caco3_bottom": "탄산칼슘(하부 탁도)"}
 REASON_TEXT = {
@@ -67,6 +67,9 @@ SETTINGS_FIELDS = (
     ("ref_hold_s", ("control", "ref_hold_s"), "기준값: 조건 유지 시간 (초)", 0.0, 120.0),
     ("ref_check_s", ("control", "ref_check_s"), "기준값: 정지 후 확인 시간 (초)", 5.0, 120.0),
     ("ref_drift_factor", ("control", "ref_drift_factor"), "기준값: 기준 실험보다 몇 배 빨리 변하면 다시 교반", 1.0, 10.0),
+    ("timed_seconds", ("control", "timed_seconds"), "고정 시간 모드: 돌리는 시간 (초)", 10.0, 1200.0),
+    ("ml_threshold", ("control", "ml_threshold"), "AI 멈춤: 합격 확률 기준 (0~1, 비교 실험 전에 정하기)", 0.5, 0.99),
+    ("ml_consecutive", ("control", "ml_consecutive"), "AI 멈춤: 몇 초 연속", 1.0, 30.0),
 )
 
 # 비우면 '안 씀'(null)으로 저장되는 칸
@@ -212,7 +215,39 @@ def _amount(r: Optional[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
         return None
 
 
-def compare(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def reference_run_ids(settings: Optional[Dict[str, Any]]) -> set:
+    """기준값을 만드는 데 쓴 실험 id (비교에서 뺌)."""
+    out = set()
+    for ref in (settings or {}).get("references") or []:
+        if isinstance(ref, dict):
+            out.update(str(i) for i in ref.get("runs") or [])
+    return out
+
+
+def _fair(mine: List[Dict[str, Any]], want: Any) -> Optional[Dict[str, Any]]:
+    """공평 비교: 같은 양에서 모드마다 '전체 전력량(실패·다시 교반 포함) ÷ 합격 횟수'. 기준 = 고정 시간(TIMED)."""
+    timed = [r for r in mine if r["control_mode"] == "timed"]
+    amount = _amount(timed[0]) if timed else want
+    if amount is None:
+        return None
+    modes = {}
+    for m in ("timed", "rule", "ai"):
+        rs = [r for r in mine if r["control_mode"] == m and _amount(r) == amount and r.get("quality") in ("ok", "fail")]
+        passes = sum(1 for r in rs if r["quality"] == "ok")
+        total = sum(float(r.get("energy_wh") or 0.0) for r in rs)
+        modes[m] = {"runs": len(rs), "passes": passes, "total_wh": round(total, 4),
+                    "wh_per_pass": round(total / passes, 4) if passes else None}
+    if not any(v["runs"] for v in modes.values()):
+        return None
+    base = modes["timed"]["wh_per_pass"]
+    saved = {}
+    for m in ("rule", "ai"):
+        v = modes[m]["wh_per_pass"]
+        saved[m] = round(100.0 * (base - v) / base, 1) if base and v is not None else None
+    return {"water_l": amount[0], "solute_g": amount[1], "modes": modes, "saved_pct": saved}
+
+
+def compare(runs: List[Dict[str, Any]], exclude: Any = ()) -> List[Dict[str, Any]]:
     """재료마다 RUNNING(작업자 판단) · RULE · AI 1개씩. RUNNING 을 기준으로 시간·에너지 차이(%).
 
     RULE/AI 는 기준(RUNNING)과 물·가루 양이 같은 실험 중 최신을 먼저 고르고,
@@ -221,7 +256,8 @@ def compare(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     out = []
     for material in ("saltwater", "caco3_top", "caco3", "caco3_bottom"):
         mine = [r for r in runs if r["material"] == material and r["has_summary"] and r["on_s"]
-                and r.get("stop_reason") != "no_material" and r.get("solute_g") != 0]   # 맑은 물 실험은 비교에서 뺌
+                and r.get("stop_reason") != "no_material" and r.get("solute_g") != 0   # 맑은 물 실험은 비교에서 뺌
+                and r["id"] not in exclude]                                           # 기준값 실험도 뺌
         if not mine:
             continue
         base = next((r for r in mine if r["control_mode"] == "fixed"), None)
@@ -253,7 +289,8 @@ def compare(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                                       for m, v in match.items()),
                 "wh_per_100g": {m: (pick[m] or {}).get("wh_per_100g") for m in ("fixed", "rule", "ai")},
                 "pass": {}}
-        for m in ("fixed", "rule", "ai"):           # 실패도 빼지 않고 'N회 중 M회 합격'
+        item["fair"] = _fair(mine, want)
+        for m in ("fixed", "timed", "rule", "ai"):  # 실패도 빼지 않고 'N회 중 M회 합격'
             same = [r for r in mine if r["control_mode"] == m and r.get("quality") in ("ok", "fail")
                     and (want is None or _amount(r) == want)]
             item["pass"][m] = {"ok": sum(1 for r in same if r["quality"] == "ok"), "total": len(same)}
@@ -470,7 +507,16 @@ def _run_reference(con: sqlite3.Connection, bid: str, summary: Dict[str, Any]) -
     at_stop = [v for t, v in pts if end - 3.0 < t <= end] or tail[-3:]
     ref_stop = sum(at_stop) / len(at_stop)
     post = [v for t, v in pts if end < t <= end + REF_POST_S]
+    ranges = []                                   # 다 섞였을 때 10초 흔들림(2초씩 밀며) → 중앙값
+    t0 = end - REF_TAIL_S
+    while t0 + 10.0 <= end + 1e-9:
+        win = [v for t, v in pts if t0 < t <= t0 + 10.0]
+        if len(win) >= 5:
+            ranges.append(max(win) - min(win))
+        t0 += 2.0
+    ranges.sort()
     return {"turb_v": sum(tail) / len(tail),
+            "noise_v": ranges[len(ranges) // 2] if ranges else None,
             "drift_v": max(abs(v - ref_stop) for v in post) if len(post) >= 5 else None,
             "post_s": (max(t for t, _ in pts) - end) if post else 0.0}
 
@@ -509,11 +555,13 @@ def reference_from_runs(db_path: str, ids: List[str]) -> Tuple[bool, str, Option
         return False, "물·가루 양이 같은 실험끼리만 골라 주세요.", None
     water, solute = amounts.pop()
     drifts = [f["drift_v"] for f in found if f["drift_v"] is not None]
+    noises = [f["noise_v"] for f in found if f.get("noise_v") is not None]
     vals = [f["turb_v"] for f in found]
     mean = sum(vals) / len(vals)
     ref = {"water_l": water, "solute_g": solute, "turb_v": round(mean, 4),
            "spread_pct": round((max(vals) - min(vals)) / mean * 100.0, 2) if mean else None,
            "drift_v": round(sum(drifts) / len(drifts), 4) if drifts else None,
+           "noise_v": round(sum(noises) / len(noises), 4) if noises else None,
            "n": len(found), "runs": ids, "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M")}
     note = "" if len(found) >= 3 else " (3회 이상 권장)"
     if not drifts:
@@ -846,10 +894,31 @@ def render_reference_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], 
             .replace("@@FACTOR@@", _fmt(settings.get("ref_drift_factor") or 1.5, 1)))
 
 
+def _fair_html(fair: Optional[Dict[str, Any]]) -> str:
+    """공평 비교 표: 전체 전력량(실패 포함) ÷ 합격 횟수, 고정 시간 대비."""
+    if not fair:
+        return ("<p class='muted'>공평 비교: 고정 시간 · RULE · AI 를 같은 양으로 번갈아 돌리면 "
+                "'전체 전력량 ÷ 합격 횟수'로 비교합니다. (기준값 만든 실험은 빼요)</p>")
+    names = (("timed", "고정 시간"), ("rule", "RULE"), ("ai", "AI"))
+    md = fair["modes"]
+    row = lambda f: "".join("<td>{}</td>".format(f(md[m], m)) for m, _ in names)   # noqa: E731
+    saved = fair.get("saved_pct") or {}
+    return ("<h4>공평 비교 (물 {} L · 가루 {} g · 기준값 실험 제외)</h4><table><tr><th></th>{}</tr>"
+            "<tr><td>실험 · 합격</td>{}</tr><tr><td>전체 전력량 (실패·다시 교반 포함)</td>{}</tr>"
+            "<tr><td><b>합격 1회당 전력량</b></td>{}</tr><tr><td>고정 시간 대비</td>{}</tr></table>").format(
+        _fmt(fair.get("water_l"), 2), _fmt(fair.get("solute_g"), 0),
+        "".join("<th>{}</th>".format(n) for _, n in names),
+        row(lambda v, m: "{}회 중 {}회".format(v["runs"], v["passes"]) if v["runs"] else "—"),
+        row(lambda v, m: _fmt(v["total_wh"], 3) + " Wh" if v["runs"] else "—"),
+        row(lambda v, m: "<b>{} Wh</b>".format(_fmt(v["wh_per_pass"], 3)) if v["wh_per_pass"] is not None
+            else ("합격 0회" if v["runs"] else "—")),
+        row(lambda v, m: "기준" if m == "timed" and v["runs"] else _pct(saved.get(m)) if saved.get(m) is not None else "—"))
+
+
 def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: str = "", ok: bool = True) -> str:
     e = html.escape
     cards = []
-    for item in compare(runs):
+    for item in compare(runs, reference_run_ids(settings)):
         heads, trow, erow, grow, srow, crow, prow = [], [], [], [], [], [], []
         for m, name in (("fixed", "RUNNING"), ("rule", "RULE"), ("ai", "AI")):
             r = item[m]
@@ -882,7 +951,7 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
                 if r and (item.get("amount_match") or {}).get(m) is False:
                     parts.append("{} {} L · {} g".format(name, _fmt(r.get("water_l"), 2), _fmt(r.get("solute_g"), 0)))
             sub += "<p class='warn'>넣은 양이 다름 — {} (참고용 비교)</p>".format(e(" · ".join(parts)))
-        body = sub + body
+        body = sub + _fair_html(item.get("fair")) + body
         if not item["fixed"]:
             body += "<p class='muted'>비교 기준이 되려면 RUNNING(작업자 판단)을 한 번 돌려 주세요.</p>"
         cards.append("<section class='card'><h3>{}</h3>{}</section>".format(
