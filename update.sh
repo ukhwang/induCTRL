@@ -30,11 +30,16 @@ if os.path.exists(mine_p):
     for k in ("conductivity_max_range", "window_seconds", "hold_seconds", "min_stir_seconds"):
         if (mine.get("decision") or {}).get(k) is not None:
             new["decision"][k] = mine["decision"][k]
+    for ch, old in (mine.get("channels") or {}).items():   # 센서 배율·주소(예: 탁도 scale 0.1)
+        if ch in new.get("channels", {}) and isinstance(old, dict):
+            for k in ("scale", "offset", "address_zero_based", "register_type", "word_order"):
+                if old.get(k) is not None:
+                    new["channels"][ch][k] = old[k]
     for mat in ("saltwater", "caco3", "caco3_top"):
         for k, v in ((mine.get("decision") or {}).get(mat) or {}).items():
             if v is not None and mat in new["decision"]:
                 new["decision"][mat][k] = v
     json.dump(new, open(new_p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    print("내 설정(온도 주소·기준값) 다시 넣음")
+    print("내 설정(온도 주소·센서 배율·기준값) 다시 넣음")
 PY
 git log -1 --format="지금 버전: %h  %s"
