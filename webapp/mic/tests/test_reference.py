@@ -336,6 +336,49 @@ class ClearAndSettleTests(unittest.TestCase):
         self.assertFalse(ctl.active)                                 # 1분 지나면 끝
 
 
+class ReferenceAutoStopTests(unittest.TestCase):
+    def _run(self, settles=True, **control):
+        clock = Clock()
+        db = RefDb(clock)
+        pwm = Pwm()
+        cfg = {"stale_decision_s": 1000, "after_stop_record_s": 0, "clear_water_v": 4.1, "settle_minutes": 5}
+        cfg.update(control)
+        ctl = AutoControl(pwm=pwm, db=db, settings=control_settings({"control": cfg}), clock=clock,
+                          log=lambda _m: None)
+        queue = FakeQueue([{"id": 1, "action": "START", "payload": {
+            "material": "caco3_top", "control_mode": "fixed", "purpose": "reference", "water_l": 1.0,
+            "solute_g": 100}}])
+        agent = Agent(queue=queue, runner=FakeRunner(), pwm=pwm, mode="observe", db_path=None, clock=clock,
+                      sleep=lambda _s: None, log=lambda _m: None, control=ctl)
+        agent.start()
+        agent.tick()
+        db.turb = lambda t: 2.4
+        step(agent, clock, db, 20)
+        queue.commands.append({"id": 2, "action": "PAUSE", "payload": {}})
+        step(agent, clock, db, 1)
+        paused_at = clock.t
+        db.turb = (lambda t: 2.4 if t < paused_at + 40 else 4.12) if settles else (lambda t: 2.4)
+        step(agent, clock, db, 30)
+        info = ctl.settle_info()
+        self.assertEqual(info["kind"], "reference")
+        self.assertAlmostEqual(info["diff_v"], -1.7, places=2)
+        return agent, clock, db, ctl
+
+    def test_auto_stop_when_back_near_clear_water(self):
+        agent, clock, db, ctl = self._run()
+        step(agent, clock, db, 20)
+        s = ev(db, "run_summary")[-1]
+        self.assertEqual(s["stop_reason"], "reference_settled")
+        self.assertEqual(s["purpose"], "reference")
+        self.assertAlmostEqual(ev(db, "settled")[0]["seconds"], 42, delta=3)
+        self.assertFalse(ctl.active)                                # 기준 실험 뒤엔 대기 시간 기록 안 함
+
+    def test_timeout_stops_and_notes(self):
+        agent, clock, db, ctl = self._run(settles=False, ref_settle_max_s=60)
+        step(agent, clock, db, 40)
+        self.assertEqual(ev(db, "run_summary")[-1]["stop_reason"], "reference_settle_timeout")
+
+
 class PassCountTests(unittest.TestCase):
     def test_compare_shows_n_of_m(self):
         def r(rid, mode, q):

@@ -29,7 +29,10 @@ REASON_TEXT = {
     "sensor_stale": "센서 끊김 안전 정지",
     "manual_or_exit": "정지 버튼 (작업자)",
     "no_material": "섞을 재료 없음(맑은 물)",
-    "restir_limit": "재교반 최대 도달(5회 다 씀)",
+    "restir_limit": "다시 교반 횟수 다 씀",
+    "reference_settled": "가라앉음 → 자동 STOP(기준)",
+    "reference_settle_timeout": "가라앉기 시간 초과 → STOP",
+    "clear_done": "맹물 30초 끝",
 }
 
 # 화면에서 바꿀 수 있는 값: (키, 설정 경로, 이름, 최소, 최대)

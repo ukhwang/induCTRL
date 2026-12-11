@@ -379,6 +379,13 @@ function init(root) {
     const left = Math.max(0, Math.round(info.left_s ?? 0));
     const mmss = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
     const diff = Number.isFinite(info.diff_v) ? ` · 맹물 값과 차이 ${info.diff_v >= 0 ? '+' : ''}${info.diff_v.toFixed(3)} V` : ' · 맹물 값 없음';
+    if (info.kind === 'reference') {
+      const t = !Number.isFinite(info.diff_v) ? '가라앉는 중… 맹물 값이 없어 직접 STOP 해 주세요'
+        : `가라앉는 중… 맹물 값까지 ${Math.abs(info.diff_v).toFixed(3)} V (±${info.near_v ?? 0.05} V 안이면 자동 STOP) · 기다린 ${Math.round(info.waited_s ?? 0)}초 · 최대 ${mmss} 남음`;
+      if (settleBox.textContent !== t) settleBox.textContent = t;
+      settleBox.dataset.ready = info.near ? 'true' : 'false';
+      return;
+    }
     const ready = info.near || left === 0;
     const text = ready ? `준비 완료 ✓ (맹물 값 ±${info.near_v ?? 0.05} V 안)${diff} · 남은 대기 ${mmss} · 바로 START 해도 돼요`
       : `가라앉는 중 · 남은 시간 ${mmss}${diff}`;

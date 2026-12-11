@@ -28,7 +28,8 @@ const DONE_TEXT = {
 const REASON = {
   mix_complete: '다 섞여서 자동 정지', fixed_time: '정해진 시간 끝', max_run_time: '최대 시간 안전 정지',
   sensor_stale: '센서 끊김 안전 정지', manual_or_exit: '정지 버튼 (작업자)', no_material: '섞을 재료 없음(맑은 물)',
-  restir_limit: '다시 교반 횟수 다 씀', 
+  restir_limit: '다시 교반 횟수 다 씀', reference_settled: '가라앉음 → 자동 STOP(기준)',
+  reference_settle_timeout: '가라앉기 시간 초과 → STOP', clear_done: '맹물 30초 끝', settle_done: '대기 시간 끝',
 };
 const COLOR = { mi: '#2c5544', turb: '#36745e', power: '#7a5a1f', temp: '#b84b23', cond: '#2f5f8a' };
 const TURB_SMOOTH_S = 3;

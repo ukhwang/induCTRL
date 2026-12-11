@@ -32,6 +32,8 @@ DEFAULT_CONTROL = {
     "clear_run_s": 30.0,        # 맹물 모드: 이만큼 돌리고 멈춘 뒤 맑은 물 값·흔들림을 자동 저장
     "settle_minutes": 0.0,      # 가라앉히기(W분): 실험이 끝나면 모터 끈 채 이 시간 동안 탁도를 지켜봄. 0 = 끔
     "settle_near_v": 0.05,      # 맑은 물 값과 이만큼 이내면 '준비 완료'
+    "ref_settle_hold_s": 3.0,   # 기준 모드: PAUSE 뒤 맑은 물 값 근처가 이만큼 이어지면 자동 STOP
+    "ref_settle_max_s": 600.0,  # 기준 모드: PAUSE 뒤 이 시간이 지나도 안 가라앉으면 STOP(기록에 남김)
     "timed_seconds": 90.0,      # 고정 시간(TIMED) 비교 모드: [가루 넣음](없으면 START) 뒤 이 시간 돌리고 정지 → 30초 확인
     "motor_rated_w": 24.0,      # 전력 센서가 없어 에너지 = 정격 전력 × 켜진 시간 으로 추정
     "high_pct": 90,             # ai: 처음 빠르게
@@ -797,6 +799,10 @@ class AutoControl:
             return self._settle_step(now)
 
         if self.paused:
+            if self.purpose == "reference" and not self.stop_sent:
+                self._reference_settle_step(now)  # 기준 모드: 가라앉아 맹물 값 근처면 자동 STOP
+                if self.stop_sent:
+                    return {"auto_stop": True, "reason": self.stop_reason, "stop_ok": True}
             return None                           # 일시정지: 기록만 계속, 정지 판단은 하지 않음
         if not self.stop_sent and hasattr(self.db, "latest_value") and self._recheck_channel():
             value = self.db.latest_value(self.batch_id, self._recheck_channel())
@@ -1207,6 +1213,7 @@ class AutoControl:
     def resume(self) -> Dict[str, Any]:
         if not (self.active and self.paused):
             return {"ok": False, "message": "일시정지 상태가 아닙니다."}
+        self.settle_near_since = None
         if self.resumes_left() <= 0:
             return {"ok": False, "message": "다시 시작은 최대 {}번입니다. STOP 으로 실험을 끝내 주세요.".format(
                 int(self.s.get("max_resumes", 5) or 0))}
@@ -1272,7 +1279,37 @@ class AutoControl:
             return {"auto_stop": True, "reason": "settle_done", "stop_ok": True}
         return None
 
+    def _reference_settle_step(self, now: float) -> None:
+        waited = now - (self.paused_at or now)
+        ch = self._recheck_channel()
+        value = self.db.latest_value(self.batch_id, ch) if ch and hasattr(self.db, "latest_value") else None
+        clear = self.s.get("clear_water_v")
+        if value is not None and isinstance(clear, (int, float)):
+            self.settle_diff = float(value) - float(clear)
+            if abs(self.settle_diff) <= float(self.s["settle_near_v"]):
+                if self.settle_near_since is None:
+                    self.settle_near_since = now
+                if now - self.settle_near_since >= float(self.s["ref_settle_hold_s"]):
+                    self.settled_at = waited
+                    self.db.add_event(self.batch_id, EV_SETTLED, now - self.started, {
+                        "seconds": round(waited, 1), "diff_v": round(self.settle_diff, 4)})
+                    self._stop("reference_settled", {"settle_s": round(waited, 1)})
+                    return
+            else:
+                self.settle_near_since = None
+        if waited >= float(self.s["ref_settle_max_s"]):
+            self._stop("reference_settle_timeout", {"waited_s": round(waited, 1),
+                                                    "diff_v": None if self.settle_diff is None
+                                                    else round(self.settle_diff, 4)})
+
     def settle_info(self) -> Optional[Dict[str, Any]]:
+        if self.active and self.purpose == "reference" and self.paused and not self.stop_sent:
+            waited = self._clock() - (self.paused_at or self._clock())
+            return {"kind": "reference", "left_s": round(max(0.0, float(self.s["ref_settle_max_s"]) - waited), 1),
+                    "waited_s": round(waited, 1),
+                    "diff_v": None if self.settle_diff is None else round(self.settle_diff, 4),
+                    "near": self.settle_near_since is not None, "near_v": float(self.s["settle_near_v"]),
+                    "settled_at_s": None}
         if not self.active or self.mode != "settle":
             return None
         elapsed = self._clock() - self.started

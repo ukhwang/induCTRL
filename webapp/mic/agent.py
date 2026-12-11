@@ -549,7 +549,7 @@ class Agent:
         if self.control is None or self.runner.alive():
             return
         minutes = float((self.control.s or {}).get("settle_minutes") or 0.0)
-        if minutes <= 0 or not last_payload.get("solute_g") or last_payload.get("purpose") == "clear" \
+        if minutes <= 0 or not last_payload.get("solute_g") or last_payload.get("purpose") in ("clear", "reference") \
                 or last_payload.get("control_mode") == "settle":
             return
         payload = {"material": last_payload.get("material"), "control_mode": "settle", "water_l":
