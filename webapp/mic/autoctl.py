@@ -15,11 +15,13 @@ stirctl(observe 모드)이 ADAM 값을 읽고 '섞임 완료' 판정을 SQLite �
 """
 from __future__ import annotations
 
+import copy
 import json
 import re
 import sqlite3
 import threading
 import time
+from collections import deque
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,8 +49,37 @@ DEFAULT_CONTROL = {
     "clear_water_v": None,
     "clear_water_margin": 0.2,
     "fixed_auto_stop": False,   # MANUAL(작업자 판단) 모드는 시간으로 안 멈춤. True 면 예전 FIXED(fixed_seconds)
+    # ── 센서 퓨전 게이트 (SENSOR_FUSION_SPEC.md 6.1). 센서가 없으면 각 게이트는 '통과'(기존 판정 그대로) ──
+    "min_stir_seconds": 30.0,           # decision.min_stir_seconds 사본(control_settings 가 채움). 직접 넣지 말 것
+    "power_window_seconds": 10.0,       # 전력 안정도: 최근 이 시간의 전력 표본
+    "power_min_samples": 4,
+    "power_stable_range": 0.15,         # (최대−최소)/평균 이 이 값이면 안정도 0
+    "power_floor_w": 0.5,
+    "power_score_min": 0.4,
+    "power_settle_seconds": 6.0,        # 감속 직후 전력 게이트 유예
+    "turb_baseline_seconds": 10.0,
+    "turb_min_baseline_v": 0.02,
+    "turb_rel_ratio": None,             # Phase 2(상대 허용폭). 비우면 꺼짐
+    "turb_score_min": 0.2,
+    "composite_min": 0.40,
+    "temp_ref_c": 25.0,                 # 이보다 차가우면 최소 교반 시간을 늘림
+    "temp_min_stir_per_c": 1.5,         # °C 당 추가 초
+    "temp_min_stir_max_extra_s": 30.0,
+    "temp_max_age_s": 10.0,
+    "saturation_v": None,               # 탁도 포화 전압(예: 0.2, side=below). 비우면 꺼짐
+    "saturation_side": "below",
+    "require_power_when_saturated": True,
+    "no_material_min_v": None,
+    "fusion_max_hold_seconds": 120.0,   # 안전판: 후보 후 이 시간이 지나면 게이트를 건너뛰고 정지
 }
+NULLABLE_CONTROL = {"clear_water_v", "turb_rel_ratio", "saturation_v", "no_material_min_v"}
+FUSION_W_TURB = 0.6                     # 통합 지수 가중치(승인값)
+FUSION_W_POWER = 0.4
 EV_NO_MATERIAL = "no_material"
+EV_FUSION_HOLD = "fusion_hold"
+EV_FUSION_READY = "fusion_ready"
+EV_FUSION_TIMEOUT = "fusion_timeout"
+EV_TURBIDITY_SATURATED = "turbidity_saturated"
 
 EV_STOP_REQUESTED = "stop_requested"
 EV_STOP_CONFIRMED = "stop_confirmed"
@@ -73,9 +104,15 @@ def control_settings(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     block = (cfg or {}).get("control")
     if isinstance(block, dict):
         merged.update({k: v for k, v in block.items() if k in DEFAULT_CONTROL and
-                       (v is not None or k == "clear_water_v")})
+                       (v is not None or k in NULLABLE_CONTROL)})
     for key in ("high_pct", "cruise_pct"):
         merged[key] = max(10, min(100, int(merged[key])))
+    if merged.get("saturation_side") not in ("below", "above"):
+        merged["saturation_side"] = "below"
+    dec = (cfg or {}).get("decision") or {}
+    if isinstance(dec, dict) and isinstance(dec.get("min_stir_seconds"), (int, float)):
+        merged["min_stir_seconds"] = float(dec["min_stir_seconds"])
+    merged["_decision"] = copy.deepcopy(dec) if isinstance(dec, dict) else {}
     return merged
 
 
@@ -118,6 +155,47 @@ class BatchDb:
         if not row or not row[3]:
             return None
         return {"min": float(row[0]), "max": float(row[1]), "avg": float(row[2]), "n": int(row[3])}
+
+    def channel_stats_until(self, batch_id: str, channel: str, until_elapsed_s: float) -> Optional[Dict[str, float]]:
+        """배치 시작~until_elapsed_s 구간(초기 흔들림 기준값)의 min/max/avg/n."""
+        try:
+            with closing(self._connect()) as con:
+                row = con.execute("SELECT MIN(value), MAX(value), AVG(value), COUNT(*) FROM readings WHERE batch_id = ? "
+                                  "AND channel = ? AND status = 'OK' AND value IS NOT NULL AND elapsed_s <= ?",
+                                  (batch_id, channel, float(until_elapsed_s))).fetchone()
+        except sqlite3.Error:
+            return None
+        if not row or not row[3]:
+            return None
+        return {"min": float(row[0]), "max": float(row[1]), "avg": float(row[2]), "n": int(row[3])}
+
+    def window_stats(self, batch_id: str, channel: str, seconds: float,
+                     now: Optional[float] = None) -> Optional[Dict[str, float]]:
+        """최근 seconds 초 창의 min/max/avg/n (지금 값 기준 퓨전 판정용)."""
+        now = time.monotonic() if now is None else float(now)
+        try:
+            with closing(self._connect()) as con:
+                row = con.execute("SELECT MIN(value), MAX(value), AVG(value), COUNT(*) FROM readings WHERE batch_id = ? "
+                                  "AND channel = ? AND status = 'OK' AND value IS NOT NULL AND monotonic_s >= ?",
+                                  (batch_id, channel, now - float(seconds))).fetchone()
+        except sqlite3.Error:
+            return None
+        if not row or not row[3]:
+            return None
+        return {"min": float(row[0]), "max": float(row[1]), "avg": float(row[2]), "n": int(row[3])}
+
+    def latest_temp(self, batch_id: str, max_age_s: float = 10.0, now: Optional[float] = None) -> Optional[float]:
+        """readings 의 최근 temp_c 3개 평균(max_age_s 보다 오래된 값은 버림). 없으면 None."""
+        now = time.monotonic() if now is None else float(now)
+        try:
+            with closing(self._connect()) as con:
+                rows = con.execute("SELECT value FROM readings WHERE batch_id = ? AND channel = 'temp_c' "
+                                   "AND status = 'OK' AND value IS NOT NULL AND monotonic_s >= ? "
+                                   "ORDER BY id DESC LIMIT 3", (batch_id, now - float(max_age_s))).fetchall()
+        except sqlite3.Error:
+            return None
+        values = [float(r[0]) for r in rows]
+        return sum(values) / len(values) if values else None
 
     def latest_value(self, batch_id: str, channel: str, n: int = 3) -> Optional[float]:
         """채널의 최근 n개 정상 값 평균(잡음 줄이기). 없으면 None."""
