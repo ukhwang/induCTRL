@@ -147,7 +147,7 @@ function init(root) {
   const MODE_HELP = {
     fixed: 'RUNNING: 다 섞였다고 보이면 PAUSE. 덜 섞였으면 START 로 다시(최대 5번). STOP 을 누르면 마지막 PAUSE 가 실험 끝.',
     clear: '맹물: 가루 없이 물만 넣고 START → 30초 뒤 자동으로 멈추고 맑은 물 값을 저장해요(실험 기록 버튼 안 눌러도 됨)',
-    reference: '기준: 눈으로 다 섞일 때까지 돌리고 PAUSE → 가라앉는 걸 보다가 STOP. 첫 기준 실험에서 대기 시간이 자동으로 들어가고, 같은 양 3번이면 기준값이 자동 저장돼요',
+    reference: '기준: 한 번 누르면 기계가 3번 반복 — 길게 교반(기본 180초) → 자동 PAUSE → 맹물 값 근처로 가라앉으면 자동 STOP → 5초 뒤 다음. 끝나면 기준값·대기 시간 자동 저장. STOP 누르면 중단',
     timed: '고정 시간(비교용): START 뒤 @@T@@초 돌리고 멈춤 → 30초 확인해서 합격/불합격만 기록(다시 교반 없음)',
     rule: 'RULE: START 뒤 최소 시간(30~60초) + 도달률 95~105% + 10초 안정 → 자동 정지 → 30초 확인, 불합격이면 다시 교반',
     ai: 'AI: |100−도달률|·흔들림·기울기로 "지금 멈추면 합격할 확률" 계산 → 기준을 연속으로 넘으면 멈추고 30초 확인(RULE 과 같은 다시 교반 횟수)',
@@ -372,16 +372,24 @@ function init(root) {
       if (r.ok) refCache = data.settings ?? refCache;
     } catch { if (waitMsg) waitMsg.textContent = ' · MIC 에서만 저장돼요'; }
   });
-  function paintSettle(info) {
+  function paintSettle(info, ra) {
     if (!settleBox) return;
-    settleBox.hidden = !info;
+    settleBox.hidden = !info && !ra;
+    if (ra && ra.phase !== 'settle') {
+      const t = ra.phase === 'stir' ? `기준 실험 ${ra.cycle}/${ra.total} · 교반 중 ${Math.round(ra.ran_s ?? 0)}/${Math.round(ra.stir_s ?? 0)}초 (끝나면 자동 PAUSE)`
+        : ra.phase === 'gap' ? `기준 실험 ${ra.cycle - 1}/${ra.total} 끝 · 곧 다음 기준 실험 시작 (${Math.ceil(ra.next_in_s ?? 0)}초)`
+          : `기준 완료 ✓ ${ra.total}번 끝 · 기준값·대기 시간 자동 저장 (기준값 메뉴에서 확인)`;
+      if (settleBox.textContent !== t) settleBox.textContent = t;
+      settleBox.dataset.ready = ra.phase === 'done' ? 'true' : 'false';
+      return;
+    }
     if (!info) return;
     const left = Math.max(0, Math.round(info.left_s ?? 0));
     const mmss = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
     const diff = Number.isFinite(info.diff_v) ? ` · 맹물 값과 차이 ${info.diff_v >= 0 ? '+' : ''}${info.diff_v.toFixed(3)} V` : ' · 맹물 값 없음';
     if (info.kind === 'reference') {
       const t = !Number.isFinite(info.diff_v) ? '가라앉는 중… 맹물 값이 없어 직접 STOP 해 주세요'
-        : `가라앉는 중… 맹물 값까지 ${Math.abs(info.diff_v).toFixed(3)} V (±${info.near_v ?? 0.05} V 안이면 자동 STOP) · 기다린 ${Math.round(info.waited_s ?? 0)}초 · 최대 ${mmss} 남음`;
+        : `${ra ? `기준 실험 ${ra.cycle}/${ra.total} · ` : ''}가라앉는 중… 맹물 값까지 ${Math.abs(info.diff_v).toFixed(3)} V (±${info.near_v ?? 0.05} V 안이면 자동 STOP) · 기다린 ${Math.round(info.waited_s ?? 0)}초 · 최대 ${mmss} 남음`;
       if (settleBox.textContent !== t) settleBox.textContent = t;
       settleBox.dataset.ready = info.near ? 'true' : 'false';
       return;
@@ -401,7 +409,7 @@ function init(root) {
     const ref = (refCache.references ?? []).find((r) => key(r.water_l, r.solute_g) === key(f.water_l, f.solute_g));
     el.ref.dataset.has = ref ? 'true' : 'false';
     el.ref.innerHTML = ref
-      ? `기준값 <b>${Number(ref.turb_v).toFixed(3)} V</b> (${ref.n}회) · ` + (state.powder?.marked
+      ? `<b>기준값 (가루 ${Number(ref.solute_g)} g) 적용</b> · ${Number(ref.turb_v).toFixed(3)} V (${ref.n}회) · ` + (state.powder?.marked
         ? `맹물 ${state.powder.clear_v == null ? '—' : Number(state.powder.clear_v).toFixed(3) + ' V'} · 도달률 판정 중`
         : (Number.isFinite(refCache.clear_water_v) ? `맹물 ${Number(refCache.clear_water_v).toFixed(3)} V` : '맹물 값 없음 → 먼저 <b>[맹물]</b> 모드로 30초'))
       : '이 양의 기준값 없음 → 예전 판정 · <a href="/reference">기준값 만들기</a>';
@@ -539,7 +547,7 @@ function init(root) {
       : state.busy || !online || running || !mic;
     if (el.pause) el.pause.disabled = state.busy || !online || !running || buttons.paused || !buttons.fixed;
     if (el.powder) {
-      paintSettle(mic?.settle ?? null);
+      paintSettle(mic?.settle ?? null, mic?.ref_auto ?? null);
       const marked = Boolean(mic?.powder?.marked);
       const prev = state.powder?.marked;
       state.powder = running ? (mic?.powder ?? null) : null;

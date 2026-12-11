@@ -457,6 +457,8 @@ class Agent:
         self._sleep = sleep
         self._log = log
         self._stopping = False
+        self._ref_seq = None  # type: Optional[Dict[str, Any]]   # 기준 자동: 다음 실험 대기 {command, cycle, next_at}
+        self._ref_done_at = None  # type: Optional[float]
         self.state = "idle"
         self.active_command = None  # type: Optional[Dict[str, Any]]
         self.batch_id = None  # type: Optional[str]
@@ -513,6 +515,8 @@ class Agent:
     def tick(self) -> Dict[str, Any]:
         if self._stopping:
             return {"claimed": None, "state": self.state}
+        if self._ref_seq is not None and self._clock() >= self._ref_seq["next_at"] and not self.runner.alive():
+            self._start_ref_cycle()
         finished = self.runner.poll()
         if finished is not None:
             self._finish_active(finished)
@@ -570,7 +574,51 @@ class Agent:
         self._finish_active({"code": (outcome.get("exit") or {}).get("code"), "signal": "SIGINT",
                              "stopped": True}, motor_stopped=True)
 
+    def _ref_total(self) -> int:
+        return max(1, int(float((self.control.s if self.control is not None else {}).get("ref_auto_runs") or 3)))
+
+    def _start_ref_cycle(self) -> None:
+        """기준 자동: 같은 명령으로 다음 기준 실험 시작."""
+        seq = self._ref_seq
+        self._ref_seq = None
+        command = seq["command"]
+        payload = dict(command.get("payload") or {}, cycle=seq["cycle"])
+        applied = self.pwm.set_speed(self.control.start_pct(payload) if self.control is not None
+                                     else payload.get("target_rpm_pct", 60))
+        started = self.runner.start(material=payload.get("material"), payload=payload)
+        if (getattr(self.pwm, "enabled", False) and applied is None) or not started.get("ok"):
+            self.pwm.stop()
+            self.queue.finish(command["id"], "FAILED", started.get("message") or "다음 기준 실험을 시작하지 못했습니다.")
+            return
+        self.active_command = dict(command, payload=payload)
+        self.batch_id = started["batch_id"]
+        if self.control is not None:
+            self.control.begin(self.batch_id, payload)
+        self.state = "running"
+        self._log("기준 자동 {}/{} 시작 (배치 {})".format(seq["cycle"], self._ref_total(), self.batch_id))
+        self.heartbeat(force=True)
+
+    def _ref_info(self) -> Optional[Dict[str, Any]]:
+        total = self._ref_total()
+        now = self._clock()
+        if self._ref_seq is not None:
+            return {"phase": "gap", "cycle": self._ref_seq["cycle"], "total": total,
+                    "next_in_s": round(max(0.0, self._ref_seq["next_at"] - now), 1)}
+        payload = (self.active_command or {}).get("payload") or {}
+        if payload.get("purpose") == "reference" and payload.get("auto") and self.control is not None \
+                and getattr(self.control, "active", False):
+            stir = float(self.control.s.get("ref_auto_stir_s") or 0)
+            ran = now - self.control.started - self.control.pause_total_s
+            return {"phase": "settle" if self.control.paused else "stir", "cycle": int(payload.get("cycle") or 1),
+                    "total": total, "stir_s": stir, "ran_s": round(min(ran, stir), 1)}
+        if self._ref_done_at is not None and now - self._ref_done_at < 120:
+            return {"phase": "done", "total": total}
+        return None
+
     def _handle_start(self, command: Dict[str, Any]) -> None:
+        if self._ref_seq is not None:
+            self.queue.finish(command["id"], "FAILED", "기준 자동 실험 중입니다. 끝나거나 STOP 한 뒤 시작하세요.")
+            return
         if self._settling():
             self._end_settle()                # 가라앉히는 중에 START → 기록 끝내고 바로 시작
         if self.runner.alive():
@@ -653,6 +701,9 @@ class Agent:
         if self.active_command is not None:
             self._finish_active({"code": (outcome.get("exit") or {}).get("code"), "signal": "SIGINT",
                                  "stopped": True}, motor_stopped=True)
+        if self._ref_seq is not None:          # 기준 자동 대기 중 STOP → 순서 전체 그만
+            self.queue.finish(self._ref_seq["command"]["id"], "COMPLETED", "기준 자동 실험을 멈췄습니다.")
+            self._ref_seq = None
         self.queue.finish(command["id"], "COMPLETED", None,
                           {"stopped": outcome.get("stopped", False), "canceled_starts": canceled})
         if not self._settling():
@@ -682,6 +733,17 @@ class Agent:
             self.control.reset()
         if command is None or command.get("id") is None:
             return
+        cpay = command.get("payload") or {}
+        if cpay.get("purpose") == "reference" and cpay.get("auto") and not exit_info.get("stopped") and auto \
+                and str((auto or {}).get("reason") or "").startswith("reference_settle"):
+            cycle = int(cpay.get("cycle") or 1)
+            if cycle < self._ref_total():         # 기준 자동: 같은 명령으로 다음 실험(곧 시작)
+                gap = float((self.control.s if self.control is not None else {}).get("ref_auto_gap_s") or 5.0)
+                self._ref_seq = {"command": command, "cycle": cycle + 1, "next_at": self._clock() + gap}
+                self.state = "ref_wait"
+                self._log("기준 자동 {}/{} 끝 → {}초 뒤 다음".format(cycle, self._ref_total(), gap))
+                return
+            self._ref_done_at = self._clock()
         code = exit_info.get("code")
         failed = isinstance(code, int) and code not in (0, 130) and not auto
         status = "FAILED" if failed else "COMPLETED"
@@ -725,7 +787,8 @@ class Agent:
                 command_id=self.active_command["id"] if self.active_command else None,
                 detail={"last_error": self.last_error, "runner": self.runner.last_exit,
                         "pause": self._pause_info(), "powder": self._powder_info(),
-                        "settle": self.control.settle_info() if self.control is not None else None},
+                        "settle": self.control.settle_info() if self.control is not None else None,
+                        "ref_auto": self._ref_info()},
             )
         except Exception as error:
             self._log("생존 신호 실패: {}: {}".format(type(error).__name__, error))

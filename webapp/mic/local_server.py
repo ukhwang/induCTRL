@@ -109,6 +109,8 @@ def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
         payload["label"] = label
     if purpose:
         payload["purpose"] = purpose
+    if purpose == "reference":
+        payload["auto"] = True                 # 한 번 누르면 기계가 3번: 교반 → PAUSE → 가라앉으면 STOP → 다음
     return {"action": "START", "payload": payload}
 
 
@@ -158,6 +160,7 @@ class LocalQueue:
                 "pause": (fields.get("detail") or {}).get("pause"),
                 "powder": (fields.get("detail") or {}).get("powder"),
                 "settle": (fields.get("detail") or {}).get("settle"),
+                "ref_auto": (fields.get("detail") or {}).get("ref_auto"),
             }
 
     def cancel_pending_starts(self, reason: str) -> int:

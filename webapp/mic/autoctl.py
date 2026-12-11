@@ -32,6 +32,9 @@ DEFAULT_CONTROL = {
     "clear_run_s": 30.0,        # 맹물 모드: 이만큼 돌리고 멈춘 뒤 맑은 물 값·흔들림을 자동 저장
     "settle_minutes": 0.0,      # 가라앉히기(W분): 실험이 끝나면 모터 끈 채 이 시간 동안 탁도를 지켜봄. 0 = 끔
     "settle_near_v": 0.05,      # 맑은 물 값과 이만큼 이내면 '준비 완료'
+    "ref_auto_stir_s": 180.0,   # 기준 자동: 이만큼 돌리고(확실히 다 섞이게 길게) 자동 PAUSE
+    "ref_auto_runs": 3,         # 기준 자동: 몇 번 반복
+    "ref_auto_gap_s": 5.0,      # 기준 자동: 다음 실험까지 쉬는 시간
     "ref_settle_hold_s": 3.0,   # 기준 모드: PAUSE 뒤 맑은 물 값 근처가 이만큼 이어지면 자동 STOP
     "ref_settle_max_s": 600.0,  # 기준 모드: PAUSE 뒤 이 시간이 지나도 안 가라앉으면 STOP(기록에 남김)
     "timed_seconds": 90.0,      # 고정 시간(TIMED) 비교 모드: [가루 넣음](없으면 START) 뒤 이 시간 돌리고 정지 → 30초 확인
@@ -437,7 +440,7 @@ class AutoControl:
         if self.mode == "settle":
             self.db.add_event(batch_id, "settle_started", 0.0, {"seconds": self.settle_total_s(), "clear_v": self.clear_v})
             return
-        if self.mode in ("rule", "ai", "timed"):
+        if self.mode in ("rule", "ai", "timed", "fixed") and not self.purpose:   # RUNNING 은 화면 표시용(정지 안 함)
             self.ref = find_reference(self.s.get("references"), payload.get("water_l"), payload.get("solute_g"))
             if self.ref is not None:
                 self.db.add_event(batch_id, EV_REF_USED, 0.0, {
@@ -823,7 +826,10 @@ class AutoControl:
         cand = info.get("candidate")
         if cand is not None and self.candidate_at is None:
             self.candidate_at = elapsed          # 판정 시각(FIXED 에서도 기록만)
-        if self.purpose == "clear" and elapsed - self.pause_total_s >= float(self.s["clear_run_s"]):
+        if self.purpose == "reference" and self.payload.get("auto") and \
+                elapsed - self.pause_total_s >= float(self.s["ref_auto_stir_s"]):
+            self.pause()                         # 기준 자동: 정한 시간 돌린 뒤 PAUSE → 가라앉으면 자동 STOP
+        elif self.purpose == "clear" and elapsed - self.pause_total_s >= float(self.s["clear_run_s"]):
             self._stop("clear_done", {"seconds": float(self.s["clear_run_s"])})
         elif self.mode == "fixed" and self.s.get("fixed_auto_stop") and elapsed >= float(self.s["fixed_seconds"]):
             self._stop("fixed_time", {"fixed_s": self.s["fixed_seconds"]})
@@ -836,7 +842,7 @@ class AutoControl:
                 self._stop("sensor_stale", {"no_decision_s": round(now - self.last_seq_change, 1)})
         elif self.mode == "ai" and self.model is not None and self._ml_step(elapsed):
             pass
-        elif self.ref is not None and not (self.mode == "ai" and self.model is not None) and \
+        elif self.ref is not None and self.mode in ("rule", "ai") and not (self.mode == "ai" and self.model is not None) and \
                 self._ref_step(elapsed):
             pass                                     # 기준값 판정으로 정지                                     # AI(지도학습)가 멈춤 — 안전장치(최소·최대 시간)는 아래와 같음
         elif cand is not None and self.ref is None and (self.mode == "rule" or (self.mode == "ai" and self.model is None)) and (

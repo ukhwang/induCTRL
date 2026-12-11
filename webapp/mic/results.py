@@ -72,6 +72,7 @@ SETTINGS_FIELDS = (
     ("ref_check_s", ("control", "ref_check_s"), "기준값: 정지 후 확인 시간 (초)", 5.0, 120.0),
     ("ref_drift_factor", ("control", "ref_drift_factor"), "기준값: 기준 실험보다 몇 배 빨리 변하면 다시 교반", 1.0, 10.0),
     ("timed_seconds", ("control", "timed_seconds"), "고정 시간 모드: 돌리는 시간 (초)", 10.0, 1200.0),
+    ("ref_auto_stir_s", ("control", "ref_auto_stir_s"), "기준 자동: 교반 시간 (초, 확실히 다 섞이게 길게)", 30.0, 1200.0),
     ("settle_minutes", ("control", "settle_minutes"), "대기 시간 (분, 실험 뒤 가라앉히기 · 0 = 끔)", 0.0, 120.0),
     ("ml_threshold", ("control", "ml_threshold"), "AI 멈춤: 합격 확률 기준 (0~1, 비교 실험 전에 정하기)", 0.5, 0.99),
     ("ml_consecutive", ("control", "ml_consecutive"), "AI 멈춤: 몇 초 연속", 1.0, 30.0),
@@ -682,7 +683,7 @@ def after_reference_run(db_path: str, config_path: str, batch_id: str, summary: 
     finally:
         con.close()
     if len(ids) >= 3:
-        ok, msg, ref = reference_from_runs(db_path, ids[:5])
+        ok, msg, ref = reference_from_runs(db_path, ids[:3])     # 최근 기준 실험 3번
         if ok and ref:
             save_reference(config_path, ref)
             out["reference"] = msg

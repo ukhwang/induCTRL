@@ -379,6 +379,51 @@ class ReferenceAutoStopTests(unittest.TestCase):
         self.assertEqual(ev(db, "run_summary")[-1]["stop_reason"], "reference_settle_timeout")
 
 
+class ReferenceAutoSequenceTests(unittest.TestCase):
+    def build(self):
+        clock = Clock()
+        db = RefDb(clock)
+        pwm = Pwm()
+        ctl = AutoControl(pwm=pwm, db=db, settings=control_settings({"control": {
+            "stale_decision_s": 1000, "after_stop_record_s": 0, "clear_water_v": 4.1, "ref_auto_stir_s": 60}}),
+            clock=clock, log=lambda _m: None)
+        from local_server import normalize_command
+        cmd = normalize_command({"action": "START", "material": "caco3_top", "control_mode": "reference",
+                                 "water_l": 1, "solute_g": 100})
+        queue = FakeQueue([dict(cmd, id=1)])
+        agent = Agent(queue=queue, runner=FakeRunner(), pwm=pwm, mode="observe", db_path=None, clock=clock,
+                      sleep=lambda _s: None, log=lambda _m: None, control=ctl)
+        agent.start()
+        agent.tick()
+        # 켜져 있으면 2.4 V, 멈추고 20초 지나면 맹물 근처(4.12 V)
+        db.turb = lambda t: 4.12 if ctl.paused and clock.t - ctl.paused_at > 20 else 2.4
+        return agent, clock, db, ctl, queue
+
+    def test_three_cycles_automatically(self):
+        agent, clock, db, ctl, queue = self.build()
+        step(agent, clock, db, 61)
+        self.assertTrue(ctl.paused)                                  # 60초 뒤 자동 PAUSE
+        self.assertEqual(agent._ref_info()["phase"], "settle")
+        step(agent, clock, db, 26)
+        self.assertEqual(agent._ref_info()["phase"], "gap")           # 가라앉아 STOP → 곧 다음
+        step(agent, clock, db, 190)
+        sums = ev(db, "run_summary")
+        self.assertEqual([s["stop_reason"] for s in sums], ["reference_settled"] * 3)
+        self.assertEqual(agent._ref_info()["phase"], "done")
+        self.assertEqual([f["status"] for f in queue.finished if f["id"] == 1], ["COMPLETED"])   # 명령 하나로 3번
+
+    def test_stop_aborts_sequence(self):
+        agent, clock, db, ctl, queue = self.build()
+        step(agent, clock, db, 87)                                   # 1번 끝, 다음 시작 전(쉬는 중)
+        self.assertEqual(agent._ref_info()["phase"], "gap")
+        queue.commands.append({"id": 9, "action": "STOP", "payload": {}})
+        step(agent, clock, db, 1)
+        self.assertIsNone(agent._ref_seq)
+        step(agent, clock, db, 100)
+        self.assertEqual(len(ev(db, "run_summary")), 1)               # 더 시작 안 함
+        self.assertFalse(ctl.active)
+
+
 class PassCountTests(unittest.TestCase):
     def test_compare_shows_n_of_m(self):
         def r(rid, mode, q):
