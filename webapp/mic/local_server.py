@@ -245,6 +245,8 @@ LABELS = {
     "stop_confirmed": "정지 확인", "stop_unconfirmed": "정지 미확인", "stop_observed": "정지 관측",
     "run_finished": "수집 종료", "error": "수집 오류", "speed_change": "속도 변경",
     "no_material": "섞을 재료 없음(맑은 물)", "recheck_started": "멈추고 확인 중", "restir_started": "덜 섞임 → 다시 교반", "recheck_ok": "확인 끝: 다 섞임 유지",
+    "fusion_hold": "퓨전 보류", "fusion_ready": "퓨전 조건 충족", "fusion_timeout": "퓨전 우회 정지",
+    "turbidity_saturated": "탁도 포화(전력으로 확인)",
 }
 BATCH_COLUMNS = "batch_id, material, mode, scenario, created_at_utc, finished_at_utc, final_status"
 

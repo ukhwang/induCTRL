@@ -18,7 +18,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 CSV_CHANNELS = ("turbidity_top", "conductivity", "temp_c", "power_w", "motor_on")
 MODE_TEXT = {"fixed": "RUNNING(작업자 판단)", "rule": "RULE(자동 정지)", "ai": "AI(자동+감속)"}
-MATERIAL_TEXT = {"saltwater": "소금물", "caco3": "탄산칼슘", "caco3_top": "탄산칼슘(상부 탁도)"}
+MATERIAL_TEXT = {"saltwater": "소금물", "caco3": "탄산칼슘", "caco3_top": "탄산칼슘(상부 탁도)",
+                 "caco3_bottom": "탄산칼슘(하부 탁도)"}
 REASON_TEXT = {
     "mix_complete": "다 섞여서 자동 정지",
     "fixed_time": "정해진 시간 끝",
@@ -46,10 +47,34 @@ SETTINGS_FIELDS = (
     ("no_material_range", ("control", "no_material_range"), "맑은 물 판단: 교반 내내 탁도 변화가 이보다 작으면 (V)", 0.0, 5.0),
     ("clear_water_v", ("control", "clear_water_v"), "맑은 물 탁도 값 (V, 비우면 안 씀)", 0.0, 12.0),
     ("supply_voltage", ("power", "supply_voltage"), "모터 전원 전압 (V, 전력 = 전압 × 측정 전류) ※ start.sh 다시 켜야 적용", 1.0, 60.0),
+    # 센서 퓨전 (SENSOR_FUSION_SPEC 6.1)
+    ("power_stable_range", ("control", "power_stable_range"), "퓨전: 전력 변동 허용 (비율, 0.15=15%)", 0.01, 2.0),
+    ("power_score_min", ("control", "power_score_min"), "퓨전: 전력 안정도 최소 (0~1)", 0.0, 1.0),
+    ("turb_score_min", ("control", "turb_score_min"), "퓨전: 탁도 안정도 최소 (0~1)", 0.0, 1.0),
+    ("composite_min", ("control", "composite_min"), "퓨전: 혼합 지수 최소 (0~1)", 0.0, 1.0),
+    ("turb_min_baseline_v", ("control", "turb_min_baseline_v"), "퓨전: 초기 탁도 흔들림 최소 (V)", 0.0, 5.0),
+    ("turb_rel_ratio", ("control", "turb_rel_ratio"), "퓨전: 상대 허용폭 비율 (비우면 안 씀)", 0.01, 1.0),
+    ("saturation_v", ("control", "saturation_v"), "퓨전: 탁도 포화 전압 (V, 비우면 안 씀, 예 0.2)", 0.0, 12.0),
+    ("no_material_min_v", ("control", "no_material_min_v"), "퓨전: 맑은 물 판단 하한 (V, 비우면 안 씀)", 0.0, 12.0),
+    ("temp_min_stir_per_c", ("control", "temp_min_stir_per_c"), "퓨전: 25°C 아래 1°C당 추가 교반 (초)", 0.0, 20.0),
+    ("temp_min_stir_max_extra_s", ("control", "temp_min_stir_max_extra_s"), "퓨전: 온도 추가 교반 최대 (초)", 0.0, 300.0),
+    ("fusion_max_hold_seconds", ("control", "fusion_max_hold_seconds"), "퓨전: 판정 뒤 최대 보류 (안전판, 초)", 5.0, 600.0),
 )
 
 # 비우면 '안 씀'(null)으로 저장되는 칸
-NULLABLE = {"turbidity_top_min", "turbidity_top_max", "clear_water_v"}
+NULLABLE = {"turbidity_top_min", "turbidity_top_max", "clear_water_v", "turb_rel_ratio", "saturation_v",
+            "no_material_min_v"}
+
+
+def wh_per_100g(energy_wh: Any, solute_g: Any) -> Optional[float]:
+    """에너지 효율: 가루 100 g 당 사용 전력량(Wh). 양을 모르거나 0 g(맑은 물)이면 None."""
+    try:
+        wh, grams = float(energy_wh), float(solute_g)
+    except (TypeError, ValueError):
+        return None
+    if grams <= 0 or wh != wh or grams != grams:
+        return None
+    return round(wh * 100.0 / grams, 4)
 
 
 # --------------------------------------------------------------------------- #
@@ -112,6 +137,8 @@ def list_runs(db_path: str, limit: int = 200) -> List[Dict[str, Any]]:
             "stop_turbidity_v": s.get("stop_turbidity_v"),
             "water_l": s.get("water_l"),
             "solute_g": s.get("solute_g"),
+            "wh_per_100g": wh_per_100g(s.get("energy_wh"), s.get("solute_g")),
+            "fusion": s.get("fusion") if isinstance(s.get("fusion"), dict) else {},
             "avg_turbidity_v": None if avg_turb.get(r["batch_id"]) is None else round(avg_turb[r["batch_id"]], 4),
             "has_summary": bool(s),
         })
@@ -127,18 +154,52 @@ def running_hint(runs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _amount(r: Optional[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
+    if not r or r.get("water_l") is None or r.get("solute_g") is None:
+        return None
+    try:
+        return round(float(r["water_l"]), 3), round(float(r["solute_g"]), 1)
+    except (TypeError, ValueError):
+        return None
+
+
 def compare(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """재료마다 가장 최근 RUNNING(작업자 판단) · RULE · AI 1개씩. RUNNING 을 기준으로 시간·에너지 차이(%)."""
+    """재료마다 RUNNING(작업자 판단) · RULE · AI 1개씩. RUNNING 을 기준으로 시간·에너지 차이(%).
+
+    RULE/AI 는 기준(RUNNING)과 물·가루 양이 같은 실험 중 최신을 먼저 고르고,
+    없으면 최신 1건을 고르되 amount_mismatch 로 '참고용 비교'임을 표시합니다.
+    """
     out = []
-    for material in ("saltwater", "caco3_top", "caco3"):
+    for material in ("saltwater", "caco3_top", "caco3", "caco3_bottom"):
         mine = [r for r in runs if r["material"] == material and r["has_summary"] and r["on_s"]
                 and r.get("stop_reason") != "no_material" and r.get("solute_g") != 0]   # 맑은 물 실험은 비교에서 뺌
         if not mine:
             continue
-        pick = {m: next((r for r in mine if r["control_mode"] == m), None) for m in ("fixed", "rule", "ai")}
-        base = pick["fixed"]
+        base = next((r for r in mine if r["control_mode"] == "fixed"), None)
+        want = _amount(base)
+        pick = {"fixed": base}  # type: Dict[str, Optional[Dict[str, Any]]]
+        match = {}  # type: Dict[str, Optional[bool]]
+        for m in ("rule", "ai"):
+            same = [r for r in mine if r["control_mode"] == m]
+            chosen = next((r for r in same if want is not None and _amount(r) == want), None)
+            if chosen is None:
+                chosen = same[0] if same else None
+            pick[m] = chosen
+            if chosen is None or base is None:
+                match[m] = None
+            elif want is None or _amount(chosen) is None:
+                match[m] = None                      # 양 미입력 → 같은지 모름
+            else:
+                match[m] = _amount(chosen) == want
         item = {"material": material, "fixed": base, "rule": pick["rule"], "ai": pick["ai"],
-                "smart": pick["rule"] or pick["ai"], "time_saved_pct": None, "energy_saved_pct": None, "vs": {}}
+                "smart": pick["rule"] or pick["ai"], "time_saved_pct": None, "energy_saved_pct": None, "vs": {},
+                "amount": {"water_l": None if base is None else base.get("water_l"),
+                           "solute_g": None if base is None else base.get("solute_g")},
+                "amount_match": match,
+                "amount_mismatch": any(v is False for v in match.values()),
+                "amount_unknown": any(v is None and pick[m] is not None and base is not None
+                                      for m, v in match.items()),
+                "wh_per_100g": {m: (pick[m] or {}).get("wh_per_100g") for m in ("fixed", "rule", "ai")}}
         for m in ("rule", "ai"):
             r = pick[m]
             if base and r:
@@ -163,7 +224,8 @@ EVENT_TEXT = {"batch_started": "교반 시작", "candidate": "다 섞임 판정"
               "stop_confirmed": "모터 꺼짐 확인", "stop_unconfirmed": "모터 꺼짐 확인 안 됨!",
               "recheck_started": "멈추고 확인 시작", "restir_started": "덜 섞임 → 다시 교반",
               "recheck_ok": "확인 끝: 다 섞임 유지", "no_material": "섞을 재료 없음(맑은 물)",
-              "run_finished": "기록 끝"}
+              "run_finished": "기록 끝", "fusion_hold": "퓨전 보류", "fusion_ready": "퓨전 조건 충족",
+              "fusion_timeout": "퓨전 우회 정지", "turbidity_saturated": "탁도 포화(전력으로 확인)"}
 
 
 def _kst(text: Any) -> str:
@@ -234,8 +296,11 @@ def summary_csv(db_path: str) -> str:
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["시작 (한국)", "이름", "재료", "물 (L)", "용질 (g)", "모드", "평균 상부 탁도 (V)", "멈춘 순간 탁도 (V)", "켜진 시간 (초)", "다 섞임 판정 (초)", "다시 교반 (회)",
-                "총 사용 전력량 (Wh)", "전력 총합 (J = W×초)", "평균 전력 (W)", "최대 전력 (W)", "에너지 방식", "멈춘 이유", "상태", "기록 ID"])
+                "총 사용 전력량 (Wh)", "전력 총합 (J = W×초)", "평균 전력 (W)", "최대 전력 (W)", "에너지 방식", "멈춘 이유", "상태", "기록 ID",
+                "에너지 효율 (Wh/100g)", "수온 (°C · 판정용)", "최소 교반 (초 · 온도 보정)", "전력 변동률", "혼합 지수(CI)"])
+    blank = lambda v: "" if v is None else v   # noqa: E731
     for r in list_runs(db_path):
+        fu = r.get("fusion") or {}
         w.writerow([_kst(r["created_at"]), r["label"], MATERIAL_TEXT.get(r["material"], r["material"] or ""),
                     "" if r.get("water_l") is None else r["water_l"], "" if r.get("solute_g") is None else r["solute_g"],
                     MODE_TEXT.get(r["control_mode"] or "", ""),
@@ -247,7 +312,9 @@ def summary_csv(db_path: str) -> str:
                     "" if r.get("energy_j") is None else r["energy_j"],
                     "" if r.get("power_avg_w") is None else r["power_avg_w"],
                     "" if r.get("power_max_w") is None else r["power_max_w"], r.get("energy_note") or "",
-                    REASON_TEXT.get(r["stop_reason"] or "", r["stop_reason"] or ""), r["final_status"] or "", r["id"]])
+                    REASON_TEXT.get(r["stop_reason"] or "", r["stop_reason"] or ""), r["final_status"] or "", r["id"],
+                    blank(r.get("wh_per_100g")), blank(fu.get("temp_c")), blank(fu.get("effective_min_stir_s")),
+                    blank(fu.get("power_var")), blank(fu.get("ci"))])
     return "\ufeff" + buf.getvalue()
 
 
@@ -425,19 +492,35 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
     e = html.escape
     cards = []
     for item in compare(runs):
-        heads, trow, erow, srow = [], [], [], []
+        heads, trow, erow, grow, srow = [], [], [], [], []
         for m, name in (("fixed", "RUNNING"), ("rule", "RULE"), ("ai", "AI")):
             r = item[m]
             heads.append("<th>{}</th>".format(name))
             trow.append("<td>{}</td>".format("—" if not r else _fmt(r["on_s"]) + " 초"))
             erow.append("<td>{}</td>".format("—" if not r else _fmt(r["energy_wh"], 3) + " Wh"))
+            grow.append("<td>{}</td>".format("—" if not r or r.get("wh_per_100g") is None
+                                            else _fmt(r["wh_per_100g"], 3) + " Wh"))
             vs = item["vs"].get(m)
             srow.append("<td>{}</td>".format("기준" if m == "fixed" and r else
                                             ("—" if not vs else "시간 {} · 에너지 {}".format(
                                                 _pct(vs["time_saved_pct"]), _pct(vs["energy_saved_pct"])))))
         body = ("<table><tr><th></th>{}</tr><tr><td>교반 시간</td>{}</tr><tr><td>에너지</td>{}</tr>"
+                "<tr><td>가루 100g당</td>{}</tr>"
                 "<tr><td>RUNNING 대비</td>{}</tr></table>").format("".join(heads), "".join(trow), "".join(erow),
-                                                                 "".join(srow))
+                                                                 "".join(grow), "".join(srow))
+        amount = item.get("amount") or {}
+        sub = ""
+        if amount.get("water_l") is not None or amount.get("solute_g") is not None:
+            sub = "<p class='muted amt'>기준 양: 물 {} L · 가루 {} g</p>".format(
+                _fmt(amount.get("water_l"), 2), _fmt(amount.get("solute_g"), 0))
+        if item.get("amount_mismatch"):
+            parts = []
+            for m, name in (("rule", "RULE"), ("ai", "AI")):
+                r = item[m]
+                if r and (item.get("amount_match") or {}).get(m) is False:
+                    parts.append("{} {} L · {} g".format(name, _fmt(r.get("water_l"), 2), _fmt(r.get("solute_g"), 0)))
+            sub += "<p class='warn'>넣은 양이 다름 — {} (참고용 비교)</p>".format(e(" · ".join(parts)))
+        body = sub + body
         if not item["fixed"]:
             body += "<p class='muted'>비교 기준이 되려면 RUNNING(작업자 판단)을 한 번 돌려 주세요.</p>"
         cards.append("<section class='card'><h3>{}</h3>{}</section>".format(
@@ -460,9 +543,11 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
                 turb=_turb_cell(r),
                 label=e(r["label"]), on=_fmt(r["on_s"]), dec=_fmt(r["decided_at_s"]),
                 rs="—" if r.get("restirs") is None else "{}회".format(int(r["restirs"])),
-                en="{} Wh · {} J · 평균 {} W{}".format(_fmt(r["energy_wh"], 3), _fmt(r.get("energy_j"), 0),
-                                                       _fmt(r.get("power_avg_w"), 2),
-                                                       "" if r.get("energy_measured") else " (추정)"),
+                en="{} Wh · {} J · 평균 {} W{}{}".format(_fmt(r["energy_wh"], 3), _fmt(r.get("energy_j"), 0),
+                                                         _fmt(r.get("power_avg_w"), 2),
+                                                         "" if r.get("energy_measured") else " (추정)",
+                                                         "" if r.get("wh_per_100g") is None
+                                                         else " · 100g당 {} Wh".format(_fmt(r["wh_per_100g"], 3))),
                 reason=e(REASON_TEXT.get(r["stop_reason"] or "", r["stop_reason"] or ("진행 중" if not r["finished"] else "—"))),
                 status=e(r["final_status"] or ""), qid=e(r["id"])))
         rows[-1] = rows[-1].replace("</tr>", (
@@ -503,6 +588,7 @@ form.settings input{{font-size:16px;padding:6px;border:1px solid #c8d0d7;border-
 button{{font-size:16px;padding:8px 16px;border-radius:8px;border:0;background:#12202b;color:#fff;cursor:pointer}}
 .note{{padding:8px 12px;border-radius:8px}}
 form.inline{{display:flex;gap:4px;margin:0}} form.inline input{{font-size:14px;padding:4px 6px;border:1px solid #c8d0d7;border-radius:6px;min-width:110px}}
+.warn{{background:#fff4e5;border-radius:8px;padding:6px 10px;font-size:13px}} .amt{{margin:0 0 6px;font-size:13px}}
 button.small{{font-size:13px;padding:4px 10px;white-space:nowrap}} .runs th,.runs td{{white-space:nowrap}} button.danger{{background:#b3261e}} .ok{{background:#e5f6ea}} .bad{{background:#fdeaea}}
 </style></head><body><main>
 <p><a href="/">← 실시간 화면</a></p>
