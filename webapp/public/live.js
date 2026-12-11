@@ -155,7 +155,7 @@ function init(root) {
   const MODE_HELP = {
     fixed: 'RUNNING: 다 섞였다고 보이면 PAUSE. 덜 섞였으면 START 로 다시(최대 5번). STOP 을 누르면 마지막 PAUSE 가 실험 끝.',
     clear: '맹물: 가루 없이 물만 넣고 START → 30초 뒤 자동으로 멈추고 맑은 물 값을 저장해요(실험 기록 버튼 안 눌러도 됨)',
-    reference: '기준: 한 번 누르면 기계가 3번 반복 — 길게 교반(기본 180초) → 자동 PAUSE → 맹물 값 근처로 가라앉으면 자동 STOP → 5초 뒤 다음. 끝나면 기준값·대기 시간 자동 저장. STOP 누르면 중단',
+    reference: '기준: 한 번 누르면 기계가 3번 반복 — 길게 교반(기본 180초) → 자동 PAUSE → 더 안 가라앉으면(20초 동안 0.02 V 아래, 최대 3분) 자동 STOP → 5초 뒤 다음. 끝나면 기준값·대기 시간 자동 저장. STOP 누르면 중단',
     timed: '고정 시간(비교용): START 뒤 @@T@@초 돌리고 멈춤 → 30초 확인해서 합격/불합격만 기록(다시 교반 없음)',
     rule: 'RULE: START 뒤 최소 시간(30~60초) + 도달률 95~105% + 10초 안정 → 자동 정지 → 30초 확인, 불합격이면 다시 교반',
     ai: 'AI: |100−도달률|·흔들림·기울기로 "지금 멈추면 합격할 확률" 계산 → 기준을 연속으로 넘으면 멈추고 30초 확인(RULE 과 같은 다시 교반 횟수)',
@@ -396,14 +396,14 @@ function init(root) {
     const mmss = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
     const diff = Number.isFinite(info.diff_v) ? ` · 맹물 값과 차이 ${info.diff_v >= 0 ? '+' : ''}${info.diff_v.toFixed(3)} V` : ' · 맹물 값 없음';
     if (info.kind === 'reference') {
-      const t = !Number.isFinite(info.diff_v) ? '가라앉는 중… 맹물 값이 없어 직접 STOP 해 주세요'
-        : `${ra ? `기준 실험 ${ra.cycle}/${ra.total} · ` : ''}가라앉는 중… 맹물 값까지 ${Math.abs(info.diff_v).toFixed(3)} V (±${info.near_v ?? 0.05} V 안이면 자동 STOP) · 기다린 ${Math.round(info.waited_s ?? 0)}초 · 최대 ${mmss} 남음`;
+      const t = !Number.isFinite(info.diff_v) ? `가라앉는 중… 20초 동안 더 안 변하면 자동 STOP · 최대 ${mmss} 남음`
+        : `${ra ? `기준 실험 ${ra.cycle}/${ra.total} · ` : ''}가라앉는 중… 맹물 값과 ${Math.abs(info.diff_v).toFixed(3)} V 차이 · 20초 동안 더 안 변하면(0.02 V 아래) 자동 STOP · 기다린 ${Math.round(info.waited_s ?? 0)}초 · 최대 ${mmss} 남음`;
       if (settleBox.textContent !== t) settleBox.textContent = t;
       settleBox.dataset.ready = info.near ? 'true' : 'false';
       return;
     }
     const ready = info.near || left === 0;
-    const text = ready ? `준비 완료 ✓ (맹물 값 ±${info.near_v ?? 0.05} V 안)${diff} · 남은 대기 ${mmss} · 바로 START 해도 돼요`
+    const text = ready ? `준비 완료 ✓ (더 안 가라앉음)${diff} · 남은 대기 ${mmss} · 바로 START 해도 돼요`
       : `가라앉는 중 · 남은 시간 ${mmss}${diff}`;
     if (settleBox.textContent !== text) settleBox.textContent = text;
     settleBox.dataset.ready = ready ? 'true' : 'false';

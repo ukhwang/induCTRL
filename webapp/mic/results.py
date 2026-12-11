@@ -680,15 +680,15 @@ def after_reference_run(db_path: str, config_path: str, batch_id: str, summary: 
     control = cfg.setdefault("control", {})
     clear = control.get("clear_water_v")
     end = summary.get("ended_at_s")
-    if isinstance(clear, (int, float)) and isinstance(end, (int, float)):
+    sec = summary.get("settled_at_s") if isinstance(summary.get("settled_at_s"), (int, float)) else None
+    if sec is None and isinstance(clear, (int, float)) and isinstance(end, (int, float)):
         near = float(control.get("settle_near_v") or 0.05)
         sec = settle_seconds(_turb_points(db_path, batch_id), float(end), float(clear), near)
-        if sec is not None:
-            out["settle_s"] = sec
-            if not control.get("settle_minutes"):
-                control["settle_minutes"] = round(max(0.5, sec / 60.0 * 1.2), 1)   # 20 % 여유
-                out["settle_minutes"] = control["settle_minutes"]
-                _write_cfg(config_path, cfg)
+    if sec is not None:                          # 기준 실험에서 잰 가라앉는 시간 = 대기 시간(20 % 여유, 매번 최신으로)
+        out["settle_s"] = sec
+        control["settle_minutes"] = round(max(0.5, sec / 60.0 * 1.2), 1)
+        out["settle_minutes"] = control["settle_minutes"]
+        _write_cfg(config_path, cfg)
     want = _amount(summary)
     if want is None or not want[1]:
         return out

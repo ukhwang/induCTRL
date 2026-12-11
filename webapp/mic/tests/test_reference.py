@@ -357,25 +357,28 @@ class ReferenceAutoStopTests(unittest.TestCase):
         queue.commands.append({"id": 2, "action": "PAUSE", "payload": {}})
         step(agent, clock, db, 1)
         paused_at = clock.t
-        db.turb = (lambda t: 2.4 if t < paused_at + 40 else 4.12) if settles else (lambda t: 2.4)
+        # 고운 가루: 40초 동안 2.4 → 3.5 V 로 오르다가 멈춤(맹물 4.1 V 까지는 안 감)
+        db.turb = (lambda t: 2.4 + 1.1 * min(1.0, max(0.0, t - paused_at) / 40.0)) if settles else \
+            (lambda t: 2.4 + 0.01 * max(0.0, t - paused_at))
         step(agent, clock, db, 30)
         info = ctl.settle_info()
         self.assertEqual(info["kind"], "reference")
-        self.assertAlmostEqual(info["diff_v"], -1.7, places=2)
         return agent, clock, db, ctl
 
-    def test_auto_stop_when_back_near_clear_water(self):
+    def test_auto_stop_when_settling_plateaus(self):
         agent, clock, db, ctl = self._run()
-        step(agent, clock, db, 20)
+        step(agent, clock, db, 40)
         s = ev(db, "run_summary")[-1]
         self.assertEqual(s["stop_reason"], "reference_settled")
         self.assertEqual(s["purpose"], "reference")
-        self.assertAlmostEqual(ev(db, "settled")[0]["seconds"], 42, delta=3)
+        settled = ev(db, "settled")[0]
+        self.assertEqual(settled["how"], "plateau")
+        self.assertAlmostEqual(settled["seconds"], 60, delta=3)       # 40초 오른 뒤 20초 평평
         self.assertFalse(ctl.active)                                # 기준 실험 뒤엔 대기 시간 기록 안 함
 
     def test_timeout_stops_and_notes(self):
         agent, clock, db, ctl = self._run(settles=False, ref_settle_max_s=60)
-        step(agent, clock, db, 40)
+        step(agent, clock, db, 40)                                   # 계속 변함 → 1분에 STOP
         self.assertEqual(ev(db, "run_summary")[-1]["stop_reason"], "reference_settle_timeout")
 
 
@@ -404,9 +407,9 @@ class ReferenceAutoSequenceTests(unittest.TestCase):
         step(agent, clock, db, 61)
         self.assertTrue(ctl.paused)                                  # 60초 뒤 자동 PAUSE
         self.assertEqual(agent._ref_info()["phase"], "settle")
-        step(agent, clock, db, 26)
+        step(agent, clock, db, 32)                                   # 최소 30초 기다린 뒤 STOP
         self.assertEqual(agent._ref_info()["phase"], "gap")           # 가라앉아 STOP → 곧 다음
-        step(agent, clock, db, 190)
+        step(agent, clock, db, 200)
         sums = ev(db, "run_summary")
         self.assertEqual([s["stop_reason"] for s in sums], ["reference_settled"] * 3)
         self.assertEqual(agent._ref_info()["phase"], "done")
@@ -414,7 +417,7 @@ class ReferenceAutoSequenceTests(unittest.TestCase):
 
     def test_stop_aborts_sequence(self):
         agent, clock, db, ctl, queue = self.build()
-        step(agent, clock, db, 87)                                   # 1번 끝, 다음 시작 전(쉬는 중)
+        step(agent, clock, db, 93)                                   # 1번 끝, 다음 시작 전(쉬는 중)
         self.assertEqual(agent._ref_info()["phase"], "gap")
         queue.commands.append({"id": 9, "action": "STOP", "payload": {}})
         step(agent, clock, db, 1)
