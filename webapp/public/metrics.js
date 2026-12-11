@@ -2,10 +2,8 @@
  * 파생 지표 (화면 표시용 · 순수 함수). 백엔드 퓨전 판정(webapp/mic/autoctl.py)과 같은 생각을 따릅니다.
  *
  *   혼합 지수 (Mixing Index, 0~100%)
- *     = 상부 탁도 안정도(최근 10초 최대−최소가 허용폭보다 얼마나 작은가)
- *     + 실시간 전력 변동 안정도(최근 10초 (최대−최소)/평균 이 15% 보다 얼마나 작은가)
- *     + 온도 보정 최소 교반 시간 달성률(25°C 아래 1°C 당 +1.5초, 최대 +30초)
- *     를 가중 합산(탁도 0.45 · 전력 0.30 · 시간 0.25 → 탁도:전력 = 0.6:0.4 유지).
+ *     = min( 0.6 × 상부 탁도 안정도 + 0.4 × 전력 변동 안정도 , 온도 보정 최소 교반 달성률 )
+ *     (실제 정지 판정과 같은 0.6:0.4. 시간은 상한: 25°C 아래 1°C 당 최소 시간 +1.5초, 최대 +30초)
  *     값이 없는 센서(전도도 미연결, 전력·온도 미수신)는 빼고 나머지 가중치로 다시 나눕니다.
  *     탁도가 포화 대역(0.2 V 이하, 바닥 0.035 V)이면 '흔들림 없음'을 '다 섞임'으로 믿지 않고 탁도 항목을 뺍니다.
  *
@@ -25,7 +23,7 @@ export const MI_DEFAULTS = Object.freeze({
   tempRefC: 25,
   tempPerC: 1.5,
   tempMaxExtraS: 30,
-  weights: Object.freeze({ turb: 0.45, power: 0.30, time: 0.25 }),
+  weights: Object.freeze({ turb: 0.6, power: 0.4 }),   // 실제 정지 판정(퓨전 게이트)과 같은 비율
   smoothS: 8,             // 화면 값 = 최근 8초 혼합 지수 평균(튐 줄이기)
   powerSettleS: 6,        // 모터가 켜지고 이 시간 동안의 전력은 안 봄(돌기 시작할 때 출렁임)
   turbSettleS: 3,         // 다시 켜고 이 시간 동안의 탁도는 안 봄
@@ -122,15 +120,21 @@ export function minStirProgress(elapsedS, tempC, opts = {}) {
   return { score, effectiveS, extraS: extra };
 }
 
-/** 세 안정도 → 0~100 %. 모두 없으면 null. */
+/**
+ * 혼합 지수 0~100 % = min( 0.6 × 탁도 안정 + 0.4 × 전력 안정 ,  최소 교반 달성률 ).
+ * 안정도는 실제 정지 판정과 같은 식(센서가 없으면 있는 것만으로 다시 나눔), 시간은 더하지 않고 '상한'으로만 씀:
+ * 최소 교반 시간(수온 보정)의 절반이 지났으면 지수는 최대 50 %. 탁도·전력 둘 다 없으면 null.
+ */
 export function mixingIndex({ turb = null, power = null, time = null } = {}, weights = MI_DEFAULTS.weights) {
   let wsum = 0; let acc = 0;
-  for (const [key, value] of [['turb', turb], ['power', power], ['time', time]]) {
+  for (const [key, value] of [['turb', turb], ['power', power]]) {
     if (!finite(value)) continue;
     wsum += weights[key];
     acc += weights[key] * clamp01(value);
   }
-  return wsum > 0 ? Math.round((acc / wsum) * 1000) / 10 : null;
+  if (wsum <= 0) return null;
+  const cap = finite(time) ? clamp01(time) : 1;
+  return Math.round(Math.min(acc / wsum, cap) * 1000) / 10;
 }
 
 const lastBefore = (points, t) => {

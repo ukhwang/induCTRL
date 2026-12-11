@@ -41,14 +41,16 @@ test('temperature-corrected minimum stir time', () => {
   assert.equal(minStirProgress(90, 20).score, 1);
 });
 
-test('mixing index is a weighted 0–100 sum and drops missing sensors', () => {
+test('mixing index = 0.6 turb + 0.4 power, capped by min-stir progress', () => {
   assert.equal(mixingIndex({ turb: 1, power: 1, time: 1 }), 100);
-  assert.equal(mixingIndex({ turb: 0, power: 0, time: 0 }), 0);
-  assert.equal(mixingIndex({ turb: 1, power: 0, time: 0 }), 45);
-  assert.equal(mixingIndex({ turb: 1, power: null, time: 0 }), 64.3);        // 0.45 / 0.70
-  assert.equal(mixingIndex({}), null);
+  assert.equal(mixingIndex({ turb: 1, power: 0, time: 1 }), 60);
+  assert.equal(mixingIndex({ turb: 1, power: null, time: 1 }), 100);          // 전력 없음 → 탁도만
+  assert.equal(mixingIndex({ turb: 1, power: 1, time: 0.5 }), 50);           // 시간은 상한
+  assert.equal(mixingIndex({ turb: 0.3, power: 0.3, time: 0.5 }), 30);        // 상한보다 낮으면 그대로
+  assert.equal(mixingIndex({ time: 1 }), null);                               // 센서 없음
   const { weights } = MI_DEFAULTS;
-  assert.ok(Math.abs(weights.turb / weights.power - 1.5) < 1e-9);             // 0.6 : 0.4
+  assert.equal(weights.turb, 0.6);
+  assert.equal(weights.power, 0.4);
 });
 
 test('mixing index works without conductivity, power or temperature', () => {
@@ -59,9 +61,9 @@ test('mixing index works without conductivity, power or temperature', () => {
   const early = mixingIndexAt(series, 15);
   assert.ok(early.value < 100);
   const trend = mixingIndexSeries(series, 60, {}, 60);
-  assert.equal(trend.length, 60);
+  assert.ok(trend.length >= 50);                                             // 시작 직후 몇 초는 표본 부족
   assert.ok(trend.at(-1)[1] >= trend[10][1]);
-  assert.equal(mixingIndexAt({ turb: [], power: [], temp: [] }, 0).value, 0);  // 시간 항목만: 0 %
+  assert.equal(mixingIndexAt({ turb: [], power: [], temp: [] }, 0).value, null);  // 센서 없음
 });
 
 test('energy totals and efficiency per 100 g', () => {
