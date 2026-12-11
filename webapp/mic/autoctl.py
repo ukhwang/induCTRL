@@ -286,6 +286,17 @@ class AutoControl:
         self.phase_started = 0.0
         self.first_stop_at = None  # type: Optional[float]
         self.extra_on_s = 0.0
+        # 센서 퓨전 상태 (배치마다 초기화)
+        self._power_win = deque()  # type: deque
+        self._base_turb = None  # type: Optional[float]
+        self._base_ready = False
+        self._last_speed_change_t = None  # type: Optional[float]
+        self.saturated = False
+        self.fusion_ready_at = None  # type: Optional[float]
+        self._last_fusion_event_t = None  # type: Optional[float]
+        self._last_fusion_detail = None  # type: Optional[Dict[str, Any]]
+        self._sat_logged = False
+        self.fusion_bypassed = False
 
     # 시작 세기: ai 는 빠르게, 나머지는 웹에서 고른 값
     def start_pct(self, payload: Dict[str, Any]) -> Any:
@@ -349,6 +360,11 @@ class AutoControl:
         if not st or st["n"] < 5:
             return None
         spread = st["max"] - st["min"]
+        if self._is_saturated(float(st["avg"])):
+            return None                  # 진한 용액(센서 포화)을 '맑은 물'로 오판하지 않음
+        min_v = self.s.get("no_material_min_v")
+        if min_v is not None and float(st["avg"]) < float(min_v):
+            return None                  # 맑은 물 대역 밖(더 탁함) → 재료 없음 아님
         clear = self.s.get("clear_water_v")
         if clear is not None and abs(st["avg"] - float(clear)) <= float(self.s.get("clear_water_margin") or 0.2):
             return {"reason": "no_material", "why": "clear_water", "avg": round(st["avg"], 4),
@@ -446,6 +462,11 @@ class AutoControl:
         self.power_on_samples = getattr(self, "power_on_samples", 0) + (1 if motor_on else 0)
         self.power_max_w = max(getattr(self, "power_max_w", 0.0), value if motor_on else 0.0)
         self.db.add_reading(self.batch_id, seq or 0, self._elapsed(), "power_w", value, "W", raw)
+        if motor_on and value is not None:       # 퓨전: 전력 안정도 창
+            self._power_win.append((at, float(value)))
+            horizon = at - float(self.s["power_window_seconds"])
+            while self._power_win and self._power_win[0][0] < horizon:
+                self._power_win.popleft()
 
     def step(self) -> Optional[Dict[str, Any]]:
         """배치를 끝낼 때가 되면 결과 dict 를, 아니면 None 을 돌려줍니다."""
@@ -459,6 +480,8 @@ class AutoControl:
             self.last_seq_change = now
         self._record_temp(seq)
         self._record_power(seq)
+        if not self.stop_sent:
+            self._update_baseline(now - self.started)
         # 모터 칸(웹 센서 테스트): RPM 센서가 없어 MIC 가 보낸 켜기/끄기 상태를 기록합니다.
         add_reading = getattr(self.db, "add_reading", None)
         if add_reading is not None:
@@ -487,7 +510,8 @@ class AutoControl:
         if self.mode == "fixed" and self.s.get("fixed_auto_stop") and elapsed >= float(self.s["fixed_seconds"]):
             self._stop("fixed_time", {"fixed_s": self.s["fixed_seconds"]})
         elif cand is not None and self.mode in ("rule", "ai") and (
-                cand.get("verified") or self.s["stop_on_unverified"]):
+                cand.get("verified") or self.s["stop_on_unverified"]) and \
+                not self._fusion_holds(elapsed, cand):
             empty = self._no_material()
             if empty is not None:
                 self.db.add_event(self.batch_id, EV_NO_MATERIAL, elapsed, empty)
@@ -503,6 +527,7 @@ class AutoControl:
         elif self.mode == "ai" and not self.slowed and getattr(self.pwm, "can_vary_speed", True) and (
                 elapsed >= float(self.s["boost_seconds"]) or info.get("state") == "HOLDING"):
             self.slowed = True
+            self._last_speed_change_t = now
             applied = self.pwm.set_speed(self.s["cruise_pct"])
             self.db.add_event(self.batch_id, EV_SPEED_CHANGE, elapsed, {
                 "from_pct": self.s["high_pct"], "to_pct": self.s["cruise_pct"],
@@ -539,6 +564,200 @@ class AutoControl:
             "power_max_w": round(self.power_max_w, 3) if self.power_on_samples else None,
             "stop_turbidity_v": None if getattr(self, "last_on_value", None) is None
             else round(float(self.last_on_value), 4),
+            "fusion": self._fusion_summary(),
+        }
+
+    # ------------------------------------------------------------------ #
+    # 센서 퓨전 (SENSOR_FUSION_SPEC.md 5장): 판정 엔진의 '다 섞임' 후보가 나온 뒤
+    # 전력 안정도 · 탁도 안정도(포화 방어) · 온도 보정 최소 시간을 모두 통과해야 정지.
+    # 센서가 없으면 그 게이트는 통과(기존 동작 그대로).
+    # ------------------------------------------------------------------ #
+    def _power_stats(self, now: float):
+        win = [w for (t, w) in self._power_win
+               if now - float(self.s["power_window_seconds"]) <= t <= now]
+        detail = {"n": len(win)}  # type: Dict[str, Any]
+        if self.power is None or self.power_samples < 3 or len(win) < int(self.s["power_min_samples"]):
+            detail["why"] = "power_unavailable"
+            return None, detail
+        avg = sum(win) / len(win)
+        span = max(win) - min(win)
+        var = span / max(avg, float(self.s["power_floor_w"]))
+        score = max(0.0, min(1.0, 1.0 - var / max(float(self.s["power_stable_range"]), 1e-6)))
+        detail.update({"avg_w": round(avg, 3), "span_w": round(span, 3), "var": round(var, 4),
+                       "score": round(score, 3)})
+        return score, detail
+
+    def _latest_temp(self):
+        if self.temp is not None:
+            latest = self.temp.latest()
+            if latest is not None:
+                return float(latest[0]), "reader"
+        reader = getattr(self.db, "latest_temp", None)      # 테스트용 FakeDb 에는 없을 수 있음
+        if reader is not None:
+            value = reader(self.batch_id, float(self.s["temp_max_age_s"]), now=self._clock())
+            if value is not None:
+                return float(value), "db"
+        return None, None
+
+    def _effective_min_stir(self):
+        temp, source = self._latest_temp()
+        base = float(self.s["min_stir_seconds"])
+        if temp is None:
+            return base, {"temp_c": None, "source": None, "extra_s": 0.0, "base_s": base}
+        extra = max(0.0, float(self.s["temp_ref_c"]) - temp) * float(self.s["temp_min_stir_per_c"])
+        extra = min(extra, float(self.s["temp_min_stir_max_extra_s"]))
+        return base + extra, {"temp_c": round(temp, 2), "source": source, "extra_s": round(extra, 1),
+                              "base_s": base}
+
+    def _update_baseline(self, elapsed: float) -> None:
+        """배치 초기(turb_baseline_seconds) 탁도 흔들림 = 기준값. 구간이 끝나면 고정."""
+        if self._base_ready:
+            return
+        channel = self._recheck_channel()
+        until = getattr(self.db, "channel_stats_until", None)
+        st = None
+        if channel and until is not None:
+            st = until(self.batch_id, channel, float(self.s["turb_baseline_seconds"]))
+        if st:
+            self._base_turb = max(self._base_turb or 0.0, float(st["max"]) - float(st["min"]))
+        if elapsed >= float(self.s["turb_baseline_seconds"]):
+            self._base_ready = True
+
+    def _decision_block(self) -> Dict[str, Any]:
+        dec = self.s.get("_decision") or {}
+        return dec.get(str(self.material or "")) or {}
+
+    def _turb_max_range(self) -> float:
+        value = self._decision_block().get("turbidity_max_range")
+        return 0.05 if value is None else float(value)
+
+    def _turb_allow(self) -> float:
+        base = self._turb_max_range()
+        rel = self.s.get("turb_rel_ratio")
+        if rel is not None and self._base_turb and self._base_turb >= float(self.s["turb_min_baseline_v"]):
+            return max(base, float(rel) * self._base_turb)
+        return base
+
+    def _turb_window(self, cand: Optional[Dict[str, Any]]):
+        """지금 10초 창 탁도(DB) 우선, 없으면 후보가 기록한 창 값. {min,max,mean} 또는 None."""
+        ch = self._recheck_channel()
+        if not ch:
+            return None
+        live = getattr(self.db, "window_stats", None)
+        if live is not None:
+            seconds = float((self.s.get("_decision") or {}).get("window_seconds") or 10.0)
+            st = live(self.batch_id, ch, seconds, now=self._clock())
+            if st and st.get("n", 0) >= 3:
+                return {"min": float(st["min"]), "max": float(st["max"]), "mean": float(st["avg"])}
+        st = ((cand or {}).get("window_stats") or {}).get(ch)
+        if st and st.get("min") is not None and st.get("max") is not None:
+            mean = st.get("mean")
+            return {"min": float(st["min"]), "max": float(st["max"]),
+                    "mean": None if mean is None else float(mean)}
+        return None
+
+    def _turb_score(self, win):
+        if not win:
+            return None, {"why": "no_window_stats"}
+        r_now = win["max"] - win["min"]
+        allow = self._turb_allow()
+        score = max(0.0, min(1.0, 1.0 - r_now / max(allow, 1e-6)))
+        return score, {"r_now": round(r_now, 4), "allow": round(allow, 4), "score": round(score, 3)}
+
+    def _is_saturated(self, avg_turb: Optional[float]) -> bool:
+        value = self.s.get("saturation_v")
+        if value is None or avg_turb is None:
+            return False
+        if self.s.get("saturation_side", "below") == "above":
+            return avg_turb >= float(value)
+        return avg_turb <= float(value)
+
+    def _fusion_gate(self, elapsed: float, cand: Optional[Dict[str, Any]]):
+        now = self._clock()
+        eff, temp_detail = self._effective_min_stir()
+        win = self._turb_window(cand)
+        s_turb, turb_detail = self._turb_score(win)
+        s_power, power_detail = self._power_stats(now)
+        avg_turb = None if not win else win.get("mean")
+        self.saturated = self._is_saturated(avg_turb)
+        if self.saturated and not self._sat_logged:
+            self._sat_logged = True
+            self.db.add_event(self.batch_id, EV_TURBIDITY_SATURATED, elapsed, {
+                "avg": round(avg_turb, 4), "saturation_v": self.s.get("saturation_v"),
+                "side": self.s.get("saturation_side")})
+        # 감속 직후 전력 계단 변화는 '불안정' 이 아님 → 유예 동안 전력은 없는 것으로 봄
+        if self._last_speed_change_t is not None and \
+                now - self._last_speed_change_t < float(self.s["power_settle_seconds"]):
+            power_detail["settling"] = True
+            s_power = None
+
+        ci = None
+        if s_turb is not None and s_power is not None:
+            ci = FUSION_W_TURB * s_turb + FUSION_W_POWER * s_power
+        elif s_turb is not None:
+            ci = s_turb
+
+        gates = []
+        if temp_detail["temp_c"] is not None and elapsed < eff:       # 온도 모르면 기존 min_stir 그대로
+            gates.append("temp_min_stir")
+        if s_power is not None and s_power < float(self.s["power_score_min"]):
+            gates.append("power_unstable")
+        if s_turb is not None and s_turb < float(self.s["turb_score_min"]):
+            gates.append("turbidity_not_settled")
+        if ci is not None and ci < float(self.s["composite_min"]):
+            gates.append("composite_low")
+        if self.saturated and self.s.get("require_power_when_saturated", True) and \
+                (s_power is None or s_power < float(self.s["power_score_min"])):
+            gates.append("turbidity_saturated")
+
+        bypassed = False
+        if gates and self.candidate_at is not None:
+            held = elapsed - self.candidate_at
+            only_saturation = set(gates) <= {"turbidity_saturated"} and s_power is None
+            if held >= float(self.s["fusion_max_hold_seconds"]) and not only_saturation:
+                bypassed = True
+                self.fusion_bypassed = True
+                self.db.add_event(self.batch_id, EV_FUSION_TIMEOUT, elapsed,
+                                  {"held_s": round(held, 1), "gates": list(gates)})
+                gates = []
+
+        detail = {"gates": gates, "ci": None if ci is None else round(ci, 3),
+                  "s_turb": None if s_turb is None else round(s_turb, 3),
+                  "s_power": None if s_power is None else round(s_power, 3),
+                  "effective_min_stir_s": round(eff, 1), "bypassed": bypassed, "saturated": self.saturated,
+                  "weights": {"turb": FUSION_W_TURB, "power": FUSION_W_POWER},
+                  "temp": temp_detail, "power": power_detail, "turb": turb_detail}
+        self._last_fusion_detail = detail
+        active = s_turb is not None or s_power is not None or temp_detail["temp_c"] is not None or self.saturated
+        detail["active"] = active
+        if not gates and not bypassed and self.fusion_ready_at is None and active:   # 센서가 하나도 없으면 기록 생략
+            self.fusion_ready_at = elapsed
+            self.db.add_event(self.batch_id, EV_FUSION_READY, elapsed, detail)
+        return (not gates), detail
+
+    def _fusion_holds(self, elapsed: float, cand: Dict[str, Any]) -> bool:
+        """True = 아직 멈추지 않음(보류). 보류 이벤트는 5초에 한 번만 남김."""
+        allow, detail = self._fusion_gate(elapsed, cand)
+        if allow:
+            return False
+        now = self._clock()
+        if self._last_fusion_event_t is None or now - self._last_fusion_event_t >= 5.0:
+            self._last_fusion_event_t = now
+            self.db.add_event(self.batch_id, EV_FUSION_HOLD, elapsed, detail)
+            self._log("퓨전 보류: {}".format(", ".join(detail["gates"])))
+        return True
+
+    def _fusion_summary(self) -> Dict[str, Any]:
+        d = self._last_fusion_detail or {}
+        power = d.get("power") or {}
+        temp = d.get("temp") or {}
+        return {
+            "ci": d.get("ci"), "s_turb": d.get("s_turb"), "s_power": d.get("s_power"),
+            "power_var": power.get("var"), "power_win_n": power.get("n"),
+            "temp_c": temp.get("temp_c"), "temp_source": temp.get("source"),
+            "effective_min_stir_s": d.get("effective_min_stir_s"), "saturated": self.saturated,
+            "gates_held_at_stop": list(d.get("gates") or []), "bypassed": self.fusion_bypassed,
+            "power": power, "weights": {"turb": FUSION_W_TURB, "power": FUSION_W_POWER},
         }
 
     def write_summary(self) -> Optional[Dict[str, Any]]:
