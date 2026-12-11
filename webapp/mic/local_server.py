@@ -635,6 +635,18 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
                     self._json(200 if ok else 400, {"ok": ok, "message": message, "settings": ctx.settings()})
                 else:
                     self._results_page(message, ok)
+            elif route == "/api/batch/delete-all" and ctx is not None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 4096:
+                    self._results_page("요청이 너무 깁니다.", False)
+                    return
+                form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode("utf-8", "replace")).items()}
+                if form.get("all") != "1":
+                    self._results_page("전체 삭제 확인값이 없습니다.", False)
+                    return
+                ok, message = results.delete_all(ctx.db_path)
+                LOGGER.info("기록 전체 삭제: %s", message)
+                self._results_page(message, ok)
             elif route in ("/api/batch/rename", "/api/batch/delete") and ctx is not None:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length <= 0 or length > 4096:

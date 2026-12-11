@@ -18,14 +18,14 @@
       "register_type": "input",
       "data_type": "float32",
       "word_order": "big",
-      "scale": 1.0,
+      "scale": 0.1,
       "offset": 0.0,
       "unit": "V",
       "valid_min": -0.5,
       "valid_max": 12.0,
       "stale_seconds": 3.0,
       "mapping_verified": true,
-      "_note": "AI_0 = 30001 (0부터 세면 0). 상부 탁도. 읽기만 하는 값이라 true 로 둬야 수집·판정됩니다."
+      "_note": "AI_0 = 30001 (0부터 세면 0). 상부 탁도. 읽기만 하는 값이라 true 로 둬야 수집·판정됩니다. 2026-12-11: ADAM Modbus 주소 0 이 실제 전압의 10배(26.8)를 보내서 scale 0.1 (화면 IO Status 2.68 V 와 같게)."
     },
     "turbidity_bottom": {
       "address_zero_based": null,

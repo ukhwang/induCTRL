@@ -389,6 +389,20 @@ def delete_batch(db_path: str, batch_id: str) -> Tuple[bool, str]:
         con.close()
 
 
+def delete_all(db_path: str) -> Tuple[bool, str]:
+    """끝난 기록을 모두 지웁니다(지금 교반 중인 기록은 남김)."""
+    con = _write_connect(db_path)
+    if con is None:
+        return False, "기록 파일이 없습니다."
+    try:
+        ids = [r[0] for r in con.execute("SELECT batch_id FROM batches WHERE NOT "
+                                         "(final_status = 'RUNNING' AND finished_at_utc IS NULL)")]
+    finally:
+        con.close()
+    gone = sum(1 for bid in ids if delete_batch(db_path, bid)[0])
+    return True, "기록 {}개를 지웠습니다.".format(gone)
+
+
 # --------------------------------------------------------------------------- #
 # 설정
 # --------------------------------------------------------------------------- #
@@ -625,6 +639,7 @@ button.small{{font-size:13px;padding:4px 10px;white-space:nowrap}} .runs th,.run
 <div class="cards">{cards}</div>
 <h2>모든 실험</h2>
 <p class="muted">이름 칸에 쓰고 <b>바꾸기</b>. CSV = 그 실험의 1초마다 센서 값(상부 탁도·전도도·온도·전력·모터·판정). <a href="/api/csv/summary">모든 실험 요약 CSV</a></p>
+<form class="inline" method="post" action="/api/batch/delete-all" onsubmit="return confirm('기록을 전부 지울까요? 되돌릴 수 없습니다.')"><input type="hidden" name="all" value="1"><button class="small danger" type="submit">기록 전체 삭제</button></form>
 {table}
 <h2>기준값 바꾸기 (다음 교반부터 적용)</h2>
 <form class="settings" method="post" action="/api/settings">{fields}<div><button type="submit">저장</button></div></form>

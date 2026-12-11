@@ -331,3 +331,14 @@ class RunningNoTimeLimitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeleteAllTests(unittest.TestCase):
+    def test_delete_all_keeps_nothing_finished(self):
+        import results
+        path = make_db([("a", [(15, None, 0.1)]), ("b", [(15, None, 0.1)])])
+        ok, msg = results.delete_all(path)
+        self.assertTrue(ok)
+        self.assertIn("2개", msg)
+        self.assertEqual(mlstop.collect(path), [])
+        self.assertIn("기록 전체 삭제", results.render_page([], {}))
