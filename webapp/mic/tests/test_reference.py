@@ -445,6 +445,25 @@ class RunningUsesReferenceForDisplayTests(unittest.TestCase):
         self.assertEqual([r["label"] for r in runs], ["기준 1L 0.5g_2", "맹물 1L 0g_1", "내 이름", "기준 1L 0.5g_1"])
 
 
+class StartNeedsReferenceTests(unittest.TestCase):
+    def test_block_reasons(self):
+        from local_server import start_block_reason
+        refs = [{"water_l": 1.0, "solute_g": 0.5, "turb_v": 2.4}]
+        run = {"control_mode": "fixed", "water_l": 1.0, "solute_g": 0.5}
+        self.assertIn("[맹물]", start_block_reason(run, {"references": refs}))
+        self.assertIsNone(start_block_reason(dict(run, purpose="clear"), {}))
+        self.assertIsNone(start_block_reason(dict(run, purpose="reference"), {"clear_water_v": 2.6}))
+        self.assertIsNone(start_block_reason(run, {"clear_water_v": 2.6, "references": refs}))
+        self.assertIn("[기준]", start_block_reason(dict(run, solute_g=1.0), {"clear_water_v": 2.6, "references": refs}))
+
+    def test_queue_returns_409(self):
+        from local_server import LocalQueue
+        q = LocalQueue()
+        q.start_guard = lambda p: "기준값이 없어요"
+        code, body = q.send({"action": "START", "material": "caco3_top", "control_mode": "rule"})
+        self.assertEqual((code, body["error"]), (409, "need_reference"))
+
+
 class PassCountTests(unittest.TestCase):
     def test_compare_shows_n_of_m(self):
         def r(rid, mode, q):

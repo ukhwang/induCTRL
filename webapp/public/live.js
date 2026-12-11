@@ -412,7 +412,8 @@ function init(root) {
       ? `<b>기준값 (가루 ${Number(ref.solute_g)} g) 적용</b> · ${Number(ref.turb_v).toFixed(3)} V (${ref.n}회) · ` + (state.powder?.marked
         ? `맹물 ${state.powder.clear_v == null ? '—' : Number(state.powder.clear_v).toFixed(3) + ' V'} · 도달률 판정 중`
         : (Number.isFinite(refCache.clear_water_v) ? `맹물 ${Number(refCache.clear_water_v).toFixed(3)} V` : '맹물 값 없음 → 먼저 <b>[맹물]</b> 모드로 30초'))
-      : '이 양의 기준값 없음 → 예전 판정 · <a href="/reference">기준값 만들기</a>';
+      : (['clear', 'reference'].includes(f.control_mode) ? '이 양의 기준값 없음 → 지금 [기준]으로 만들면 돼요'
+        : '이 양의 기준값이 없어서 <b>시작할 수 없어요</b> → 먼저 [기준] · <a href="/reference">기준값 보기</a>');
   }
   el.form.addEventListener('input', paintRef);
   loadRefs();

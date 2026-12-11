@@ -78,6 +78,22 @@ def _number(value: Any, low: float, high: float) -> Optional[float]:
     return float(value)
 
 
+def start_block_reason(payload: Dict[str, Any], control: Dict[str, Any]) -> Optional[str]:
+    """맹물 값·기준값이 있어야 실험을 시작할 수 있음. 맹물 모드는 언제나, 기준 모드는 맹물 값만 있으면 됨."""
+    purpose = payload.get("purpose")
+    if purpose == "clear":
+        return None
+    if not isinstance(control.get("clear_water_v"), (int, float)):
+        return "맹물 값이 없어요. 먼저 [맹물]을 돌려 주세요(30초)."
+    if purpose == "reference":
+        return None
+    from autoctl import find_reference
+    if find_reference(control.get("references"), payload.get("water_l"), payload.get("solute_g")) is None:
+        return "이 물·가루 양(물 {:g} L · 가루 {:g} g)의 기준값이 없어요. 먼저 [기준]을 돌려 주세요.".format(
+            float(payload.get("water_l") or 0), float(payload.get("solute_g") or 0))
+    return None
+
+
 def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
     """webapp/commands.mjs normalizeCommand 와 같은 규칙."""
     if not isinstance(data, dict):
@@ -120,6 +136,7 @@ class LocalQueue:
         self.source = source
         self.pin = pin
         self._clock = clock
+        self.start_guard = None  # type: Optional[Any]   # payload → 막을 이유(문구) 또는 None
         self._lock = threading.Lock()
         self._seq = 0
         self.commands = []  # type: List[Dict[str, Any]]
@@ -237,6 +254,10 @@ class LocalQueue:
                 if (running.get("payload") or {}).get("control_mode") != "fixed":
                     return 409, {"ok": False, "error": "mode",
                                  "message": "일시정지는 RUNNING 모드에서만 쓸 수 있습니다."}
+            if command["action"] == "START" and self.start_guard is not None:
+                why = self.start_guard(command["payload"])
+                if why:
+                    return 409, {"ok": False, "error": "need_reference", "message": why}
             if command["action"] == "START":
                 mic = self._mic_view()
                 if not (mic and mic["online"]):
@@ -904,6 +925,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         temp = TempReader(temp_port, int(temp_block.get("baud") or 115200), log=LOGGER.info).start()
 
     queue = LocalQueue(source=args.source, pin=args.pin)
+
+    def guard(payload: Dict[str, Any]) -> Optional[str]:
+        try:
+            with open(config, encoding="utf-8") as fh:
+                control = json.load(fh).get("control") or {}
+        except (OSError, ValueError, AttributeError):
+            return None
+        return start_block_reason(payload, control)
+    queue.start_guard = guard
     store = LocalStore(db)
     runner = StirRunner(python=sys.executable, cwd=str(stirctl_dir), db=db, mode="observe", config=config)
     if hasattr(pwm, "release_bus"):
