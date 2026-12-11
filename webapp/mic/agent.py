@@ -540,7 +540,39 @@ class Agent:
         self.heartbeat()
         return {"claimed": handled, "state": self.state}
 
+    def _settling(self) -> bool:
+        return bool(self.control is not None and getattr(self.control, "active", False)
+                    and getattr(self.control, "mode", None) == "settle")
+
+    def _start_settle(self, last_payload: Dict[str, Any]) -> None:
+        """실험이 끝나면(가루 > 0, 맹물 모드 아님) 모터 끈 채 W분 동안 탁도 기록 = '가라앉는 중'."""
+        if self.control is None or self.runner.alive():
+            return
+        minutes = float((self.control.s or {}).get("settle_minutes") or 0.0)
+        if minutes <= 0 or not last_payload.get("solute_g") or last_payload.get("purpose") == "clear" \
+                or last_payload.get("control_mode") == "settle":
+            return
+        payload = {"material": last_payload.get("material"), "control_mode": "settle", "water_l":
+                   last_payload.get("water_l"), "solute_g": 0, "target_rpm_pct": 0, "settle_s": minutes * 60.0,
+                   "label": "가라앉히기"}
+        started = self.runner.start(material=payload["material"], payload=payload)
+        if not started.get("ok"):
+            self._log("가라앉히기 기록 시작 실패: {}".format(started.get("message")))
+            return
+        self.active_command = {"id": None, "action": "START", "payload": payload}
+        self.batch_id = started["batch_id"]
+        self.control.begin(self.batch_id, payload)
+        self.state = "settling"
+        self._log("가라앉히기 {:.0f}분 기록 시작 (배치 {})".format(minutes, self.batch_id))
+
+    def _end_settle(self) -> None:
+        outcome = self.runner.stop()
+        self._finish_active({"code": (outcome.get("exit") or {}).get("code"), "signal": "SIGINT",
+                             "stopped": True}, motor_stopped=True)
+
     def _handle_start(self, command: Dict[str, Any]) -> None:
+        if self._settling():
+            self._end_settle()                # 가라앉히는 중에 START → 기록 끝내고 바로 시작
         if self.runner.alive():
             self.queue.finish(command["id"], "FAILED", "이미 교반이 실행 중입니다.")
             self._log("중복 시작 거부: 이미 실행 중")
@@ -552,6 +584,10 @@ class Agent:
             return
         self.active_command = command
         self.state = "starting"
+        if payload.get("purpose") == "clear":
+            payload = dict(payload, solute_g=0)   # 맹물 모드는 가루 0 g
+            command = dict(command, payload=payload)
+            self.active_command = command
         start_pct = (self.control.start_pct(payload) if self.control is not None
                      else payload.get("target_rpm_pct", 60))
         applied = self.pwm.set_speed(start_pct)
@@ -619,11 +655,13 @@ class Agent:
                                  "stopped": True}, motor_stopped=True)
         self.queue.finish(command["id"], "COMPLETED", None,
                           {"stopped": outcome.get("stopped", False), "canceled_starts": canceled})
-        self.state = "idle"
+        if not self._settling():
+            self.state = "idle"
         self._log("정지 완료 (명령 {})".format(command["id"]))
 
     def _finish_active(self, exit_info: Dict[str, Any], motor_stopped: bool = False) -> None:
         command = self.active_command
+        last_payload = dict((command or {}).get("payload") or {})
         if not motor_stopped:
             self.pwm.stop()                   # 자동 정지 뒤에도 모터가 돌지 않게 합니다.
         self.state = "idle"
@@ -642,7 +680,7 @@ class Agent:
             if status_after and batch_id:
                 self.control.db.set_final_status(batch_id, status_after)  # stirctl 종료 뒤 덮어씀
             self.control.reset()
-        if command is None:
+        if command is None or command.get("id") is None:
             return
         code = exit_info.get("code")
         failed = isinstance(code, int) and code not in (0, 130) and not auto
@@ -656,6 +694,8 @@ class Agent:
             "auto_stop": auto,
         })
         self._log("명령 {} 종료 → {} (배치 {})".format(command["id"], status, batch_id))
+        if not exit_info.get("stopped") or last_payload.get("control_mode") == "fixed":
+            self._start_settle(last_payload)
 
     # ── 생존 신호 ───────────────────────────────────────────────────────
     def _pause_info(self) -> Optional[Dict[str, Any]]:
@@ -684,7 +724,8 @@ class Agent:
                 batch_id=self.batch_id,
                 command_id=self.active_command["id"] if self.active_command else None,
                 detail={"last_error": self.last_error, "runner": self.runner.last_exit,
-                        "pause": self._pause_info(), "powder": self._powder_info()},
+                        "pause": self._pause_info(), "powder": self._powder_info(),
+                        "settle": self.control.settle_info() if self.control is not None else None},
             )
         except Exception as error:
             self._log("생존 신호 실패: {}: {}".format(type(error).__name__, error))

@@ -29,6 +29,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 DEFAULT_CONTROL = {
     "fixed_seconds": 120.0,     # fixed: 이 시간 동안 돌리고 정지(비교 기준)
+    "clear_run_s": 30.0,        # 맹물 모드: 이만큼 돌리고 멈춘 뒤 맑은 물 값·흔들림을 자동 저장
+    "settle_minutes": 0.0,      # 가라앉히기(W분): 실험이 끝나면 모터 끈 채 이 시간 동안 탁도를 지켜봄. 0 = 끔
+    "settle_near_v": 0.05,      # 맑은 물 값과 이만큼 이내면 '준비 완료'
     "timed_seconds": 90.0,      # 고정 시간(TIMED) 비교 모드: [가루 넣음](없으면 START) 뒤 이 시간 돌리고 정지 → 30초 확인
     "motor_rated_w": 24.0,      # 전력 센서가 없어 에너지 = 정격 전력 × 켜진 시간 으로 추정
     "high_pct": 90,             # ai: 처음 빠르게
@@ -124,6 +127,7 @@ POWDER_CLEAR_S = 10.0
 RECHECK_CHANNEL = {"saltwater": "conductivity", "caco3": "turbidity_top", "caco3_top": "turbidity_top",
                    "caco3_bottom": "turbidity_bottom"}
 EV_RUN_SUMMARY = "run_summary"
+EV_SETTLED = "settled"
 FS_AUTO_STOP_CONFIRMED = "AUTO_STOP_CONFIRMED"
 FS_STOP_UNCONFIRMED = "STOP_UNCONFIRMED"
 
@@ -312,8 +316,10 @@ class AutoControl:
     def __init__(self, *, pwm: Any, db: Any, settings: Dict[str, Any], temp: Any = None, power: Any = None,
                  clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = print,
                  settings_loader: Optional[Callable[[], Dict[str, Any]]] = None,
-                 model_path: Optional[str] = None) -> None:
+                 model_path: Optional[str] = None,
+                 on_summary: Optional[Callable[[str, Dict[str, Any]], None]] = None) -> None:
         self.settings_loader = settings_loader
+        self.on_summary = on_summary   # 실험 요약을 쓴 뒤 호출(맹물 값 저장 · 기준값 자동 만들기)
         self.model_path = model_path   # AI 모드 지도학습 모델(mlstop.py). 없으면 AI = RULE + 감속   # 배치마다 설정을 다시 읽음(화면에서 바꾼 값 반영)
         self.pwm = pwm
         self.db = db
@@ -326,6 +332,10 @@ class AutoControl:
 
     def reset(self) -> None:
         self.batch_id = None  # type: Optional[str]
+        self.purpose = ""
+        self.settle_near_since = None  # type: Optional[float]
+        self.settled_at = None  # type: Optional[float]
+        self.settle_diff = None  # type: Optional[float]
         self.last_power_t = None  # type: Optional[float]
         self.energy_meas_wh = 0.0
         self.power_samples = 0
@@ -397,8 +407,12 @@ class AutoControl:
         self.reset()
         self.batch_id = batch_id
         self.mode = payload.get("control_mode", "rule")
+        self.purpose = str(payload.get("purpose") or "")      # "", "clear"(맹물), "reference"(기준)
         self.material = payload.get("material")
         self.payload = dict(payload)
+        self.settle_near_since = None  # type: Optional[float]
+        self.settled_at = None  # type: Optional[float]
+        self.settle_diff = None  # type: Optional[float]
         if self.settings_loader is not None:
             try:
                 self.s = self.settings_loader()
@@ -418,6 +432,9 @@ class AutoControl:
         cw = self.s.get("clear_water_v")
         if isinstance(cw, (int, float)):
             self.clear_v, self.clear_source = float(cw), "saved"
+        if self.mode == "settle":
+            self.db.add_event(batch_id, "settle_started", 0.0, {"seconds": self.settle_total_s(), "clear_v": self.clear_v})
+            return
         if self.mode in ("rule", "ai", "timed"):
             self.ref = find_reference(self.s.get("references"), payload.get("water_l"), payload.get("solute_g"))
             if self.ref is not None:
@@ -558,7 +575,7 @@ class AutoControl:
     def _quality(self) -> Optional[str]:
         """에너지 비교에 쓸 수 있나: ok = 다 섞임 확인됨(다시 교반 포함), fail = 품질 미달, None = 해당 없음."""
         reason = self.stop_reason or "manual_or_exit"
-        if reason == "no_material":
+        if reason == "no_material" or self.purpose == "clear" or self.mode == "settle":
             return None
         if self.mode == "fixed":                  # RUNNING: 작업자가 보고 판단한 것이 기준
             return "fail" if reason == "sensor_stale" else "ok"
@@ -774,7 +791,10 @@ class AutoControl:
         add_reading = getattr(self.db, "add_reading", None)
         if add_reading is not None:
             add_reading(self.batch_id, seq or 0, now - self.started, "motor_on",
-                        0.0 if ((self.stop_sent and self.phase != "restir") or self.paused) else 1.0, "")
+                        0.0 if ((self.stop_sent and self.phase != "restir") or self.paused
+                                or self.mode == "settle") else 1.0, "")
+        if self.mode == "settle":
+            return self._settle_step(now)
 
         if self.paused:
             return None                           # 일시정지: 기록만 계속, 정지 판단은 하지 않음
@@ -797,7 +817,9 @@ class AutoControl:
         cand = info.get("candidate")
         if cand is not None and self.candidate_at is None:
             self.candidate_at = elapsed          # 판정 시각(FIXED 에서도 기록만)
-        if self.mode == "fixed" and self.s.get("fixed_auto_stop") and elapsed >= float(self.s["fixed_seconds"]):
+        if self.purpose == "clear" and elapsed - self.pause_total_s >= float(self.s["clear_run_s"]):
+            self._stop("clear_done", {"seconds": float(self.s["clear_run_s"])})
+        elif self.mode == "fixed" and self.s.get("fixed_auto_stop") and elapsed >= float(self.s["fixed_seconds"]):
             self._stop("fixed_time", {"fixed_s": self.s["fixed_seconds"]})
         elif self.mode == "timed":
             ran = self._on_s(now) - self.powder_on_s
@@ -879,6 +901,8 @@ class AutoControl:
             "powder_on_s": None if self.powder_at is None else round(self.powder_on_s, 1),
             "clear_v": None if self.clear_v is None else round(self.clear_v, 4),
             "quality": self._quality(),
+            "purpose": self.purpose or None,
+            "settled_at_s": None if self.settled_at is None else round(self.settled_at, 1),
             "stop_reach": None if self.stop_reach is None else round(self.stop_reach, 1),
             "ai": None if self.mode != "ai" else {
                 "model": self.model is not None, "stopped_by_ml": self.ml_stopped,
@@ -1208,7 +1232,54 @@ class AutoControl:
         self.summary_written = True
         data = self.summary()
         self.db.add_event(self.batch_id, EV_RUN_SUMMARY, self._elapsed(), data)
+        if self.on_summary is not None:
+            try:
+                self.on_summary(self.batch_id, data)
+            except Exception as error:      # 저장이 실패해도 실험 기록은 그대로
+                self._log("요약 후 처리 실패: {}".format(error))
         return data
+
+    # ------------------------------------------------------------------ #
+    # 가라앉히기(W분): 모터 끈 채 탁도만 기록, 맑은 물 값 근처면 '준비 완료'
+    # ------------------------------------------------------------------ #
+    def settle_total_s(self) -> float:
+        return float(self.payload.get("settle_s") or float(self.s.get("settle_minutes") or 0.0) * 60.0)
+
+    def _settle_step(self, now: float) -> Optional[Dict[str, Any]]:
+        if self.stop_sent:
+            return {"auto_stop": True, "reason": self.stop_reason, "stop_ok": True}
+        elapsed = now - self.started
+        ch = self._recheck_channel()
+        value = self.db.latest_value(self.batch_id, ch) if ch and hasattr(self.db, "latest_value") else None
+        clear = self.s.get("clear_water_v")
+        if value is not None and isinstance(clear, (int, float)):
+            self.settle_diff = float(value) - float(clear)
+            if abs(self.settle_diff) <= float(self.s["settle_near_v"]):
+                if self.settle_near_since is None:
+                    self.settle_near_since = elapsed
+                if self.settled_at is None and elapsed - self.settle_near_since >= 5.0:
+                    self.settled_at = self.settle_near_since
+                    self.db.add_event(self.batch_id, EV_SETTLED, elapsed, {
+                        "seconds": round(self.settled_at, 1), "diff_v": round(self.settle_diff, 4)})
+                    self._log("가라앉음: {:.0f}초 만에 맑은 물 값 근처".format(self.settled_at))
+            else:
+                self.settle_near_since = None
+        if elapsed >= self.settle_total_s():
+            self.stop_sent = True
+            self.stop_ok = True
+            self.stop_reason = "settle_done"
+            self.stopped_at = now
+            return {"auto_stop": True, "reason": "settle_done", "stop_ok": True}
+        return None
+
+    def settle_info(self) -> Optional[Dict[str, Any]]:
+        if not self.active or self.mode != "settle":
+            return None
+        elapsed = self._clock() - self.started
+        return {"left_s": round(max(0.0, self.settle_total_s() - elapsed), 1), "total_s": self.settle_total_s(),
+                "diff_v": None if self.settle_diff is None else round(self.settle_diff, 4),
+                "near": self.settle_near_since is not None, "near_v": float(self.s["settle_near_v"]),
+                "settled_at_s": None if self.settled_at is None else round(self.settled_at, 1)}
 
     def final_status(self) -> Optional[str]:
         if not self.stop_sent:

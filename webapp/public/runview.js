@@ -93,7 +93,7 @@ const MI_EXPLAIN = `<details class="explain" id="mi-explain">
     <p class="explain-formula">도달률 = (맹물 V − 지금 V) ÷ (맹물 V − 기준 V) × 100</p>
     <ul>
       <li><b>기준 V</b> = 같은 물·가루 양으로 '눈으로 봐도 다 섞일 때까지' 돌린 실험 3번 이상의 위쪽 탁도 평균(기준값 메뉴).</li>
-      <li><b>맹물 V</b> = 이번 실험에서 [가루 넣음]을 누르기 직전 10초 평균. 안 누르면 저장된 맹물 값.</li>
+      <li><b>맹물 V</b> = [맹물] 모드로 잰 맑은 물 값(자동 저장).</li>
       <li><b>정지</b> = 가루 넣은 뒤 최소 교반 시간(수온 보정, 최소 30초) 지남 + 도달률 95~105% + 최근 10초 탁도 흔들림 ≤ 허용폭 + 이 상태 5초 유지.</li>
       <li><b>멈춘 뒤</b> 30초 동안 탁도 변화가 기준 실험 때의 1.5배를 넘으면 다시 교반, 횟수를 다 쓰면 '실패'로 기록.</li>
     </ul>
@@ -255,6 +255,7 @@ function init() {
       running,
       paused: running && phaseOf(run.events) === 'paused',
       powder: Boolean(run.powder),
+      settle: (run.events ?? []).some((e) => e.code === 'settle_started'),
       mi: now,
       power: running ? latest('power_w', series.power) : (Number.isFinite(sm?.power_avg_w) ? sm.power_avg_w : latest('power_w', series.power)),
       powerIsAvg: !running && Number.isFinite(sm?.power_avg_w),
@@ -520,8 +521,8 @@ function paintKpis(k, v) {
   if (k.miLabel.innerHTML !== label) k.miLabel.innerHTML = label;
   showNumber(k.mi, mi, 0);
   k.meter.style.transform = `scaleX(${Number.isFinite(mi) ? Math.min(1, Math.max(0, mi / 100)) : 0})`;
-  k.state.textContent = !v ? '대기' : v.paused ? '일시정지' : !v.running ? '정지'
-    : refMode ? (v.mi?.done ? '정지 조건 충족' : !v.powder ? '맹물 교반 중' : '교반 중')
+  k.state.textContent = !v ? '대기' : v.settle ? (v.running ? '가라앉는 중' : '가라앉히기 끝') : v.paused ? '일시정지' : !v.running ? '정지'
+    : refMode ? (v.mi?.done ? '정지 조건 충족' : '교반 중')
       : (mi >= 90 ? '잔잔함' : '교반 중');
   k.state.dataset.on = v?.running ? 'true' : 'false';
   k.pTurb.textContent = refMode ? (v.mi.stable?.spread == null ? '—' : `${v.mi.stable.ok ? '✓' : '✗'} ${v.mi.stable.spread.toFixed(3)} V`)

@@ -89,6 +89,11 @@ def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
         return None
     material = data.get("material")
     control = data.get("control_mode", data.get("controlMode", "rule"))
+    purpose = None
+    if control in ("clear", "reference"):      # 맹물 · 기준 탭 = RUNNING 과 같은 조작 + 목적 표시
+        purpose, control = control, "fixed"
+        if purpose == "clear":
+            data = dict(data, solute_g=0)
     if material not in MATERIALS or control not in CONTROL_MODES:
         return None
     material = MATERIAL_ALIAS.get(material, material)
@@ -102,6 +107,8 @@ def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
                "control_mode": control, "target_rpm_pct": int(round(rpm))}
     if label:
         payload["label"] = label
+    if purpose:
+        payload["purpose"] = purpose
     return {"action": "START", "payload": payload}
 
 
@@ -150,6 +157,7 @@ class LocalQueue:
                 "detail": fields.get("detail") or {},
                 "pause": (fields.get("detail") or {}).get("pause"),
                 "powder": (fields.get("detail") or {}).get("powder"),
+                "settle": (fields.get("detail") or {}).get("settle"),
             }
 
     def cancel_pending_starts(self, reason: str) -> int:
@@ -268,7 +276,7 @@ LABELS = {
     "no_material": "섞을 재료 없음(맑은 물)", "recheck_started": "멈추고 확인 중", "restir_started": "덜 섞임 → 다시 교반", "recheck_ok": "확인 끝: 다 섞임 유지",
     "fusion_hold": "퓨전 보류", "fusion_ready": "퓨전 조건 충족", "fusion_timeout": "퓨전 우회 정지",
     "turbidity_saturated": "탁도 포화(전력으로 확인)", "paused": "일시정지", "resumed": "다시 시작",
-    "powder_added": "가루 넣음", "reference_used": "기준값 판정", "reference_missing": "기준값 없음(예전 판정)",
+    "powder_added": "가루 넣음", "settled": "맑은 물 값 근처(가라앉음)", "settle_started": "가라앉히기(모터 꺼짐)", "clear_saved": "맹물 값 저장", "reference_auto": "기준 실험 처리", "reference_used": "기준값 판정", "reference_missing": "기준값 없음(예전 판정)",
     "ml_stop": "AI 판단: 멈춰도 합격 예상", "restir_limit": "재교반 최대 도달", "ml_missing": "AI 못 씀(RULE 방식)",
 }
 BATCH_COLUMNS = "batch_id, material, mode, scenario, created_at_utc, finished_at_utc, final_status"
@@ -912,9 +920,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         if supply:
             LOGGER.info("전력 = 전원 %sV × 측정 전류(대기 %sA 뺌)", supply, power_block.get("current_offset_a"))
     model_path = str(Path(db).parent / ("demo_ml_model.json" if args.demo else "ml_model.json"))
+    def on_summary(batch_id: str, summary: Dict[str, Any]) -> None:
+        """맹물 모드 → 맑은 물 값 자동 저장, 기준 모드 → 대기 시간·기준값 자동."""
+        purpose = summary.get("purpose")
+        if purpose == "clear":
+            out = results.save_clear_from_run(db, config, batch_id, summary.get("ended_at_s"))
+            LOGGER.info("맹물 값 저장: %s", out)
+            if out:
+                BatchDb(db).add_event(batch_id, "clear_saved", summary.get("ended_at_s") or 0.0, out)
+        elif purpose == "reference":
+            out = results.after_reference_run(db, config, batch_id, summary)
+            LOGGER.info("기준 실험 처리: %s", out)
+            BatchDb(db).add_event(batch_id, "reference_auto", summary.get("ended_at_s") or 0.0, out)
+
     control = AutoControl(pwm=pwm, db=BatchDb(db), settings=control_settings(cfg), temp=temp, power=power,
                           log=LOGGER.info, model_path=model_path,
-                          settings_loader=load_settings)
+                          settings_loader=load_settings, on_summary=on_summary)
     agent = Agent(queue=queue, runner=runner, pwm=pwm, source=args.source, mode="observe", db_path=db,
                   control=control)
     uploader = None

@@ -256,6 +256,86 @@ class ThirdReviewTests(unittest.TestCase):
         self.assertIn("62.5% 절약", page)
 
 
+class ClearAndSettleTests(unittest.TestCase):
+    def test_tabs_map_to_running_with_purpose(self):
+        from local_server import normalize_command
+        c = normalize_command({"action": "START", "material": "caco3_top", "control_mode": "clear", "solute_g": 50})
+        self.assertEqual((c["payload"]["control_mode"], c["payload"]["purpose"], c["payload"]["solute_g"]),
+                         ("fixed", "clear", 0))
+        r = normalize_command({"action": "START", "material": "caco3_top", "control_mode": "reference"})
+        self.assertEqual((r["payload"]["control_mode"], r["payload"]["purpose"]), ("fixed", "reference"))
+
+    def test_clear_mode_stops_after_30s_and_calls_hook(self):
+        got = []
+        clock = Clock()
+        db = RefDb(clock)
+        pwm = Pwm()
+        ctl = AutoControl(pwm=pwm, db=db, settings=control_settings({"control": {"stale_decision_s": 1000,
+                          "after_stop_record_s": 0}}), clock=clock, log=lambda _m: None,
+                          on_summary=lambda bid, d: got.append(d))
+        queue = FakeQueue([{"id": 1, "action": "START", "payload": {
+            "material": "caco3_top", "control_mode": "fixed", "purpose": "clear", "water_l": 1.0, "solute_g": 0}}])
+        agent = Agent(queue=queue, runner=FakeRunner(), pwm=pwm, mode="observe", db_path=None, clock=clock,
+                      sleep=lambda _s: None, log=lambda _m: None, control=ctl)
+        agent.start()
+        pwm.stops = 0
+        agent.tick()
+        step(agent, clock, db, 29)
+        self.assertEqual(pwm.stops, 0)
+        step(agent, clock, db, 3)
+        self.assertEqual(ev(db, "stop_requested")[0]["reason"], "clear_done")
+        self.assertEqual(got[-1]["purpose"], "clear")
+        self.assertIsNone(got[-1]["quality"])
+
+    def test_save_clear_and_settle_time_and_auto_reference(self):
+        path = make([("a", 2.40), ("b", 2.42), ("c", 2.44)])
+        cfg = os.path.join(tempfile.mkdtemp(), "c.json")
+        with open(cfg, "w") as fh:
+            json.dump({"control": {"clear_water_v": 2.45}}, fh)
+        import sqlite3
+        con = sqlite3.connect(path)
+        for bid in ("a", "b", "c"):                                  # 기준 모드로 돈 실험으로 표시
+            row = con.execute("SELECT id, detail_json FROM events WHERE batch_id=? AND event_type='run_summary'",
+                              (bid,)).fetchone()
+            d = json.loads(row[1])
+            d["purpose"] = "reference"
+            con.execute("UPDATE events SET detail_json=? WHERE id=?", (json.dumps(d), row[0]))
+        con.commit()
+        con.close()
+        s = {"water_l": 1.0, "solute_g": 100.0, "ended_at_s": 60, "purpose": "reference"}
+        out = results.after_reference_run(path, cfg, "c", s)
+        self.assertIn("기준값", out["reference"])                    # 3회 → 자동 저장
+        st = results.current_settings(cfg)
+        self.assertEqual(len(st["references"]), 1)
+        self.assertEqual(out["settle_s"], 1.0)                       # 2.44 + 0.05 → 맹물 2.45 ±0.05 안
+        self.assertGreater(st["settle_minutes"], 0)
+        self.assertEqual(results.settle_seconds([(0, 3), (5, 3), (10, 2.5), (12, 2.5), (16, 2.5)], 5, 2.5), 5.0)
+
+    def test_settle_batch_counts_down_and_marks_ready(self):
+        clock = Clock()
+        db = RefDb(clock)
+        pwm = Pwm()
+        ctl = AutoControl(pwm=pwm, db=db, settings=control_settings({"control": {
+            "stale_decision_s": 1000, "after_stop_record_s": 0, "clear_water_v": 4.1, "settle_minutes": 1}}),
+            clock=clock, log=lambda _m: None)
+        queue = FakeQueue([{"id": 1, "action": "START", "payload": {
+            "material": "caco3_top", "control_mode": "fixed", "water_l": 1.0, "solute_g": 100}},
+            {"id": 2, "action": "STOP", "payload": {}}])
+        agent = Agent(queue=queue, runner=FakeRunner(), pwm=pwm, mode="observe", db_path=None, clock=clock,
+                      sleep=lambda _s: None, log=lambda _m: None, control=ctl)
+        agent.start()
+        agent.tick()
+        agent.tick()                                                 # STOP → 가라앉히기 시작
+        self.assertEqual(ctl.mode, "settle")
+        db.turb = lambda t: 2.4 if t < clock.t - 0 and t < 20 else 4.12
+        step(agent, clock, db, 30)
+        info = ctl.settle_info()
+        self.assertTrue(info["near"])
+        self.assertIsNotNone(info["settled_at_s"])
+        step(agent, clock, db, 40)
+        self.assertFalse(ctl.active)                                 # 1분 지나면 끝
+
+
 class PassCountTests(unittest.TestCase):
     def test_compare_shows_n_of_m(self):
         def r(rid, mode, q):

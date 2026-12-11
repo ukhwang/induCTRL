@@ -146,8 +146,10 @@ function init(root) {
   let refCache = null;   // /api/results 의 settings(기준값·고정 시간)
   const MODE_HELP = {
     fixed: 'RUNNING: 다 섞였다고 보이면 PAUSE. 덜 섞였으면 START 로 다시(최대 5번). STOP 을 누르면 마지막 PAUSE 가 실험 끝.',
-    timed: '고정 시간(비교용): [가루 넣음] 뒤 @@T@@초 돌리고 멈춤 → 30초 확인해서 합격/불합격만 기록(다시 교반 없음)',
-    rule: 'RULE: [가루 넣음] 뒤 최소 시간(30~60초) + 도달률 95~105% + 10초 안정 → 자동 정지 → 30초 확인, 불합격이면 다시 교반',
+    clear: '맹물: 가루 없이 물만 넣고 START → 30초 뒤 자동으로 멈추고 맑은 물 값을 저장해요(실험 기록 버튼 안 눌러도 됨)',
+    reference: '기준: 눈으로 다 섞일 때까지 돌리고 PAUSE → 가라앉는 걸 보다가 STOP. 첫 기준 실험에서 대기 시간이 자동으로 들어가고, 같은 양 3번이면 기준값이 자동 저장돼요',
+    timed: '고정 시간(비교용): START 뒤 @@T@@초 돌리고 멈춤 → 30초 확인해서 합격/불합격만 기록(다시 교반 없음)',
+    rule: 'RULE: START 뒤 최소 시간(30~60초) + 도달률 95~105% + 10초 안정 → 자동 정지 → 30초 확인, 불합격이면 다시 교반',
     ai: 'AI: |100−도달률|·흔들림·기울기로 "지금 멈추면 합격할 확률" 계산 → 기준을 연속으로 넘으면 멈추고 30초 확인(RULE 과 같은 다시 교반 횟수)',
   };
   /** 버튼 글자: RUNNING = START · PAUSE · STOP, RULE/AI = 교반 시작 · 비상 정지. 실험 중이면 그 실험의 모드 기준. */
@@ -155,7 +157,7 @@ function init(root) {
     const active = state.status?.active;
     const mode = active?.status === 'RUNNING' ? (active.payload?.control_mode ?? readForm().control_mode)
       : readForm().control_mode;
-    const fixed = mode === 'fixed';
+    const fixed = ['fixed', 'clear', 'reference'].includes(mode);   // 맹물·기준도 RUNNING 과 같은 조작
     const pause = state.status?.mic?.pause ?? null;
     const paused = Boolean(fixed && pause?.paused);
     const startText = !fixed ? '교반 시작'
@@ -220,7 +222,7 @@ function init(root) {
       const data = await response.json();
       ai.samples.textContent = `멈춤 샘플 ${data.samples}/${data.min_samples}개`;
       ai.need.textContent = data.enough ? `(실험 ${data.runs}회 · 합격 ${data.holds} / 불합격 ${data.samples - data.holds})`
-        : '데이터 부족 — 기준값 만든 양으로 RUNNING: [가루 넣음] 뒤 PAUSE 30초씩 여러 번(일찍도, 늦게도)';
+        : '데이터 부족 — 기준값 만든 양으로 RUNNING: PAUSE 30초씩 여러 번(일찍도, 늦게도)';
       const rule = data.stop_rule;
       ai.model.textContent = aiModelText(data.model) + (rule
         ? ` · 멈춤 기준: 합격 확률 ${Math.round(rule.threshold * 100)}% 이상 ${rule.consecutive}초 연속 (비교 실험 중엔 바꾸지 마세요)` : '')
@@ -346,9 +348,44 @@ function init(root) {
       const r = await fetch('/api/results', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
       if (r.ok) refCache = (await r.json()).settings ?? null;
     } catch { /* MIC 가 아니면 조용히 */ }
+    paintWait();
     paintRef();
     paintModeText();
   }
+  /* ── 대기 시간(W분): 실험이 끝나면 모터 끈 채 가라앉는 걸 지켜봄 ───────────── */
+  const waitInput = root.querySelector('#live-wait');
+  const waitMsg = root.querySelector('#live-wait-msg');
+  const settleBox = root.querySelector('#live-settle');
+  function paintWait() {
+    if (!waitInput || document.activeElement === waitInput) return;
+    const w = refCache?.settle_minutes;
+    waitInput.value = Number(w) > 0 ? String(w) : '';
+    if (waitMsg) waitMsg.textContent = Number(w) > 0 ? ' · 실험이 끝나면 이만큼 가라앉히며 기록' : ' · 아직 없음 (기준 실험을 하면 자동으로 들어가요)';
+  }
+  waitInput?.addEventListener('change', async () => {
+    const v = waitInput.value.trim() === '' ? 0 : Number(waitInput.value);
+    try {
+      const r = await fetch('/api/settings', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ settle_minutes: v }) });
+      const data = await r.json();
+      if (waitMsg) waitMsg.textContent = r.ok ? ' · 저장했어요' : ` · ${data.message ?? '저장 실패'}`;
+      if (r.ok) refCache = data.settings ?? refCache;
+    } catch { if (waitMsg) waitMsg.textContent = ' · MIC 에서만 저장돼요'; }
+  });
+  function paintSettle(info) {
+    if (!settleBox) return;
+    settleBox.hidden = !info;
+    if (!info) return;
+    const left = Math.max(0, Math.round(info.left_s ?? 0));
+    const mmss = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
+    const diff = Number.isFinite(info.diff_v) ? ` · 맹물 값과 차이 ${info.diff_v >= 0 ? '+' : ''}${info.diff_v.toFixed(3)} V` : ' · 맹물 값 없음';
+    const ready = info.near || left === 0;
+    const text = ready ? `준비 완료 ✓ (맹물 값 ±${info.near_v ?? 0.05} V 안)${diff} · 남은 대기 ${mmss} · 바로 START 해도 돼요`
+      : `가라앉는 중 · 남은 시간 ${mmss}${diff}`;
+    if (settleBox.textContent !== text) settleBox.textContent = text;
+    settleBox.dataset.ready = ready ? 'true' : 'false';
+  }
+
   function paintRef() {
     if (!el.ref) return;
     const f = readForm();
@@ -358,8 +395,8 @@ function init(root) {
     el.ref.dataset.has = ref ? 'true' : 'false';
     el.ref.innerHTML = ref
       ? `기준값 <b>${Number(ref.turb_v).toFixed(3)} V</b> (${ref.n}회) · ` + (state.powder?.marked
-        ? `가루 넣음 ✓ 맹물 ${state.powder.clear_v == null ? '—' : Number(state.powder.clear_v).toFixed(3) + ' V'} · 도달률 판정 중`
-        : 'START 후 맹물을 돌리다가 가루를 넣을 때 <b>[가루 넣음]</b>')
+        ? `맹물 ${state.powder.clear_v == null ? '—' : Number(state.powder.clear_v).toFixed(3) + ' V'} · 도달률 판정 중`
+        : (Number.isFinite(refCache.clear_water_v) ? `맹물 ${Number(refCache.clear_water_v).toFixed(3)} V` : '맹물 값 없음 → 먼저 <b>[맹물]</b> 모드로 30초'))
       : '이 양의 기준값 없음 → 예전 판정 · <a href="/reference">기준값 만들기</a>';
   }
   el.form.addEventListener('input', paintRef);
@@ -482,23 +519,25 @@ function init(root) {
     if (el.title) {
       // 위쪽 제목도 상태에 맞게(START 뒤에 '버튼을 누르면…' 이 남지 않게)
       const title = folded ? 'MIC가 연결되면 실제 교반을 시작할 수 있습니다'
+        : mic?.settle ? (mic.settle.near || !(mic.settle.left_s > 0) ? '준비 완료 · 다음 실험 가능' : '가라앉는 중 (모터 꺼짐)')
         : kind === 'running' ? '교반 진행 중…' : kind === 'pending' && mic?.pause?.paused ? '일시정지 중'
           : kind === 'pending' ? '교반 시작 중…' : kind === 'stop' ? '정지 처리 중…' : liveTitle;
       if (el.title.textContent !== title) el.title.textContent = title;
     }
 
     const buttons = paintButtons();
-    if (running !== state.wasRunning) { state.wasRunning = running; paintModeText(); }
+    if (running !== state.wasRunning) { state.wasRunning = running; paintModeText(); if (!running) setTimeout(loadRefs, 3000); }
     el.start.disabled = buttons.paused
       ? state.busy || !online || !((buttons.pause?.resumes_left ?? 0) > 0)
       : state.busy || !online || running || !mic;
     if (el.pause) el.pause.disabled = state.busy || !online || !running || buttons.paused || !buttons.fixed;
     if (el.powder) {
+      paintSettle(mic?.settle ?? null);
       const marked = Boolean(mic?.powder?.marked);
       const prev = state.powder?.marked;
       state.powder = running ? (mic?.powder ?? null) : null;
       if (Boolean(state.powder?.marked) !== Boolean(prev)) paintRef();
-      el.powder.hidden = !running || marked || active?.status !== 'RUNNING';
+      el.powder.hidden = true;   // 비커를 다시 쓰므로 [가루 넣음] 대신 [맹물] 모드 값 사용(숨김)
       el.powder.disabled = state.busy || !online || buttons.paused;
     }
     el.stop.disabled = state.busy;

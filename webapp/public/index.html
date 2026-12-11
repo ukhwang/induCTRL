@@ -76,10 +76,15 @@
           </div>
 
           <p id="live-ref" class="sim-note live-ref" role="status"></p>
+          <p class="sim-note live-wait"><label>대기 시간 (분) <input id="live-wait" type="number" min="0" max="120" step="0.5" placeholder="기준 실험 뒤 자동" style="width:6em"></label>
+            <span id="live-wait-msg"></span></p>
+          <p id="live-settle" class="note ok live-settle" role="status" hidden></p>
 
           <div class="sim-block">
             <span class="label">제어 모드</span>
             <div class="segment" id="live-mode" role="group" aria-label="제어 모드">
+              <button type="button" data-mode="clear" title="가루 없이 물만 30초 돌려 맑은 물 값을 자동 저장">맹물</button>
+              <button type="button" data-mode="reference" title="눈으로 다 섞일 때까지 돌리고 PAUSE → 가라앉는 것 보고 STOP. 같은 양 3번이면 기준값 자동 저장">기준</button>
               <button type="button" data-mode="fixed" title="작업자가 보고 다 섞였을 때 '교반 정지'를 누름">RUNNING</button>
               <button type="button" data-mode="timed" title="정한 시간만큼 돌리고 멈춤 → 30초 확인(공평 비교 기준)">고정 시간</button>
               <button type="button" data-mode="rule" aria-pressed="true">RULE</button>

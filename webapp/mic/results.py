@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 CSV_CHANNELS = ("turbidity_top", "conductivity", "temp_c", "power_w", "motor_on")
+PURPOSE_TEXT = {"clear": "맹물", "reference": "기준 실험"}
 MODE_TEXT = {"fixed": "RUNNING(작업자 판단)", "timed": "고정 시간(비교용)", "rule": "RULE(자동 정지)", "ai": "AI(지도학습)"}
 MATERIAL_TEXT = {"saltwater": "소금물", "caco3": "탄산칼슘", "caco3_top": "탄산칼슘(상부 탁도)",
                  "caco3_bottom": "탄산칼슘(하부 탁도)"}
@@ -68,6 +69,7 @@ SETTINGS_FIELDS = (
     ("ref_check_s", ("control", "ref_check_s"), "기준값: 정지 후 확인 시간 (초)", 5.0, 120.0),
     ("ref_drift_factor", ("control", "ref_drift_factor"), "기준값: 기준 실험보다 몇 배 빨리 변하면 다시 교반", 1.0, 10.0),
     ("timed_seconds", ("control", "timed_seconds"), "고정 시간 모드: 돌리는 시간 (초)", 10.0, 1200.0),
+    ("settle_minutes", ("control", "settle_minutes"), "대기 시간 (분, 실험 뒤 가라앉히기 · 0 = 끔)", 0.0, 120.0),
     ("ml_threshold", ("control", "ml_threshold"), "AI 멈춤: 합격 확률 기준 (0~1, 비교 실험 전에 정하기)", 0.5, 0.99),
     ("ml_consecutive", ("control", "ml_consecutive"), "AI 멈춤: 몇 초 연속", 1.0, 30.0),
 )
@@ -163,10 +165,13 @@ def list_runs(db_path: str, limit: int = 200) -> List[Dict[str, Any]]:
     runs = []
     for r in rows:
         s = summaries.get(r["batch_id"], {})
+        if s.get("control_mode") == "settle":
+            continue                                   # 가라앉히기 기록은 목록에서 뺌
         runs.append({
             "id": r["batch_id"],
             "material": s.get("material") or r["material"],
             "control_mode": s.get("control_mode"),
+            "purpose": s.get("purpose"),
             "label": labels.get(r["batch_id"]) or s.get("label") or "",
             "energy_note": s.get("energy_note"),
             "created_at": r["created_at_utc"],
@@ -257,7 +262,7 @@ def compare(runs: List[Dict[str, Any]], exclude: Any = ()) -> List[Dict[str, Any
     for material in ("saltwater", "caco3_top", "caco3", "caco3_bottom"):
         mine = [r for r in runs if r["material"] == material and r["has_summary"] and r["on_s"]
                 and r.get("stop_reason") != "no_material" and r.get("solute_g") != 0   # 맑은 물 실험은 비교에서 뺌
-                and r["id"] not in exclude]                                           # 기준값 실험도 뺌
+                and r["id"] not in exclude and not r.get("purpose")]                  # 기준값·맹물 실험도 뺌
         if not mine:
             continue
         base = next((r for r in mine if r["control_mode"] == "fixed"), None)
@@ -592,6 +597,97 @@ def save_reference(config_path: str, ref: Dict[str, Any]) -> None:
     _write_cfg(config_path, cfg)
 
 
+def _turb_points(db_path: str, batch_id: str) -> List[Tuple[float, float]]:
+    con = _connect(db_path)
+    if con is None:
+        return []
+    try:
+        return [(float(t or 0), float(v)) for t, v in con.execute(
+            "SELECT elapsed_s, value FROM readings WHERE batch_id = ? AND channel = 'turbidity_top' "
+            "AND status = 'OK' AND value IS NOT NULL ORDER BY elapsed_s", (batch_id,))]
+    finally:
+        con.close()
+
+
+def save_clear_from_run(db_path: str, config_path: str, batch_id: str,
+                        end_s: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """맹물 모드가 끝나면: 평균 탁도 = clear_water_v, 흔들림 × 3 = turbidity_max_range(기준값 흔들림이 없을 때 씀)."""
+    pts = [(t, v) for t, v in _turb_points(db_path, batch_id)
+           if t >= NOISE_SKIP_S and (end_s is None or t <= end_s)]
+    if len(pts) < 5:
+        return None
+    avg = sum(v for _, v in pts) / len(pts)
+    noise = turbidity_noise(pts, pts[-1][0])
+    allow = allow_from_noise(noise)
+    cfg = _load_cfg(config_path)
+    cfg.setdefault("control", {})["clear_water_v"] = round(avg, 4)
+    if allow is not None and allow <= NOISE_MAX_ALLOW_V:
+        cfg.setdefault("decision", {})["turbidity_max_range"] = allow
+    _write_cfg(config_path, cfg)
+    return {"clear_v": round(avg, 4), "noise_v": noise, "allow_v": allow}
+
+
+def settle_seconds(points: List[Tuple[float, float]], stop_s: float, clear_v: float, near_v: float = 0.05,
+                   hold_s: float = 5.0) -> Optional[float]:
+    """멈춘 뒤 탁도가 맑은 물 값 ±near_v 안에 hold_s 초 머무른 첫 시각까지 걸린 시간."""
+    since = None
+    for t, v in points:
+        if t <= stop_s:
+            continue
+        if abs(v - clear_v) <= near_v:
+            since = t if since is None else since
+            if t - since >= hold_s:
+                return round(since - stop_s, 1)
+        else:
+            since = None
+    return None
+
+
+def after_reference_run(db_path: str, config_path: str, batch_id: str, summary: Dict[str, Any]) -> Dict[str, Any]:
+    """기준 모드가 끝나면: ① 처음 잰 가라앉는 시간으로 대기 시간 자동 입력 ② 같은 양 기준 실험 3회 이상이면 기준값 자동 저장."""
+    out = {}  # type: Dict[str, Any]
+    cfg = _load_cfg(config_path)
+    control = cfg.setdefault("control", {})
+    clear = control.get("clear_water_v")
+    end = summary.get("ended_at_s")
+    if isinstance(clear, (int, float)) and isinstance(end, (int, float)):
+        near = float(control.get("settle_near_v") or 0.05)
+        sec = settle_seconds(_turb_points(db_path, batch_id), float(end), float(clear), near)
+        if sec is not None:
+            out["settle_s"] = sec
+            if not control.get("settle_minutes"):
+                control["settle_minutes"] = round(max(0.5, sec / 60.0 * 1.2), 1)   # 20 % 여유
+                out["settle_minutes"] = control["settle_minutes"]
+                _write_cfg(config_path, cfg)
+    want = _amount(summary)
+    if want is None or not want[1]:
+        return out
+    con = _connect(db_path)
+    if con is None:
+        return out
+    try:
+        ids = []
+        for bid, detail in con.execute(
+                "SELECT e.batch_id, e.detail_json FROM events e JOIN batches b ON b.batch_id = e.batch_id "
+                "WHERE e.event_type = 'run_summary' ORDER BY b.created_at_utc DESC, e.id DESC"):
+            try:
+                d = json.loads(detail or "{}")
+            except ValueError:
+                continue
+            if d.get("purpose") == "reference" and _amount(d) == want and bid not in ids:
+                ids.append(bid)
+    finally:
+        con.close()
+    if len(ids) >= 3:
+        ok, msg, ref = reference_from_runs(db_path, ids[:5])
+        if ok and ref:
+            save_reference(config_path, ref)
+            out["reference"] = msg
+    else:
+        out["reference_need"] = 3 - len(ids)
+    return out
+
+
 def delete_reference(config_path: str, water_l: Any, solute_g: Any) -> Tuple[bool, str]:
     cfg = _load_cfg(config_path)
     control = cfg.setdefault("control", {})
@@ -798,7 +894,7 @@ form.inline{display:inline}
 <p><a href="/">← 실시간 화면</a> · <a href="/results">실험 기록</a></p>
 <h1>기준값 만들기</h1>
 <p class="muted"><b>기준값 = 그 물·가루 양에서 '다 섞였을 때' 위쪽 탁도 값</b>입니다. RULE 은 탁도가 이 값에 도달해 안정되면 멈춥니다.
-만드는 법: 같은 물·가루 양으로 <b>눈으로 봐도 다 섞일 때까지</b> RUNNING 으로 돌리고 PAUSE → 30초 기다린 뒤 STOP. 이렇게 3번 이상.</p>
+만드는 법: 같은 물·가루 양으로 <b>눈으로 봐도 다 섞일 때까지</b> <b>[기준]</b> 모드로 돌리고 PAUSE → 가라앉는 걸 보다가(30초 이상) STOP. 같은 양 3번이면 <b>자동으로 저장</b>돼요. 아래에서 끌어다 놓아 직접 고칠 수도 있어요.</p>
 @@NOTE@@
 <div class="grid">
   <section class="box"><h2>실험 기록 <small class="muted">(끌어서 오른쪽에 놓거나 [추가])</small></h2><div id="runs">@@RUNS@@</div></section>
@@ -810,7 +906,7 @@ form.inline{display:inline}
 </div>
 <h2>저장된 기준값</h2>
 @@REFS@@
-<p class="muted">판정: [가루 넣음] 뒤 최소 교반 시간(수온, 30초 이상) + 도달률 100±@@REACH@@% + 최근 @@STEADY_S@@초 흔들림이 허용폭 이내 + @@HOLD@@초 유지 → 정지. AI 는 같은 값을 보고 배워서 판단합니다.
+<p class="muted">판정: START 뒤 최소 교반 시간(수온, 30초 이상) + 도달률 100±@@REACH@@% + 최근 @@STEADY_S@@초 흔들림이 허용폭 이내 + @@HOLD@@초 유지 → 정지. AI 는 같은 값을 보고 배워서 판단합니다.
 멈춘 뒤 @@CHECK@@초 동안 기준 실험보다 @@FACTOR@@배 넘게 빨리 변하면 다시 교반. 전력은 정지 조건이 아니라 모터 확인과 절약 계산에 씁니다. 숫자는 실험 기록 아래 설정에서 바꿀 수 있어요.</p>
 <script>
 (function () {
@@ -877,7 +973,7 @@ def render_reference_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], 
         items.append("<div class='item' draggable='true' data-id='{id}'><span class='meta'><b>{mode}</b> · 물 {w} L · 가루 {g} g · "
                      "{on}초 · 멈춘 순간 {v} V<br><small>{t} {label}</small></span>"
                      "<button type='button' class='ghost'>추가</button></div>".format(
-                         id=e(r["id"]), mode=e(MODE_TEXT.get(r.get("control_mode") or "", "—")),
+                         id=e(r["id"]), mode=e(PURPOSE_TEXT.get(r.get("purpose") or "") or MODE_TEXT.get(r.get("control_mode") or "", "—")),
                          w=_fmt(r.get("water_l"), 2), g=_fmt(r.get("solute_g"), 0), on=_fmt(r.get("on_s")),
                          v=_fmt(r.get("stop_turbidity_v"), 3), t=e(_local_time(r.get("created_at"))),
                          label=e(r.get("label") or "")))
@@ -969,7 +1065,7 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
             "<td>{en}</td><td>{turb}</td><td>{reason}</td><td>{status}</td><td><a href='/api/csv?id={qid}'>CSV</a></td></tr>".format(
                 created=e(_local_time(r["created_at"])),
                 mat=e(MATERIAL_TEXT.get(r["material"], r["material"] or "")),
-                mode=e(MODE_TEXT.get(r["control_mode"] or "", "—")),
+                mode=e(PURPOSE_TEXT.get(r.get("purpose") or "") or MODE_TEXT.get(r["control_mode"] or "", "—")),
                 amount="{} L · {} g".format(_fmt(r.get("water_l"), 2), _fmt(r.get("solute_g"), 0)),
                 turb=_turb_cell(r),
                 label=e(r["label"]), on=_fmt(r["on_s"]), dec=_fmt(r["decided_at_s"]),
