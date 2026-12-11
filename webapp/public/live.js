@@ -666,7 +666,9 @@ function init(root) {
     if (hiddenPage) hide();
     else if (state.mode && state.mode !== 'sim_only') show();
     else if (!state.mode) hide();
+    if (page === 'simulator') simOpen = true;          // 메뉴 [시뮬레이터]: 실제 교반 중이어도 펼쳐서 보여줌
     syncSim();
+    if (page === 'simulator') requestAnimationFrame(() => sim?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
   };
 
   window.addEventListener('hashchange', syncVisibility);

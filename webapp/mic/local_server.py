@@ -495,7 +495,7 @@ class NoMotor:
 # HTTP
 # --------------------------------------------------------------------------- #
 NAV_OLD = '<a href="#compare" data-page="compare">결과 비교</a>'
-NAV_NEW = '<a href="/results">실험 기록</a> <a href="/reference">기준값</a>'   # 잘 안 쓰던 '결과 비교' 자리를 실험 기록·기준값으로
+NAV_NEW = '<a href="/results">실험 기록</a>'   # 잘 안 쓰던 '결과 비교' 자리를 실험 기록으로 (기준값은 실험 기록 아래)
 
 
 class ResultsContext:
@@ -750,8 +750,7 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
                     ok, message = results.delete_reference(ctx.config_path, form.get("water_l"), form.get("solute_g"))
                 except (OSError, ValueError) as error:
                     ok, message = False, "지우기 실패: {}".format(error)
-                page = results.render_reference_page(results.list_runs(ctx.db_path), ctx.settings(), message, ok)
-                self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
+                self._results_page(message, ok)
             elif route == "/api/batch/delete-selected" and ctx is not None:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length <= 0 or length > 262144:

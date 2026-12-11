@@ -1123,7 +1123,10 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
     if message:
         note = "<p class='note {}' role='status'>{}</p>".format("ok" if ok else "bad", e(message))
     ref_rows = _ref_rows(settings.get("references"))
-    return PAGE.format(cards="".join(cards), table=table, fields="".join(fields), note=note, nrefs=len(ref_rows))
+    reftable = ("<table><tr><th>양</th><th>기준 탁도</th><th>멈춘 뒤 30초 변화</th><th>실험 수</th><th>저장</th><th></th></tr>"
+                "{}</table>".format("".join(ref_rows)) if ref_rows
+                else "<p class='muted'>아직 저장된 기준값이 없어요. 기준값이 없으면 RUNNING·고정·RULE·AI 를 시작할 수 없어요.</p>")
+    return PAGE.format(cards="".join(cards), table=table, fields="".join(fields), note=note, reftable=reftable)
 
 
 PAGE = """<!doctype html>
@@ -1147,7 +1150,7 @@ form.inline{{display:flex;gap:4px;margin:0}} form.inline input{{font-size:14px;p
 .warn{{background:#fff4e5;border-radius:8px;padding:6px 10px;font-size:13px}} .amt{{margin:0 0 6px;font-size:13px}}
 button.small{{font-size:13px;padding:4px 10px;white-space:nowrap}} .runs th,.runs td{{white-space:nowrap}} button.danger{{background:#b3261e}} button.danger:disabled{{opacity:.45;cursor:not-allowed}} .pick-bar{{display:flex;gap:8px;margin:6px 0}} input.pick,#pick-all{{width:18px;height:18px}} .ok{{background:#e5f6ea}} .bad{{background:#fdeaea}}
 </style></head><body><main>
-<p><a href="/">← 실시간 화면</a> · <a href="/reference">기준값</a></p>
+<p><a href="/">← 실시간 화면</a></p>
 <h1>실험 기록</h1>
 <p class="muted">에너지: 전력 센서(INA226) 값이 있으면 <b>측정값</b>, 없으면 <b>모터 정격 전력 × 켜진 시간</b> 추정입니다.</p>
 {note}
@@ -1176,8 +1179,9 @@ document.addEventListener('DOMContentLoaded', function () {{
 }});
 </script>
 {table}
-<h2>기준값</h2>
-<p class="muted">저장된 기준값 {nrefs}개 · <a href="/reference">기준값 만들기·보기 →</a></p>
+<h2>저장된 기준값</h2>
+<p class="muted">[기준] 모드를 한 번 누르면 3번 돌려서 자동으로 저장돼요. 잘못 잰 값은 여기서 지우세요.</p>
+{reftable}
 <h2>설정 바꾸기 (다음 교반부터 적용)</h2>
 <form class="settings" method="post" action="/api/settings">{fields}<div><button type="submit">저장</button></div></form>
 </main></body></html>
