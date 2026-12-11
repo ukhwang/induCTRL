@@ -127,6 +127,14 @@ function init(root) {
     el.note.dataset.kind = kind;
   };
 
+  // 가루: 마우스 스크롤(휠)로 0.1 g 씩. 직접 입력도 그대로 됨.
+  el.solute?.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    const now = Number(el.solute.value) || 0;
+    const next = Math.min(200, Math.max(0, Math.round((now + (event.deltaY < 0 ? 0.1 : -0.1)) * 10) / 10));
+    el.solute.value = String(next);
+    el.solute.dispatchEvent(new Event('input', { bubbles: true }));
+  }, { passive: false });
   el.form.addEventListener('input', syncOutputs);
   el.form.addEventListener('change', syncOutputs);
   // MIC 가 꺼져 있으면 패널을 접어 두고, 필요할 때 직접 펼쳐 볼 수 있게 합니다.
