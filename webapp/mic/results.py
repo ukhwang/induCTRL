@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 CSV_CHANNELS = ("turbidity_top", "conductivity", "temp_c", "power_w", "motor_on")
-MODE_TEXT = {"fixed": "RUNNING(작업자 판단)", "rule": "RULE(자동 정지)", "ai": "AI(자동+감속)"}
+MODE_TEXT = {"fixed": "RUNNING(작업자 판단)", "rule": "RULE(자동 정지)", "ai": "AI(지도학습)"}
 MATERIAL_TEXT = {"saltwater": "소금물", "caco3": "탄산칼슘", "caco3_top": "탄산칼슘(상부 탁도)",
                  "caco3_bottom": "탄산칼슘(하부 탁도)"}
 REASON_TEXT = {
@@ -27,6 +27,7 @@ REASON_TEXT = {
     "sensor_stale": "센서 끊김 안전 정지",
     "manual_or_exit": "정지 버튼 (작업자)",
     "no_material": "섞을 재료 없음(맑은 물)",
+    "restir_limit": "재교반 최대 도달(5회 다 씀)",
 }
 
 # 화면에서 바꿀 수 있는 값: (키, 설정 경로, 이름, 최소, 최대)
@@ -130,6 +131,9 @@ def list_runs(db_path: str, limit: int = 200) -> List[Dict[str, Any]]:
             "energy_wh": s.get("energy_wh"),
             "stop_reason": s.get("stop_reason"),
             "restirs": s.get("restirs"),
+            "stops": s.get("stops"),
+            "resumes": s.get("resumes"),
+            "ai": s.get("ai") if isinstance(s.get("ai"), dict) else None,
             "energy_j": s.get("energy_j"),
             "power_avg_w": s.get("power_avg_w"),
             "power_max_w": s.get("power_max_w"),
@@ -226,7 +230,8 @@ EVENT_TEXT = {"batch_started": "교반 시작", "candidate": "다 섞임 판정"
               "recheck_ok": "확인 끝: 다 섞임 유지", "no_material": "섞을 재료 없음(맑은 물)",
               "run_finished": "기록 끝", "fusion_hold": "퓨전 보류", "fusion_ready": "퓨전 조건 충족",
               "fusion_timeout": "퓨전 우회 정지", "turbidity_saturated": "탁도 포화(전력으로 확인)",
-              "paused": "일시정지", "resumed": "다시 시작"}
+              "paused": "일시정지", "resumed": "다시 시작",
+              "ml_stop": "AI 판단: 멈춰도 유지", "restir_limit": "재교반 최대 도달", "ml_missing": "AI 모델 없음(RULE 방식)"}
 
 
 def _kst(text: Any) -> str:
@@ -489,16 +494,28 @@ def _turb_cell(r: Dict[str, Any]) -> str:
                    "</form>").format(float(avg))
 
 
+def _stops_text(r: Dict[str, Any]) -> str:
+    """모터가 멈춘 횟수 · 다시 교반(또는 RUNNING 다시 시작) 횟수."""
+    stops = r.get("stops")
+    again = r.get("restirs")
+    if r.get("control_mode") == "fixed" and r.get("resumes") is not None:
+        again = r.get("resumes")
+    if stops is None and again is None:
+        return "—"
+    return "멈춤 {} · 다시 {}".format("—" if stops is None else int(stops), "—" if again is None else int(again))
+
+
 def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: str = "", ok: bool = True) -> str:
     e = html.escape
     cards = []
     for item in compare(runs):
-        heads, trow, erow, grow, srow = [], [], [], [], []
+        heads, trow, erow, grow, srow, crow = [], [], [], [], [], []
         for m, name in (("fixed", "RUNNING"), ("rule", "RULE"), ("ai", "AI")):
             r = item[m]
             heads.append("<th>{}</th>".format(name))
             trow.append("<td>{}</td>".format("—" if not r else _fmt(r["on_s"]) + " 초"))
             erow.append("<td>{}</td>".format("—" if not r else _fmt(r["energy_wh"], 3) + " Wh"))
+            crow.append("<td>{}</td>".format("—" if not r else _stops_text(r)))
             grow.append("<td>{}</td>".format("—" if not r or r.get("wh_per_100g") is None
                                             else _fmt(r["wh_per_100g"], 3) + " Wh"))
             vs = item["vs"].get(m)
@@ -506,9 +523,9 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
                                             ("—" if not vs else "시간 {} · 에너지 {}".format(
                                                 _pct(vs["time_saved_pct"]), _pct(vs["energy_saved_pct"])))))
         body = ("<table><tr><th></th>{}</tr><tr><td>교반 시간</td>{}</tr><tr><td>에너지</td>{}</tr>"
-                "<tr><td>가루 100g당</td>{}</tr>"
+                "<tr><td>가루 100g당</td>{}</tr><tr><td>멈춤 · 다시 교반</td>{}</tr>"
                 "<tr><td>RUNNING 대비</td>{}</tr></table>").format("".join(heads), "".join(trow), "".join(erow),
-                                                                 "".join(grow), "".join(srow))
+                                                                 "".join(grow), "".join(crow), "".join(srow))
         amount = item.get("amount") or {}
         sub = ""
         if amount.get("water_l") is not None or amount.get("solute_g") is not None:
@@ -543,7 +560,7 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
                 amount="{} L · {} g".format(_fmt(r.get("water_l"), 2), _fmt(r.get("solute_g"), 0)),
                 turb=_turb_cell(r),
                 label=e(r["label"]), on=_fmt(r["on_s"]), dec=_fmt(r["decided_at_s"]),
-                rs="—" if r.get("restirs") is None else "{}회".format(int(r["restirs"])),
+                rs=_stops_text(r),
                 en="{} Wh · {} J · 평균 {} W{}{}".format(_fmt(r["energy_wh"], 3), _fmt(r.get("energy_j"), 0),
                                                          _fmt(r.get("power_avg_w"), 2),
                                                          "" if r.get("energy_measured") else " (추정)",
@@ -557,7 +574,7 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
             "<input type='hidden' name='id' value='{}'><button class='small danger' type='submit'>지우기</button>"
             "</form></td></tr>").format(e(r["id"])))
     table = ("<table class='runs'><tr><th>시작</th><th>재료</th><th>넣은 양</th><th>모드</th><th>이름</th><th>켜진 시간(초)</th>"
-             "<th>다 섞임 판정(초)</th><th>다시 교반</th><th>모터 전력 사용 (총량 · 총합 · 평균)</th><th>상부 탁도 (평균 / 멈춘 순간)</th><th>멈춘 이유</th><th>상태</th><th>CSV</th><th></th></tr>{}</table>"
+             "<th>다 섞임 판정(초)</th><th>멈춤 · 다시</th><th>모터 전력 사용 (총량 · 총합 · 평균)</th><th>상부 탁도 (평균 / 멈춘 순간)</th><th>멈춘 이유</th><th>상태</th><th>CSV</th><th></th></tr>{}</table>"
              ).format("".join(rows) if rows else "<tr><td colspan='14' class='muted'>아직 기록이 없습니다.</td></tr>")
 
     fields = []

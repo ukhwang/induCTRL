@@ -532,3 +532,11 @@ tr:last-child td { border: 0; }
 .explain-body ul { padding-left: 18px; display: grid; gap: 6px; }
 .explain-body span, .explain-body small { color: var(--muted); font-size: 12.5px; }
 .explain-formula { padding: 8px 10px; border-radius: 8px; background: #eaf0e8; color: var(--green); font: 650 12.5px ui-monospace, monospace; overflow-wrap: anywhere; }
+
+/* AI 지도학습 패널 */
+.ai-panel { display: grid; gap: 6px; }
+.ai-panel[hidden] { display: none; }
+.ai-count { margin: 0; font-size: 14px; }
+.ai-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ai-actions .rule-toggle:disabled { opacity: .5; cursor: not-allowed; }
+.kpi-parts li[hidden] { display: none; }

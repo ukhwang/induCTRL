@@ -28,6 +28,7 @@ const DONE_TEXT = {
 const REASON = {
   mix_complete: '다 섞여서 자동 정지', fixed_time: '정해진 시간 끝', max_run_time: '최대 시간 안전 정지',
   sensor_stale: '센서 끊김 안전 정지', manual_or_exit: '정지 버튼 (작업자)', no_material: '섞을 재료 없음(맑은 물)',
+  restir_limit: '재교반 최대 도달(5회 다 씀)',
 };
 const COLOR = { mi: '#2c5544', turb: '#36745e', power: '#7a5a1f', temp: '#b84b23', cond: '#2f5f8a' };
 const TURB_SMOOTH_S = 3;
@@ -254,6 +255,8 @@ function init() {
       turb: turbSmooth.length ? turbSmooth[turbSmooth.length - 1][1] : latest('turbidity_top', []),
       temp: latest('temp_c', series.temp),
       cond: latest('conductivity', series.cond),
+      mlProb: sm?.control_mode === 'ai' || run.payload?.control_mode === 'ai' || Number.isFinite(run.latest?.ml_prob?.value)
+        ? (Number.isFinite(run.latest?.ml_prob?.value) ? run.latest.ml_prob.value : null) : null,
       sparks: { power: series.power, turb: turbSmooth, temp: series.temp, cond: series.cond },
     });
 
@@ -374,6 +377,11 @@ function init() {
       const v = Number.isFinite(r.wh_per_100g) ? r.wh_per_100g : energyPer100g(r.energy_wh, r.solute_g);
       return v === null ? '—' : `${v.toFixed(3)}`;
     };
+    const stopsText = (r) => {
+      const again = r.control_mode === 'fixed' ? r.resumes : r.restirs;
+      if (r.stops == null && again == null) return '—';
+      return `${r.stops ?? '—'}회 · ${again ?? '—'}회`;
+    };
     const vs = (m) => {
       if (m === 'fixed') return item.fixed ? '기준' : '—';
       const v = item.vs?.[m];
@@ -393,6 +401,7 @@ function init() {
         <tr><th>교반 시간</th>${modes.map((m) => cell(m, (r) => clock(r.on_s))).join('')}</tr>
         <tr><th>사용 전력량 (Wh)</th>${modes.map((m) => cell(m, (r) => fmt(r.energy_wh, 3))).join('')}</tr>
         <tr class="cmp-em"><th>가루 100g당 (Wh)</th>${modes.map((m) => cell(m, per100)).join('')}</tr>
+        <tr><th>멈춤 · 다시 교반</th>${modes.map((m) => cell(m, stopsText)).join('')}</tr>
         <tr><th>RUNNING 대비</th>${modes.map((m) => `<td>${vs(m)}</td>`).join('')}</tr>
       </tbody></table>`;
   }
@@ -414,6 +423,7 @@ function buildKpis() {
         <li>탁도 안정 <b data-k="p-turb">—</b></li>
         <li>전력 안정 <b data-k="p-power">—</b></li>
         <li>최소 교반 <b data-k="p-time">—</b></li>
+        <li data-k="ai-li" hidden>AI 유지 확률 <b data-k="p-ai">—</b></li>
       </ul>
     </article>
     <article class="kpi" style="--c:${COLOR.power}">
@@ -448,6 +458,7 @@ function buildKpis() {
   });
   return {
     mi: q('mi'), meter: q('meter'), state: q('state'), pTurb: q('p-turb'), pPower: q('p-power'), pTime: q('p-time'),
+    aiLi: q('ai-li'), pAi: q('p-ai'),
     power: q('power'), powerLabel: q('power-label'), wh: q('wh'), turb: q('turb'), turbSub: q('turb-sub'),
     temp: q('temp'), tempSub: q('temp-sub'), cond: q('cond'), condBadge: q('cond-badge'),
     condCard: kpiRoot.querySelector('.kpi-cond'),
@@ -479,6 +490,9 @@ function paintKpis(k, v) {
   k.pTurb.textContent = v?.mi?.turb?.saturated ? '포화' : pct(v?.mi?.turb?.score);
   k.pPower.textContent = pct(v?.mi?.power?.score);
   k.pTime.textContent = pct(v?.mi?.time?.score);
+  const ai = Number.isFinite(v?.mlProb) ? v.mlProb : null;
+  k.aiLi.hidden = ai === null;
+  k.pAi.textContent = pct(ai);
 
   k.powerLabel.textContent = v && !v.running && v.powerIsAvg ? '평균 전력' : '실시간 전력';
   showNumber(k.power, v?.power, 2);

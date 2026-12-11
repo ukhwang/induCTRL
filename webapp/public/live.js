@@ -144,7 +144,7 @@ function init(root) {
   const MODE_HELP = {
     fixed: 'RUNNING: 다 섞였다고 보이면 PAUSE. 덜 섞였으면 START 로 다시(최대 5번). STOP 을 누르면 마지막 PAUSE 가 실험 끝.',
     rule: 'RULE: 탁도·전력·온도를 함께 보고 다 섞이면 자동 정지',
-    ai: 'AI: 빠르게 시작 → 감속 → 다 섞이면 자동 정지',
+    ai: 'AI: 1초마다 "지금 멈추면 유지될 확률" 계산 → 넘으면 멈추고 확인, 변하면 다시 교반(최대 5번)',
   };
   /** 버튼 글자: RUNNING = START · PAUSE · STOP, RULE/AI = 교반 시작 · 비상 정지. 실험 중이면 그 실험의 모드 기준. */
   function paintButtons() {
@@ -185,7 +185,65 @@ function init(root) {
     }
     rulePanel.hidden = !(isRule && (ruleOpen || !ruleToggle));
     if (!rulePanel.hidden) loadRule();
+    paintAi();
   }
+
+  /* ── AI 지도학습 패널: 샘플 수 · 모델 정확도 · [학습하기] ───────────── */
+  const ai = {
+    panel: root.querySelector('#ai-panel'), samples: root.querySelector('#ai-samples'),
+    need: root.querySelector('#ai-need'), model: root.querySelector('#ai-model'),
+    train: root.querySelector('#ai-train'), msg: root.querySelector('#ai-msg'),
+  };
+  let aiTimer = null;
+  function paintAi() {
+    if (!ai.panel) return;
+    const show = readForm().control_mode === 'ai';
+    ai.panel.hidden = !show;
+    if (show) loadAi();
+  }
+  function aiModelText(m) {
+    if (!m) return '학습된 모델 없음 → 학습 전에는 RULE 방식으로 멈춰요.';
+    const acc = m.cv_accuracy == null ? '—' : `${m.cv_accuracy}%`;
+    const base = m.baseline_accuracy == null ? '' : ` (찍기 ${m.baseline_accuracy}%)`;
+    return `모델: 샘플 ${m.samples}개 · 실험 ${m.runs}회 · 검증 정확도 ${acc}${base} · ${m.trained_at ?? ''}`;
+  }
+  async function loadAi() {
+    if (!ai.panel) return;
+    try {
+      const response = await fetch('/api/ml', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+      if (!response.ok) throw new Error(String(response.status));
+      const data = await response.json();
+      ai.samples.textContent = `멈춤 샘플 ${data.samples}/${data.min_samples}개`;
+      ai.need.textContent = data.enough ? `(실험 ${data.runs}회 · 유지 ${data.holds} / 덜 섞임 ${data.samples - data.holds})`
+        : '데이터 부족 — RUNNING 에서 PAUSE 를 여러 번(일찍도, 늦게도) 해 주세요';
+      ai.model.textContent = aiModelText(data.model);
+      ai.train.disabled = Boolean(data.training) || !data.enough;
+      ai.train.textContent = data.training ? '학습 중…' : '학습하기';
+      if (data.last?.message && !data.training) ai.msg.textContent = data.last.message;
+      clearTimeout(aiTimer);
+      if (data.training) aiTimer = setTimeout(loadAi, 1500);
+    } catch {
+      ai.samples.textContent = '—';
+      ai.need.textContent = 'MIC 에서만 학습할 수 있어요';
+      ai.train.disabled = true;
+    }
+  }
+  ai.train?.addEventListener('click', async () => {
+    ai.train.disabled = true;
+    ai.msg.textContent = '학습 시작…';
+    const pin = document.getElementById('live-pin')?.value ?? '';
+    try {
+      const response = await fetch('/api/ml/train', {
+        method: 'POST', headers: { 'content-type': 'application/json', ...(pin ? { 'x-exhibition-pin': pin } : {}) },
+        body: '{}', signal: AbortSignal.timeout(8000),
+      });
+      const data = await response.json().catch(() => ({}));
+      ai.msg.textContent = data.message ?? '';
+    } catch {
+      ai.msg.textContent = '학습 요청 실패';
+    }
+    setTimeout(loadAi, 800);
+  });
   ruleToggle?.addEventListener('click', () => {
     ruleOpen = !ruleOpen;
     paintRule();

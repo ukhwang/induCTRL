@@ -100,6 +100,15 @@
             <p class="sim-note">교반 시작 때 저장돼서 다음에도 남아요. 다 섞임 = 탁도가 목표 범위 안 + 10초 동안 편차(최대−최소)가 허용폭보다 작음 + 유지 시간만큼 계속. 맑은 물 기준값 근처면 '섞을 재료 없음'으로 멈춤.</p>
           </fieldset>
 
+          <fieldset id="ai-panel" class="rule-panel ai-panel" hidden>
+            <legend>AI 지도학습 (멈춰도 되는지 배우기)</legend>
+            <p class="ai-count"><b id="ai-samples">—</b> <span id="ai-need" class="sim-note"></span></p>
+            <p id="ai-model" class="sim-note">학습된 모델 없음 → 학습 전에는 RULE 방식으로 멈춰요.</p>
+            <div class="ai-actions"><button id="ai-train" class="rule-toggle" type="button">학습하기</button>
+              <span id="ai-msg" class="sim-note" role="status"></span></div>
+            <p class="sim-note">멈출 때마다 샘플 1개: 멈춘 뒤 5초 동안 탁도가 급하게 안 떨어지면 '유지', 떨어지면 '덜 섞임'(바닥 침전은 정상). 이 결과로 '지금 멈추면 유지될 확률'을 배워요.</p>
+          </fieldset>
+
           <label class="sim-field">
             <span class="label">교반 세기 <output id="live-rpm-out">60 %</output></span>
             <input id="live-rpm" type="range" min="10" max="100" step="5" value="60">

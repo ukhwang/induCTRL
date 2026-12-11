@@ -1,0 +1,305 @@
+"""AI 지도학습: 멈춤마다 샘플 · '멈춘 뒤 유지' 정답 · 학습(데이터 부족/한쪽뿐) · AI 정지 · 다시 교반 5번 · 재교반 최대 도달."""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+STIRCTL = HERE.parent.parent / "inductrl_stirctl"
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(STIRCTL))
+
+import mlstop  # noqa: E402
+from agent import Agent  # noqa: E402
+from autoctl import AutoControl, control_settings  # noqa: E402
+from inductrl import db as stir_db  # noqa: E402
+from tests.test_agent import FakeQueue, FakeRunner  # noqa: E402
+from tests.test_autoctl import Clock, FakeDb, Pwm  # noqa: E402
+
+
+# --------------------------------------------------------------------------- #
+# 학습 데이터: 가짜 SQLite 기록
+# --------------------------------------------------------------------------- #
+def add_run(con, bid, stops, solute=100.0, mode="fixed"):
+    """stops = [(멈춘 시각, 다시 켠 시각 또는 None, 멈춘 뒤 탁도 변화 V)]. 켜져 있는 동안 2.0 V 근처."""
+    con.execute("INSERT INTO batches (batch_id, material, mode, start_trigger, created_at_utc, finished_at_utc, "
+                "config_json, config_hash, final_status) VALUES (?,?,?,?,?,?,?,?,?)",
+                (bid, "caco3_top", "observe", "launch", "t-" + bid, "t", "{}", "h", "AUTO_STOP_CONFIRMED"))
+    end = max((b or a + 15) for a, b, _ in stops)
+    t = 0.0
+    while t <= end:
+        drop = 0.0
+        for a, b, d in stops:
+            if a < t <= (b if b is not None else end):
+                drop = d * min(1.0, (t - a) / 3.0)          # 멈추면 3초 동안 d 만큼 떨어짐
+        wobble = 0.002 * ((int(t) % 3) - 1)
+        con.execute("INSERT INTO readings (batch_id, seq, channel, collected_at_utc, monotonic_s, elapsed_s, raw_json, "
+                    "value, unit, status) VALUES (?,?,?,?,?,?,?,?,?,'OK')",
+                    (bid, int(t), "turbidity_top", "t", t, t, "null", 2.0 - drop + wobble, "V"))
+        t += 1.0
+    for a, b, _ in stops:
+        con.execute("INSERT INTO events (batch_id, event_type, at_utc, elapsed_s, detail_json) VALUES (?,?,?,?,?)",
+                    (bid, "paused", "t", a, "{}"))
+        if b is not None:
+            con.execute("INSERT INTO events (batch_id, event_type, at_utc, elapsed_s, detail_json) VALUES (?,?,?,?,?)",
+                        (bid, "resumed", "t", b, "{}"))
+    summary = {"control_mode": mode, "material": "caco3_top", "water_l": 1.0, "solute_g": solute,
+               "stop_reason": "manual_or_exit", "on_s": 60}
+    con.execute("INSERT INTO events (batch_id, event_type, at_utc, elapsed_s, detail_json) VALUES (?,?,?,?,?)",
+                (bid, "run_summary", "t", end, json.dumps(summary)))
+
+
+def make_db(runs):
+    path = os.path.join(tempfile.mkdtemp(), "d.sqlite3")
+    con = stir_db.connect(path)
+    for bid, stops in runs:
+        add_run(con, bid, stops)
+    con.commit()
+    con.close()
+    return path
+
+
+class SampleTests(unittest.TestCase):
+    def test_each_stop_is_one_sample_with_after_stop_label(self):
+        path = make_db([("b1", [(15, 30, 0.8), (50, 60, 0.1), (80, None, 0.05)])])
+        samples = mlstop.collect(path)
+        self.assertEqual(len(samples), 3)
+        self.assertEqual([s["label"] for s in samples], [0, 1, 1])     # 0.8 V 떨어짐 = 덜 섞임
+        self.assertEqual([s["features"][-1] for s in samples], [0, 1, 2])   # 몇 번째 멈춤
+        on = [s["features"][0] for s in samples]
+        self.assertEqual(on, [15, 35, 55])                              # 멈춰 있던 시간은 뺌
+
+    def test_clear_water_and_short_stops_are_skipped(self):
+        path = make_db([("b1", [(15, 16, 0.8)])])                     # 멈춘 뒤 1초뿐 → 못 씀
+        self.assertEqual(mlstop.collect(path), [])
+        path = os.path.join(tempfile.mkdtemp(), "d.sqlite3")
+        con = stir_db.connect(path)
+        add_run(con, "w", [(15, None, 0.0)], solute=0)                # 맑은 물
+        con.commit()
+        con.close()
+        self.assertEqual(mlstop.collect(path), [])
+
+    def test_auto_stop_and_restir_events_are_stops_too(self):
+        path = os.path.join(tempfile.mkdtemp(), "d.sqlite3")
+        con = stir_db.connect(path)
+        add_run(con, "r", [(20, 40, 0.6), (60, None, 0.0)], mode="ai")
+        con.execute("DELETE FROM events WHERE event_type IN ('paused','resumed')")
+        for kind, at, detail in (("stop_requested", 20, {"reason": "mix_complete"}), ("restir_started", 40, {}),
+                                 ("stop_requested", 60, {"reason": "restir_done"})):
+            con.execute("INSERT INTO events (batch_id, event_type, at_utc, elapsed_s, detail_json) VALUES "
+                        "('r',?,?,?,?)", (kind, "t", at, json.dumps(detail)))
+        con.commit()
+        con.close()
+        self.assertEqual([s["label"] for s in mlstop.collect(path)], [0, 1])
+
+
+class TrainTests(unittest.TestCase):
+    def runs(self, n):
+        # 일찍 멈춤(15초) → 많이 가라앉음, 늦게 멈춤(60초) → 유지
+        return [("b{:02d}".format(i), [(15, 30, 0.7 + 0.01 * i), (75, None, 0.05)]) for i in range(n)]
+
+    def test_not_enough(self):
+        path = make_db(self.runs(3))
+        out = mlstop.train(path, os.path.join(tempfile.mkdtemp(), "m.json"))
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["reason"], "not_enough")
+        self.assertIn("데이터 부족", out["message"])
+        st = mlstop.status(path, None)
+        self.assertEqual((st["samples"], st["runs"], st["enough"]), (6, 3, False))
+
+    def test_one_class(self):
+        path = make_db([("b{:02d}".format(i), [(15, 30, 0.8), (60, None, 0.9)]) for i in range(12)])
+        out = mlstop.train(path, os.path.join(tempfile.mkdtemp(), "m.json"))
+        self.assertEqual(out["reason"], "one_class")
+
+    def test_train_saves_model_that_separates(self):
+        path = make_db(self.runs(12))
+        model_path = os.path.join(tempfile.mkdtemp(), "m.json")
+        out = mlstop.train(path, model_path, epochs=200)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual((out["samples"], out["runs"], out["holds"]), (24, 12, 12))
+        self.assertGreaterEqual(out["cv_accuracy"], 90.0)
+        self.assertEqual(out["baseline_accuracy"], 50.0)
+        model = mlstop.load(model_path)
+        self.assertIsNotNone(model)
+        samples = mlstop.collect(path)
+        early = [s for s in samples if s["label"] == 0][0]["features"]
+        late = [s for s in samples if s["label"] == 1][0]["features"]
+        self.assertLess(mlstop.predict(model, early), 0.5)
+        self.assertGreater(mlstop.predict(model, late), 0.5)
+        self.assertEqual(set(mlstop.public_info(model)["weights"]), set(mlstop.FEATURES))
+
+    def test_load_rejects_old_model(self):
+        p = os.path.join(tempfile.mkdtemp(), "m.json")
+        with open(p, "w") as fh:
+            json.dump({"version": 1, "features": ["on_s"], "weights": [1]}, fh)
+        self.assertIsNone(mlstop.load(p))
+
+
+# --------------------------------------------------------------------------- #
+# AI 모드 동작
+# --------------------------------------------------------------------------- #
+class MlDb(FakeDb):
+    """탁도 흔들림(rng)과 멈춘 뒤 변화(drift)를 테스트가 정함."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self.clock = clock
+        self.rng = 0.2
+        self.drift = 0.0
+        self.off = False          # True = 멈춘 뒤 확인 중(값이 drift 만큼 변함)
+        self.readings = []
+
+    def window_values(self, batch_id, channel, seconds, now=None):
+        return [(self.clock.t - 9 + i, 2.0 + (self.rng if i % 2 else 0.0)) for i in range(10)]
+
+    def latest_value(self, batch_id, channel, n=3):
+        return 2.0 - self.drift if self.off else 2.0
+
+    def add_reading(self, batch_id, seq, elapsed_s, channel, value, unit, raw=None):
+        self.readings.append((channel, value))
+
+
+def model_file(threshold=0.6):
+    w = [0.0] * len(mlstop.FEATURES)
+    w[mlstop.FEATURES.index("turb_range")] = -60.0             # 흔들림이 작을수록 '유지'
+    data = {"version": mlstop.MODEL_VERSION, "features": list(mlstop.FEATURES), "mean": [0.0] * len(w),
+            "std": [1.0] * len(w), "weights": w, "bias": 3.0, "threshold": threshold, "consecutive": 2,
+            "samples": 40, "runs": 12, "cv_accuracy": 88.0}
+    p = os.path.join(tempfile.mkdtemp(), "m.json")
+    with open(p, "w") as fh:
+        json.dump(data, fh)
+    return p
+
+
+def build_ai(model_path, **control):
+    clock = Clock()
+    db = MlDb(clock)
+    pwm = Pwm()
+    cfg = {"max_run_seconds": 600, "after_stop_record_s": 0, "stale_decision_s": 1000}
+    cfg.update(control)
+    ctl = AutoControl(pwm=pwm, db=db, settings=control_settings({"control": cfg}), clock=clock,
+                      log=lambda _m: None, model_path=model_path)
+    queue = FakeQueue([{"id": 1, "action": "START", "payload": {
+        "material": "caco3_top", "control_mode": "ai", "target_rpm_pct": 60, "water_l": 1.0, "solute_g": 100}}])
+    agent = Agent(queue=queue, runner=FakeRunner(), pwm=pwm, mode="observe", db_path=None, clock=clock,
+                  sleep=lambda _s: None, log=lambda _m: None, control=ctl)
+    agent.start()
+    pwm.stops = 0
+    agent.tick()
+    return agent, clock, db, pwm, ctl
+
+
+def step(agent, clock, db, seconds, hook=None):
+    end = clock.t + seconds
+    while clock.t < end:
+        clock.t += 1.0
+        db.seq += 1
+        if hook:
+            hook()
+        agent.tick()
+
+
+def events(db, kind):
+    return [d for k, d in db.events if k == kind]
+
+
+class AiModeTests(unittest.TestCase):
+    def test_ai_stops_by_model_but_not_before_min_stir(self):
+        agent, clock, db, pwm, ctl = build_ai(model_file())
+        db.rng = 0.01                                              # 처음부터 '유지' 확률 높음
+        step(agent, clock, db, 20)
+        self.assertEqual(pwm.stops, 0)                             # 최소 교반 30초 전엔 안 멈춤
+        self.assertTrue(any(ch == "ml_prob" for ch, _ in db.readings))
+        step(agent, clock, db, 12)
+        self.assertEqual(pwm.stops, 1)
+        stop = events(db, "ml_stop")[0]
+        self.assertGreaterEqual(stop["on_s"], 30.0)
+        self.assertEqual(stop["min_stir_s"], 30.0)
+
+    def test_ai_keeps_stirring_while_probability_low(self):
+        agent, clock, db, pwm, ctl = build_ai(model_file())
+        step(agent, clock, db, 60)
+        self.assertEqual(pwm.stops, 0)
+        self.assertLess(ctl.ml_prob, 0.6)
+
+    def test_ai_restirs_up_to_five_then_restir_limit(self):
+        agent, clock, db, pwm, ctl = build_ai(model_file())
+        db.rng = 0.01
+        db.drift = 0.5                                             # 멈추면 늘 0.5 V 떨어짐
+
+        def hook():
+            db.off = ctl.stop_sent and ctl.phase == "verify"       # 멈추는 순간 값 = 2.0, 확인 중엔 1.5
+
+        step(agent, clock, db, 400, hook)
+        self.assertEqual(len(events(db, "restir_started")), 5)
+        limit = events(db, "restir_limit")
+        self.assertEqual(len(limit), 1)
+        s = events(db, "run_summary")[-1]
+        self.assertEqual(s["stop_reason"], "restir_limit")
+        self.assertEqual(s["restirs"], 5)
+        self.assertEqual(s["stops"], 6)
+        self.assertEqual(s["ai"]["restir_stops_by_ml"], 5)          # 다시 교반도 모델이 끝냄(10초 뒤)
+        restir_stops = [d for d in events(db, "stop_requested") if d.get("reason") == "restir_done"]
+        self.assertTrue(all(d["restir_s"] >= 10 for d in restir_stops))
+
+    def test_ai_completes_when_value_holds(self):
+        agent, clock, db, pwm, ctl = build_ai(model_file())
+        db.rng = 0.01
+
+        step(agent, clock, db, 60)
+        s = events(db, "run_summary")[-1]
+        self.assertEqual(s["stop_reason"], "mix_complete")
+        self.assertEqual(s["restirs"], 0)
+        self.assertTrue(s["ai"]["stopped_by_ml"])
+        self.assertEqual(len(events(db, "recheck_ok")), 1)
+
+    def test_ai_without_model_logs_missing(self):
+        agent, clock, db, pwm, ctl = build_ai(os.path.join(tempfile.mkdtemp(), "none.json"))
+        self.assertEqual(len(events(db, "ml_missing")), 1)
+        self.assertIsNone(ctl.model)
+
+
+class ServerTrainTests(unittest.TestCase):
+    def test_status_and_background_train(self):
+        import time
+        from local_server import ResultsContext
+        path = make_db(TrainTests().runs(12))
+        cfg = os.path.join(os.path.dirname(path), "cfg.json")
+        with open(cfg, "w", encoding="utf-8") as fh:
+            json.dump({"control": {"ai_recheck_seconds": 5}}, fh)
+        ctx = ResultsContext(path, cfg, str(STIRCTL))
+        st = ctx.ml_status()
+        self.assertEqual((st["samples"], st["enough"], st["model"]), (24, True, None))
+        self.assertTrue(ctx.ml_train())
+        for _ in range(200):
+            if not ctx.ml_training:
+                break
+            time.sleep(0.05)
+        self.assertTrue(ctx.ml_last["ok"], ctx.ml_last)
+        self.assertTrue(os.path.exists(ctx.model_path))
+        self.assertEqual(ctx.ml_status()["model"]["samples"], 24)
+
+
+class RunningNoTimeLimitTests(unittest.TestCase):
+    def test_running_has_no_max_time(self):
+        clock = Clock()
+        db = FakeDb()
+        pwm = Pwm()
+        ctl = AutoControl(pwm=pwm, db=db, settings=control_settings({"control": {
+            "max_run_seconds": 60, "stale_decision_s": 1000}}), clock=clock, log=lambda _m: None)
+        queue = FakeQueue([{"id": 1, "action": "START", "payload": {
+            "material": "caco3_top", "control_mode": "fixed", "target_rpm_pct": 60}}])
+        agent = Agent(queue=queue, runner=FakeRunner(), pwm=pwm, mode="observe", db_path=None, clock=clock,
+                      sleep=lambda _s: None, log=lambda _m: None, control=ctl)
+        agent.start()
+        pwm.stops = 0
+        agent.tick()
+        step(agent, clock, db, 200)
+        self.assertEqual(pwm.stops, 0)                             # 작업자가 STOP 할 때까지 계속
+
+
+if __name__ == "__main__":
+    unittest.main()

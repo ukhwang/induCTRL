@@ -32,6 +32,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from agent import Agent, PwmDriver, StirRunner, UploaderChild  # noqa: E402
+import mlstop  # noqa: E402
 import results  # noqa: E402
 
 LOGGER = logging.getLogger("stir-local")
@@ -247,7 +248,7 @@ class LocalQueue:
 DISPLAY_CHANNELS = ("rpm", "conductivity", "turbidity_top", "turbidity_bottom", "temp_c", "power_w")
 STAT_CHANNELS = ("rpm", "conductivity", "turbidity_top", "turbidity_bottom", "temp_c", "power_w")
 READING_CHANNELS = ("rpm", "conductivity", "turbidity_top", "turbidity_bottom", "rotation_counter",
-                    "temp_c", "power_w", "motor_on")
+                    "temp_c", "power_w", "motor_on", "ml_prob")
 HIDDEN_STATUSES = ("UNMAPPED", "RPM_UNCONFIGURED")   # 쓰지 않는 채널(상부 탁도·RPM)은 화면에서 뺌
 LABELS = {
     "run_started": "수집 시작", "batch_started": "교반 시작", "warning": "경고", "overrun": "수집 주기 초과",
@@ -259,6 +260,7 @@ LABELS = {
     "no_material": "섞을 재료 없음(맑은 물)", "recheck_started": "멈추고 확인 중", "restir_started": "덜 섞임 → 다시 교반", "recheck_ok": "확인 끝: 다 섞임 유지",
     "fusion_hold": "퓨전 보류", "fusion_ready": "퓨전 조건 충족", "fusion_timeout": "퓨전 우회 정지",
     "turbidity_saturated": "탁도 포화(전력으로 확인)", "paused": "일시정지", "resumed": "다시 시작",
+    "ml_stop": "AI 판단: 멈춰도 유지", "restir_limit": "재교반 최대 도달", "ml_missing": "AI 모델 없음(RULE 방식)",
 }
 BATCH_COLUMNS = "batch_id, material, mode, scenario, created_at_utc, finished_at_utc, final_status"
 
@@ -287,7 +289,8 @@ def _event_detail(event_type: str, detail_json: Optional[str]) -> str:
     if event_type in ("stop_requested", "stop_unconfirmed"):
         reason = {"mix_complete": "다 섞임 판정", "max_run_time": "최대 운전 시간", "sensor_stale": "센서 기록 끊김",
                   "pwm_stop_failed": "모터 정지 응답 없음", "no_material": "섞을 재료 없음(맑은 물)",
-                  "fixed_time": "정해진 시간 끝", "restir_done": "다시 교반 끝"}.get(detail.get("reason"), "")
+                  "fixed_time": "정해진 시간 끝", "restir_done": "다시 교반 끝",
+                  "restir_limit": "재교반 최대 도달"}.get(detail.get("reason"), "")
         return reason
     return ""
 
@@ -441,11 +444,54 @@ NAV_NEW = '<a href="/results">실험 기록</a>'   # 잘 안 쓰던 '결과 비�
 class ResultsContext:
     """/results 화면이 쓰는 경로들."""
 
-    def __init__(self, db_path: str, config_path: str, stirctl_dir: str, demo: bool = False) -> None:
+    def __init__(self, db_path: str, config_path: str, stirctl_dir: str, demo: bool = False,
+                 model_path: Optional[str] = None) -> None:
         self.db_path = db_path
         self.config_path = config_path
         self.validator = results.stirctl_validator(stirctl_dir)
         self.demo = demo
+        self.model_path = model_path or str(Path(db_path).parent / "ml_model.json")
+        self._ml_lock = threading.Lock()
+        self.ml_training = False
+        self.ml_last = None  # type: Optional[Dict[str, Any]]
+
+    def _recheck(self) -> Dict[str, float]:
+        s = self.settings()
+        try:
+            with open(self.config_path, encoding="utf-8") as fh:
+                ai_s = (json.load(fh).get("control") or {}).get("ai_recheck_seconds")
+        except (OSError, ValueError, AttributeError):
+            ai_s = None
+        return {"recheck_s": float(ai_s or mlstop.RECHECK_S),
+                "delta": float(s.get("recheck_delta") or mlstop.RECHECK_DELTA)}
+
+    def ml_status(self) -> Dict[str, Any]:
+        try:
+            out = mlstop.status(self.db_path, self.model_path, **self._recheck())
+        except Exception as error:  # 기록이 깨져도 화면은 뜨게
+            out = {"samples": 0, "runs": 0, "holds": 0, "min_samples": mlstop.MIN_SAMPLES, "enough": False,
+                   "model": None, "error": str(error)}
+        out.update(training=self.ml_training, last=self.ml_last)
+        return out
+
+    def ml_train(self) -> bool:
+        """학습을 뒤에서 시작. 이미 학습 중이면 False."""
+        with self._ml_lock:
+            if self.ml_training:
+                return False
+            self.ml_training = True
+
+        def work() -> None:
+            try:
+                result = mlstop.train(self.db_path, self.model_path, **self._recheck())
+            except Exception as error:
+                result = {"ok": False, "reason": "error", "message": "학습 실패: {}".format(error)}
+            LOGGER.info("AI 학습: %s", result.get("message"))
+            self.ml_last = result
+            self.ml_training = False
+
+        threading.Thread(target=work, name="ml-train", daemon=True).start()
+        return True
 
     def settings(self) -> Dict[str, Any]:
         try:
@@ -533,6 +579,8 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
                 safe = "".join(ch for ch in bid if ch.isalnum() or ch in "-_")[:80] or "batch"
                 self._send(200, text.encode("utf-8"), "text/csv; charset=utf-8",
                            {"Content-Disposition": 'attachment; filename="{}.csv"'.format(safe)})
+            elif route == "/api/ml" and ctx is not None:
+                self._json(200, ctx.ml_status())
             elif route == "/api/sim/status":
                 self._json(200, {"enabled": False, "running": False, "batch": None})
             elif route in STATIC:
@@ -601,6 +649,13 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
                     ok, message = results.delete_batch(ctx.db_path, bid)
                 LOGGER.info("기록 %s: %s %s", "이름" if route.endswith("rename") else "삭제", bid, message)
                 self._results_page(message, ok)
+            elif route == "/api/ml/train" and ctx is not None:
+                if queue.pin and self.headers.get("x-exhibition-pin") != queue.pin:
+                    self._json(403, {"ok": False, "message": "PIN 이 필요합니다."})
+                    return
+                started = ctx.ml_train()
+                self._json(202 if started else 409, {"ok": started, "message": "학습을 시작했습니다." if started
+                                                     else "이미 학습 중입니다."})
             elif route in ("/api/sim/start", "/api/sim/stop"):
                 # 비교 시뮬레이터는 브라우저 엔진(engine.js)으로 돌립니다.
                 self._json(503, {"ok": False, "error": "sim_disabled"})
@@ -750,8 +805,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                             offset_a=float(power_block.get("current_offset_a") or 0.0)).start()
         if supply:
             LOGGER.info("전력 = 전원 %sV × 측정 전류(대기 %sA 뺌)", supply, power_block.get("current_offset_a"))
+    model_path = str(Path(db).parent / ("demo_ml_model.json" if args.demo else "ml_model.json"))
     control = AutoControl(pwm=pwm, db=BatchDb(db), settings=control_settings(cfg), temp=temp, power=power,
-                          log=LOGGER.info,
+                          log=LOGGER.info, model_path=model_path,
                           settings_loader=load_settings)
     agent = Agent(queue=queue, runner=runner, pwm=pwm, source=args.source, mode="observe", db_path=db,
                   control=control)
@@ -761,7 +817,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         uploader = UploaderChild(python=sys.executable, script=HERE / "upload.py", db=db,
                                  state=Path(args.upload_state))
 
-    server = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(queue, store, ResultsContext(db, config, str(stirctl_dir), demo=args.demo)))
+    server = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(queue, store, ResultsContext(db, config, str(stirctl_dir), demo=args.demo,
+                                                                                       model_path=model_path)))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, name="web", daemon=True).start()
     LOGGER.info("웹 화면: http://localhost:%d   (실험 결과: http://localhost:%d/results)", args.port, args.port)

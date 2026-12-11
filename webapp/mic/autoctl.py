@@ -25,7 +25,7 @@ from collections import deque
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 DEFAULT_CONTROL = {
     "fixed_seconds": 120.0,     # fixed: 이 시간 동안 돌리고 정지(비교 기준)
@@ -33,7 +33,7 @@ DEFAULT_CONTROL = {
     "high_pct": 90,             # ai: 처음 빠르게
     "cruise_pct": 50,           # ai: Njs 근처로 감속
     "boost_seconds": 20.0,      # ai: 빠르게 도는 최대 시간
-    "max_run_seconds": 600.0,   # 어떤 모드든 이 시간이 지나면 정지
+    "max_run_seconds": 600.0,   # RULE/AI 는 이 시간이 지나면 정지(RUNNING 은 작업자가 멈춤 — fixed_max_run=true 면 RUNNING 도)
     "stale_decision_s": 15.0,   # 판정 기록이 이만큼 멈추면 정지(ADAM 통신 끊김 등)
     "after_stop_record_s": 5.0, # 정지 후 센서 기록을 조금 더 남기는 시간
     "stop_on_unverified": True, # 임계값 미검증 판정이어도 정지(전시용)
@@ -50,6 +50,13 @@ DEFAULT_CONTROL = {
     "clear_water_margin": 0.2,
     "fixed_auto_stop": False,   # MANUAL(작업자 판단) 모드는 시간으로 안 멈춤. True 면 예전 FIXED(fixed_seconds)
     "max_resumes": 5,           # RUNNING: PAUSE 뒤 다시 START 할 수 있는 최대 횟수(한 실험 안에서)
+    # ── AI(지도학습, mlstop.py): '지금 멈추면 유지될 확률' 로 멈추고, 변하면 다시 교반 ──
+    "ml_threshold": None,       # 유지 확률 기준(비우면 모델에 저장된 값, 기본 0.6)
+    "ml_consecutive": None,     # 기준을 몇 초 연속 넘어야 정지(비우면 모델 값, 기본 2)
+    "ai_max_restirs": 5,
+    "ai_recheck_seconds": 5.0,  # AI: 멈춘 뒤 확인 시간(학습 정답과 같은 창). 탄산칼슘은 원래 천천히 가라앉으니 짧게        # AI 모드 다시 교반 최대 횟수(RULE 은 max_restirs)
+    "ai_min_restir_seconds": 10.0,   # AI 다시 교반 최소 시간(그 뒤엔 모델이 멈출 때를 정함)
+    "ai_restir_max_seconds": 60.0,   # AI 다시 교반 최대 시간(모델이 계속 '아직' 이어도 여기서 멈추고 확인)
     # ── 센서 퓨전 게이트 (SENSOR_FUSION_SPEC.md 6.1). 센서가 없으면 각 게이트는 '통과'(기존 판정 그대로) ──
     "min_stir_seconds": 30.0,           # decision.min_stir_seconds 사본(control_settings 가 채움). 직접 넣지 말 것
     "power_window_seconds": 10.0,       # 전력 안정도: 최근 이 시간의 전력 표본
@@ -73,10 +80,13 @@ DEFAULT_CONTROL = {
     "no_material_min_v": None,
     "fusion_max_hold_seconds": 120.0,   # 안전판: 후보 후 이 시간이 지나면 게이트를 건너뛰고 정지
 }
-NULLABLE_CONTROL = {"clear_water_v", "turb_rel_ratio", "saturation_v", "no_material_min_v"}
+NULLABLE_CONTROL = {"clear_water_v", "turb_rel_ratio", "saturation_v", "no_material_min_v", "ml_threshold",
+                    "ml_consecutive"}
 FUSION_W_TURB = 0.6                     # 통합 지수 가중치(승인값)
 FUSION_W_POWER = 0.4
 EV_NO_MATERIAL = "no_material"
+EV_ML_STOP = "ml_stop"
+EV_ML_MISSING = "ml_missing"
 EV_PAUSED = "paused"
 EV_RESUMED = "resumed"
 EV_FUSION_HOLD = "fusion_hold"
@@ -91,6 +101,7 @@ EV_SPEED_CHANGE = "speed_change"
 EV_RECHECK = "recheck_started"
 EV_RESTIR = "restir_started"
 EV_RECHECK_OK = "recheck_ok"
+EV_RESTIR_LIMIT = "restir_limit"
 RECHECK_CHANNEL = {"saltwater": "conductivity", "caco3": "turbidity_top", "caco3_top": "turbidity_top",
                    "caco3_bottom": "turbidity_bottom"}
 EV_RUN_SUMMARY = "run_summary"
@@ -200,6 +211,19 @@ class BatchDb:
         values = [float(r[0]) for r in rows]
         return sum(values) / len(values) if values else None
 
+    def window_values(self, batch_id: str, channel: str, seconds: float,
+                      now: Optional[float] = None) -> List[Any]:
+        """최근 seconds 초 [(경과 초, 값)] — AI 특징(기울기)용."""
+        now = time.monotonic() if now is None else float(now)
+        try:
+            with closing(self._connect()) as con:
+                rows = con.execute("SELECT elapsed_s, value FROM readings WHERE batch_id = ? AND channel = ? "
+                                   "AND status = 'OK' AND value IS NOT NULL AND monotonic_s >= ? ORDER BY id",
+                                   (batch_id, channel, now - float(seconds))).fetchall()
+        except sqlite3.Error:
+            return []
+        return [(float(r[0] or 0), float(r[1])) for r in rows]
+
     def latest_value(self, batch_id: str, channel: str, n: int = 3) -> Optional[float]:
         """채널의 최근 n개 정상 값 평균(잡음 줄이기). 없으면 None."""
         try:
@@ -249,8 +273,10 @@ class AutoControl:
 
     def __init__(self, *, pwm: Any, db: Any, settings: Dict[str, Any], temp: Any = None, power: Any = None,
                  clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = print,
-                 settings_loader: Optional[Callable[[], Dict[str, Any]]] = None) -> None:
-        self.settings_loader = settings_loader   # 배치마다 설정을 다시 읽음(화면에서 바꾼 값 반영)
+                 settings_loader: Optional[Callable[[], Dict[str, Any]]] = None,
+                 model_path: Optional[str] = None) -> None:
+        self.settings_loader = settings_loader
+        self.model_path = model_path   # AI 모드 지도학습 모델(mlstop.py). 없으면 AI = RULE + 감속   # 배치마다 설정을 다시 읽음(화면에서 바꾼 값 반영)
         self.pwm = pwm
         self.db = db
         self.s = settings
@@ -290,6 +316,13 @@ class AutoControl:
         self.first_stop_at = None  # type: Optional[float]
         self.extra_on_s = 0.0
         # RUNNING 일시정지: 같은 실험 안에서 모터만 끄고 켬
+        self.model = None  # type: Optional[Dict[str, Any]]
+        self.ml_prob = None  # type: Optional[float]
+        self.ml_streak = 0
+        self.ml_base = None  # type: Optional[float]
+        self.ml_stopped = False
+        self.ml_restir_stops = 0
+        self.motor_stops = 0                # 모터가 멈춘 횟수(PAUSE · 자동 정지 · 다시 교반 뒤 정지)
         self.paused = False
         self.paused_at = None  # type: Optional[float]
         self.pause_total_s = 0.0
@@ -326,6 +359,15 @@ class AutoControl:
                 self._log("설정 다시 읽기 실패(이전 값 사용): {}".format(error))
         self.started = self._clock()
         self.last_seq_change = self.started
+        if self.mode == "ai":
+            try:
+                import mlstop
+                self.model = mlstop.load(self.model_path)
+            except Exception as error:   # 모델이 깨져도 교반은 RULE 방식으로 계속
+                self._log("AI 모델 읽기 실패(RULE 방식으로): {}".format(error))
+                self.model = None
+            if self.model is None:
+                self.db.add_event(batch_id, EV_ML_MISSING, 0.0, {"message": "학습된 모델 없음 → RULE 판정 + 감속"})
 
     @property
     def active(self) -> bool:
@@ -345,6 +387,7 @@ class AutoControl:
                           dict(detail, reason=reason, actuator="arduino_pwm", mode=self.mode))
         self.stop_ok = bool(self.pwm.stop())
         if self.stop_ok:
+            self.motor_stops += 1
             self.db.add_event(self.batch_id, EV_STOP_CONFIRMED, elapsed,
                               {"method": "pwm_ack", "reason": reason})
         else:
@@ -388,7 +431,7 @@ class AutoControl:
     def _recheck_enabled(self, reason: str) -> bool:
         return (reason == "mix_complete" and self.stop_ok and self.mode in ("rule", "ai")
                 and hasattr(self.db, "latest_value")
-                and int(self.s.get("max_restirs") or 0) > 0 and self._recheck_channel() is not None)
+                and self._max_restirs() > 0 and self._recheck_channel() is not None)
 
     def _begin_verify(self) -> None:
         self.phase = "verify"
@@ -396,9 +439,9 @@ class AutoControl:
         self.ref_value = self.db.latest_value(self.batch_id, self._recheck_channel())
         self.db.add_event(self.batch_id, EV_RECHECK, self._elapsed(), {
             "channel": self._recheck_channel(), "ref": self.ref_value,
-            "seconds": float(self.s["recheck_seconds"]), "delta": float(self.s["recheck_delta"]),
+            "seconds": self._recheck_s(), "delta": float(self.s["recheck_delta"]),
             "restirs": self.restirs})
-        self._log("멈춘 뒤 확인 {}초 (기준 {} = {})".format(self.s["recheck_seconds"], self._recheck_channel(),
+        self._log("멈춘 뒤 확인 {}초 (기준 {} = {})".format(self._recheck_s(), self._recheck_channel(),
                                                        None if self.ref_value is None else round(self.ref_value, 3)))
 
     def _verify_step(self, now: float) -> None:
@@ -408,7 +451,7 @@ class AutoControl:
         drift = None if value is None or self.ref_value is None else abs(value - self.ref_value)
         within_time = (now - self.started) < float(self.s["max_run_seconds"])
         if drift is not None and drift > float(self.s["recheck_delta"]) and \
-                self.restirs < int(self.s["max_restirs"]) and within_time:
+                self.restirs < self._max_restirs() and within_time:
             applied = self.pwm.set_speed(self.start_pct(self.payload))
             self.restirs += 1
             self.db.add_event(self.batch_id, EV_RESTIR, self._elapsed(), {
@@ -419,23 +462,66 @@ class AutoControl:
                 self.phase = "restir"
                 self.phase_started = now
                 self.candidate_at = None
+                self.ml_streak = 0
             return
-        if now - self.phase_started >= float(self.s["recheck_seconds"]):
+        if drift is not None and drift > float(self.s["recheck_delta"]) and self.mode == "ai" and within_time:
+            # AI: 다시 교반을 다 써도 변함 → '재교반 최대 도달' 로 끝(다 섞임으로 기록하지 않음)
+            self.phase = "done"
+            self.stop_reason = "restir_limit"
+            self.db.add_event(self.batch_id, EV_RESTIR_LIMIT, self._elapsed(), {
+                "value": value, "ref": self.ref_value, "drift": round(drift, 4), "restirs": self.restirs,
+                "max_restirs": self._max_restirs()})
+            self._log("다시 교반 {}회 다 씀 → 재교반 최대 도달로 끝".format(self.restirs))
+            return
+        if now - self.phase_started >= self._recheck_s():
             self.phase = "done"
             self.db.add_event(self.batch_id, EV_RECHECK_OK, self._elapsed(), {
                 "value": value, "ref": self.ref_value, "restirs": self.restirs})
             self._log("확인 끝: 다 섞인 상태 유지 (다시 교반 {}회)".format(self.restirs))
 
+    def _recheck_s(self) -> float:
+        if self.mode == "ai" and self.s.get("ai_recheck_seconds") is not None:
+            return float(self.s["ai_recheck_seconds"])
+        return float(self.s["recheck_seconds"])
+
+    def _max_run_applies(self) -> bool:
+        """최대 시간(max_run_seconds) 자동 정지: RULE/AI 만. RUNNING(작업자 판단)은 사람이 멈춤(비상정지는 그대로)."""
+        if self.mode == "fixed":
+            return bool(self.s.get("fixed_max_run"))
+        return True
+
+    def _max_restirs(self) -> int:
+        key = "ai_max_restirs" if self.mode == "ai" else "max_restirs"
+        value = self.s.get(key)
+        return int(self.s.get("max_restirs") or 0) if value is None else int(value)
+
     def _restir_step(self, now: float) -> None:
         over = (now - self.started) >= float(self.s["max_run_seconds"])
-        if now - self.phase_started < float(self.s["restir_seconds"]) and not over:
+        ran = now - self.phase_started
+        by_ml = None
+        if self.mode == "ai" and self.model is not None and not over:
+            # AI: 최소 시간은 무조건 돌리고, 그 뒤엔 모델이 '지금 멈추면 유지' 라고 할 때 멈춤
+            ready = self._ml_ready(self._on_s(now), self._elapsed())
+            if ran < float(self.s.get("ai_min_restir_seconds") or 0.0):
+                return
+            if ready:
+                by_ml = round(self.ml_prob or 0.0, 3)
+            elif ran < float(self.s.get("ai_restir_max_seconds") or self.s["restir_seconds"]):
+                return
+        elif ran < float(self.s["restir_seconds"]) and not over:
             return
-        self.extra_on_s += now - self.phase_started
+        self.extra_on_s += ran
         self.stop_ok = bool(self.pwm.stop())
         self.stopped_at = now
+        if self.stop_ok:
+            self.motor_stops += 1
+        detail = {"reason": "max_run_time" if over else "restir_done", "restirs": self.restirs, "mode": self.mode,
+                  "restir_s": round(ran, 1)}
+        if by_ml is not None:
+            detail.update(by="ml", prob=by_ml)
+            self.ml_restir_stops += 1
         self.db.add_event(self.batch_id, EV_STOP_REQUESTED if self.stop_ok else EV_STOP_UNCONFIRMED,
-                          self._elapsed(), {"reason": "max_run_time" if over else "restir_done",
-                                            "restirs": self.restirs, "mode": self.mode})
+                          self._elapsed(), detail)
         if over or not self.stop_ok:
             self.phase = "done"
             return
@@ -520,7 +606,9 @@ class AutoControl:
             self.candidate_at = elapsed          # 판정 시각(FIXED 에서도 기록만)
         if self.mode == "fixed" and self.s.get("fixed_auto_stop") and elapsed >= float(self.s["fixed_seconds"]):
             self._stop("fixed_time", {"fixed_s": self.s["fixed_seconds"]})
-        elif cand is not None and self.mode in ("rule", "ai") and (
+        elif self.mode == "ai" and self.model is not None and self._ml_step(elapsed):
+            pass                                     # AI(지도학습)가 멈춤 — 안전장치(최소·최대 시간)는 아래와 같음
+        elif cand is not None and (self.mode == "rule" or (self.mode == "ai" and self.model is None)) and (
                 cand.get("verified") or self.s["stop_on_unverified"]) and \
                 not self._fusion_holds(elapsed, cand):
             empty = self._no_material()
@@ -531,7 +619,7 @@ class AutoControl:
             else:
                 self._stop("mix_complete", {"verified": bool(cand.get("verified")),
                                             "since_t0_s": cand.get("since_t0_s")})
-        elif elapsed - self.pause_total_s >= float(self.s["max_run_seconds"]):   # 켜져 있던 시간 기준
+        elif self._max_run_applies() and elapsed - self.pause_total_s >= float(self.s["max_run_seconds"]):
             self._stop("max_run_time", {"limit_s": self.s["max_run_seconds"]})
         elif now - self.last_seq_change >= float(self.s["stale_decision_s"]):
             self._stop("sensor_stale", {"no_decision_s": round(now - self.last_seq_change, 1)})
@@ -570,6 +658,7 @@ class AutoControl:
             "solute_g": self.payload.get("solute_g"),
             "fixed_s": self.s.get("fixed_seconds") if self.mode == "fixed" else None,
             "restirs": self.restirs,
+            "stops": self.motor_stops,
             "restir_extra_s": round(extra, 1),
             "pauses": self.pauses,
             "resumes": self.resumes,
@@ -582,6 +671,13 @@ class AutoControl:
             "stop_turbidity_v": None if getattr(self, "last_on_value", None) is None
             else round(float(self.last_on_value), 4),
             "fusion": self._fusion_summary(),
+            "ai": None if self.mode != "ai" else {
+                "model": self.model is not None, "stopped_by_ml": self.ml_stopped,
+                "last_prob": None if self.ml_prob is None else round(self.ml_prob, 3),
+                "restir_stops_by_ml": self.ml_restir_stops, "max_restirs": self._max_restirs(),
+                "samples": (self.model or {}).get("samples"), "runs": (self.model or {}).get("runs"),
+                "cv_accuracy": (self.model or {}).get("cv_accuracy"),
+                "threshold": (self.model or {}).get("threshold")},
         }
 
     # ------------------------------------------------------------------ #
@@ -764,6 +860,69 @@ class AutoControl:
             self._log("퓨전 보류: {}".format(", ".join(detail["gates"])))
         return True
 
+    # ------------------------------------------------------------------ #
+    # AI(지도학습): 1초마다 '멈출 확률' → 기준을 연속으로 넘으면 정지
+    # ------------------------------------------------------------------ #
+    def _on_s(self, now: float) -> float:
+        """모터가 켜져 있던 시간(학습 데이터의 on_s 와 같은 뜻: 멈춰 있던 구간 뺌)."""
+        if self.phase == "restir" and self.first_stop_at is not None:
+            return max(0.0, self.first_stop_at - self.started - self.pause_total_s) + self.extra_on_s + \
+                (now - self.phase_started)
+        return max(0.0, now - self.started - self.pause_total_s)
+
+    def _ml_features(self, on_s: float) -> Optional[List[float]]:
+        import mlstop
+        ch = self._recheck_channel()
+        reader = getattr(self.db, "window_values", None)
+        if not ch or reader is None:
+            return None
+        now = self._clock()
+        turb = reader(self.batch_id, ch, mlstop.WINDOW_S, now=now)
+        if self.ml_base is None and on_s > mlstop.BASE_S:
+            until = getattr(self.db, "channel_stats_until", None)
+            st = until(self.batch_id, ch, mlstop.BASE_S) if until else None
+            self.ml_base = None if not st else float(st["avg"])
+        power = [w for (t, w) in self._power_win if now - mlstop.WINDOW_S < t <= now]
+        temp, _source = self._latest_temp()
+        return mlstop.features(on_s, turb, power, temp, self.payload.get("water_l"), self.payload.get("solute_g"),
+                               self.ml_base if on_s > mlstop.BASE_S else None, stop_index=self.restirs)
+
+    def _ml_limits(self):
+        threshold = self.s.get("ml_threshold")
+        threshold = float(self.model.get("threshold", 0.6) if threshold is None else threshold)
+        need = self.s.get("ml_consecutive")
+        need = int(self.model.get("consecutive", 2) if need is None else need)
+        return threshold, max(1, need)
+
+    def _ml_ready(self, on_s: float, elapsed: float) -> bool:
+        """이번 주기 '유지 확률' 을 계산·기록하고, 기준을 연속으로 넘었는지 돌려줌."""
+        import mlstop
+        f = self._ml_features(on_s)
+        if f is None:
+            return False
+        self.ml_prob = mlstop.predict(self.model, f)
+        add_reading = getattr(self.db, "add_reading", None)
+        if add_reading is not None:
+            add_reading(self.batch_id, self.last_seq or 0, elapsed, "ml_prob", round(self.ml_prob, 4), "")
+        threshold, need = self._ml_limits()
+        self.ml_streak = self.ml_streak + 1 if self.ml_prob >= threshold else 0
+        return self.ml_streak >= need
+
+    def _ml_step(self, elapsed: float) -> bool:
+        """첫 교반: True 면 이번 주기에 정지했음. 온도 보정 최소 교반 시간은 안전장치로 꼭 지킴."""
+        on_s = self._on_s(self._clock())
+        ready = self._ml_ready(on_s, elapsed)
+        min_on, _temp = self._effective_min_stir()
+        if ready and on_s >= min_on:
+            threshold, need = self._ml_limits()
+            detail = {"prob": round(self.ml_prob or 0.0, 3), "threshold": threshold, "consecutive": need,
+                      "on_s": round(on_s, 1), "min_stir_s": round(min_on, 1), "samples": self.model.get("samples")}
+            self.db.add_event(self.batch_id, EV_ML_STOP, elapsed, detail)
+            self.ml_stopped = True
+            self._stop("mix_complete", dict(detail, by="ml"))
+            return True
+        return False
+
     def _fusion_summary(self) -> Dict[str, Any]:
         d = self._last_fusion_detail or {}
         power = d.get("power") or {}
@@ -794,6 +953,8 @@ class AutoControl:
         self.paused = True
         self.paused_at = now
         self.pauses += 1
+        if stopped:
+            self.motor_stops += 1
         self.db.add_event(self.batch_id, EV_PAUSED, now - self.started,
                           {"count": self.pauses, "motor_off": stopped, "resumes_left": self.resumes_left()})
         self._log("일시정지 {}회째 (모터 {})".format(self.pauses, "꺼짐" if stopped else "응답 없음"))
