@@ -386,6 +386,7 @@ function init() {
       if (m === 'fixed') return item.fixed ? '기준' : '—';
       const v = item.vs?.[m];
       if (!v) return '—';
+      if (v.quality_fail) return '<span class="rv-warn">품질 미달</span>';
       const word = (x) => (x === null || x === undefined ? '—' : `${Math.abs(x).toFixed(1)}% ${x >= 0 ? '↓' : '↑'}`);
       return `시간 ${word(v.time_saved_pct)} · 전력 ${word(v.energy_saved_pct)}`;
     };

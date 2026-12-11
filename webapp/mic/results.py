@@ -132,6 +132,7 @@ def list_runs(db_path: str, limit: int = 200) -> List[Dict[str, Any]]:
             "stop_reason": s.get("stop_reason"),
             "restirs": s.get("restirs"),
             "stops": s.get("stops"),
+            "quality": s.get("quality"),
             "resumes": s.get("resumes"),
             "ai": s.get("ai") if isinstance(s.get("ai"), dict) else None,
             "energy_j": s.get("energy_j"),
@@ -185,7 +186,10 @@ def compare(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         match = {}  # type: Dict[str, Optional[bool]]
         for m in ("rule", "ai"):
             same = [r for r in mine if r["control_mode"] == m]
-            chosen = next((r for r in same if want is not None and _amount(r) == want), None)
+            good = [r for r in same if r.get("quality") != "fail"]     # 다 섞임이 확인된 실험 먼저
+            chosen = next((r for r in good if want is not None and _amount(r) == want), None)
+            if chosen is None:
+                chosen = next((r for r in same if want is not None and _amount(r) == want), None)
             if chosen is None:
                 chosen = same[0] if same else None
             pick[m] = chosen
@@ -206,13 +210,16 @@ def compare(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "wh_per_100g": {m: (pick[m] or {}).get("wh_per_100g") for m in ("fixed", "rule", "ai")}}
         for m in ("rule", "ai"):
             r = pick[m]
-            if base and r:
+            if base and r and r.get("quality") == "fail":
+                item["vs"][m] = {"time_saved_pct": None, "energy_saved_pct": None, "quality_fail": True}
+            elif base and r:
                 t = round(100.0 * (base["on_s"] - r["on_s"]) / base["on_s"], 1)
                 en = None
                 if base.get("energy_wh"):
                     en = round(100.0 * (base["energy_wh"] - (r.get("energy_wh") or 0)) / base["energy_wh"], 1)
                 item["vs"][m] = {"time_saved_pct": t, "energy_saved_pct": en}
-        first = item["vs"].get("rule") or item["vs"].get("ai")
+        ok_vs = {m: v for m, v in item["vs"].items() if not v.get("quality_fail")}
+        first = ok_vs.get("rule") or ok_vs.get("ai")
         if first:
             item["time_saved_pct"], item["energy_saved_pct"] = first["time_saved_pct"], first["energy_saved_pct"]
         out.append(item)
@@ -520,7 +527,8 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
                                             else _fmt(r["wh_per_100g"], 3) + " Wh"))
             vs = item["vs"].get(m)
             srow.append("<td>{}</td>".format("기준" if m == "fixed" and r else
-                                            ("—" if not vs else "시간 {} · 에너지 {}".format(
+                                            ("—" if not vs else "품질 미달(다 섞임 확인 실패) — 절약으로 안 셈"
+                                             if vs.get("quality_fail") else "시간 {} · 에너지 {}".format(
                                                 _pct(vs["time_saved_pct"]), _pct(vs["energy_saved_pct"])))))
         body = ("<table><tr><th></th>{}</tr><tr><td>교반 시간</td>{}</tr><tr><td>에너지</td>{}</tr>"
                 "<tr><td>가루 100g당</td>{}</tr><tr><td>멈춤 · 다시 교반</td>{}</tr>"

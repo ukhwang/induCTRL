@@ -239,6 +239,7 @@ class AiModeTests(unittest.TestCase):
         self.assertEqual(len(limit), 1)
         s = events(db, "run_summary")[-1]
         self.assertEqual(s["stop_reason"], "restir_limit")
+        self.assertEqual(s["quality"], "fail")
         self.assertEqual(s["restirs"], 5)
         self.assertEqual(s["stops"], 6)
         self.assertEqual(s["ai"]["restir_stops_by_ml"], 5)          # 다시 교반도 모델이 끝냄(10초 뒤)
@@ -253,6 +254,7 @@ class AiModeTests(unittest.TestCase):
         s = events(db, "run_summary")[-1]
         self.assertEqual(s["stop_reason"], "mix_complete")
         self.assertEqual(s["restirs"], 0)
+        self.assertEqual(s["quality"], "ok")
         self.assertTrue(s["ai"]["stopped_by_ml"])
         self.assertEqual(len(events(db, "recheck_ok")), 1)
 
@@ -260,6 +262,32 @@ class AiModeTests(unittest.TestCase):
         agent, clock, db, pwm, ctl = build_ai(os.path.join(tempfile.mkdtemp(), "none.json"))
         self.assertEqual(len(events(db, "ml_missing")), 1)
         self.assertIsNone(ctl.model)
+
+
+class QualityCompareTests(unittest.TestCase):
+    def run_(self, rid, mode, on_s, wh, quality):
+        import results
+        return {"id": rid, "material": "caco3_top", "control_mode": mode, "has_summary": True, "on_s": on_s,
+                "energy_wh": wh, "stop_reason": "mix_complete" if quality == "ok" else "restir_limit",
+                "water_l": 1.0, "solute_g": 100, "wh_per_100g": results.wh_per_100g(wh, 100), "label": "",
+                "created_at": "", "finished": True, "final_status": "X", "decided_at_s": None, "quality": quality}
+
+    def test_failed_quality_is_not_counted_as_saving(self):
+        import results
+        runs = [self.run_("ai-bad", "ai", 20, 0.02, "fail"), self.run_("rule", "rule", 30, 0.05, "fail"),
+                self.run_("f", "fixed", 60, 0.1, "ok")]
+        item = results.compare(runs)[0]
+        self.assertTrue(item["vs"]["ai"]["quality_fail"])
+        self.assertIsNone(item["energy_saved_pct"])
+        self.assertIn("품질 미달", results.render_page(runs, {}))
+
+    def test_passing_run_preferred_over_newer_failed_run(self):
+        import results
+        runs = [self.run_("ai-bad", "ai", 20, 0.02, "fail"), self.run_("ai-ok", "ai", 40, 0.07, "ok"),
+                self.run_("f", "fixed", 60, 0.1, "ok")]
+        item = results.compare(runs)[0]
+        self.assertEqual(item["ai"]["id"], "ai-ok")
+        self.assertEqual(item["energy_saved_pct"], 30.0)
 
 
 class ServerTrainTests(unittest.TestCase):

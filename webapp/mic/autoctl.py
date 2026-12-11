@@ -322,6 +322,7 @@ class AutoControl:
         self.ml_base = None  # type: Optional[float]
         self.ml_stopped = False
         self.ml_restir_stops = 0
+        self.recheck_failed = False        # 멈춘 뒤 확인에서 변했는데 다시 교반을 못 함(품질 미달)
         self.motor_stops = 0                # 모터가 멈춘 횟수(PAUSE · 자동 정지 · 다시 교반 뒤 정지)
         self.paused = False
         self.paused_at = None  # type: Optional[float]
@@ -473,11 +474,24 @@ class AutoControl:
                 "max_restirs": self._max_restirs()})
             self._log("다시 교반 {}회 다 씀 → 재교반 최대 도달로 끝".format(self.restirs))
             return
+        if drift is not None and drift > float(self.s["recheck_delta"]):
+            self.recheck_failed = True     # RULE: 다시 교반을 다 써도 변함 → 멈춤은 그대로, 품질만 미달로 기록
         if now - self.phase_started >= self._recheck_s():
             self.phase = "done"
             self.db.add_event(self.batch_id, EV_RECHECK_OK, self._elapsed(), {
                 "value": value, "ref": self.ref_value, "restirs": self.restirs})
             self._log("확인 끝: 다 섞인 상태 유지 (다시 교반 {}회)".format(self.restirs))
+
+    def _quality(self) -> Optional[str]:
+        """에너지 비교에 쓸 수 있나: ok = 다 섞임 확인됨(다시 교반 포함), fail = 품질 미달, None = 해당 없음."""
+        reason = self.stop_reason or "manual_or_exit"
+        if reason == "no_material":
+            return None
+        if self.mode == "fixed":                  # RUNNING: 작업자가 보고 판단한 것이 기준
+            return "fail" if reason == "sensor_stale" else "ok"
+        if reason != "mix_complete" or self.recheck_failed or not self.stop_ok:
+            return "fail"
+        return "ok"
 
     def _recheck_s(self) -> float:
         if self.mode == "ai" and self.s.get("ai_recheck_seconds") is not None:
@@ -671,6 +685,7 @@ class AutoControl:
             "stop_turbidity_v": None if getattr(self, "last_on_value", None) is None
             else round(float(self.last_on_value), 4),
             "fusion": self._fusion_summary(),
+            "quality": self._quality(),
             "ai": None if self.mode != "ai" else {
                 "model": self.model is not None, "stopped_by_ml": self.ml_stopped,
                 "last_prob": None if self.ml_prob is None else round(self.ml_prob, 3),
