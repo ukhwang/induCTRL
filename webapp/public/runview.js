@@ -28,7 +28,7 @@ const DONE_TEXT = {
 const REASON = {
   mix_complete: '다 섞여서 자동 정지', fixed_time: '정해진 시간 끝', max_run_time: '최대 시간 안전 정지',
   sensor_stale: '센서 끊김 안전 정지', manual_or_exit: '정지 버튼 (작업자)', no_material: '섞을 재료 없음(맑은 물)',
-  restir_limit: '재교반 최대 도달(5회 다 씀)',
+  restir_limit: '다시 교반 횟수 다 씀', 
 };
 const COLOR = { mi: '#2c5544', turb: '#36745e', power: '#7a5a1f', temp: '#b84b23', cond: '#2f5f8a' };
 const TURB_SMOOTH_S = 3;
@@ -322,6 +322,14 @@ function init() {
   }
   window.addEventListener('resize', () => requestAnimationFrame(drawCharts), { passive: true });
 
+  /** 합격/불합격: 멈춘 순간 도달률 95~105 % + 멈춘 뒤 30초 변화가 기준 이하 (RUNNING 은 작업자 판단). */
+  function verdict(sm, run) {
+    if (!sm || sm.control_mode === 'fixed' || !sm.quality) return '';
+    const ok = sm.quality === 'ok';
+    const why = Number.isFinite(sm.stop_reach) ? ` · 멈춘 순간 도달률 ${sm.stop_reach.toFixed(0)}%` : '';
+    return `<div class="rv-em"><dt>판정</dt><dd><strong style="color:${ok ? '#2c5544' : '#b3261e'}">${ok ? '합격 ✓' : '불합격 ✗'}</strong>${esc(why)}</dd></div>`;
+  }
+
   function resultCard(run, series, wh, mi) {
     const stopEv = (run.events ?? []).find((e) => e.code === 'stop_requested');
     const cand = (run.events ?? []).find((e) => e.code === 'candidate');
@@ -337,6 +345,7 @@ function init() {
       <div class="rv-head"><span class="label">실험 결과</span>
         <a class="rv-csv" href="/api/csv?id=${encodeURIComponent(run.id)}">CSV 받기</a></div>
       <dl class="rv-facts">
+        ${verdict(sm, run)}
         <div><dt>재료 · 양</dt><dd>${esc(MATERIAL[run.material] ?? run.material)} · ${esc(amount)}</dd></div>
         <div><dt>모드</dt><dd>${esc(MODE[sm?.control_mode] ?? '—')}</dd></div>
         <div><dt>모터 켜진 시간</dt><dd>${clock(onS)}</dd></div>

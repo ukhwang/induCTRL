@@ -879,6 +879,7 @@ class AutoControl:
             "powder_on_s": None if self.powder_at is None else round(self.powder_on_s, 1),
             "clear_v": None if self.clear_v is None else round(self.clear_v, 4),
             "quality": self._quality(),
+            "stop_reach": None if self.stop_reach is None else round(self.stop_reach, 1),
             "ai": None if self.mode != "ai" else {
                 "model": self.model is not None, "stopped_by_ml": self.ml_stopped,
                 "last_prob": None if self.ml_prob is None else round(self.ml_prob, 3),
