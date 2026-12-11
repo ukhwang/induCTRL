@@ -424,6 +424,27 @@ class ReferenceAutoSequenceTests(unittest.TestCase):
         self.assertFalse(ctl.active)
 
 
+class RunningUsesReferenceForDisplayTests(unittest.TestCase):
+    def test_running_shows_reference_but_never_auto_stops(self):
+        agent, clock, db, pwm, ctl, queue = build(mode="fixed", clear_water_v=4.1)
+        self.assertEqual(len(ev(db, "reference_used")), 1)
+        db.turb = lambda t: 2.4                                      # 도달률 100 %, 안정
+        step(agent, clock, db, 120)
+        self.assertEqual(pwm.stops, 0)                               # 사람이 판단
+
+    def test_auto_names_in_order(self):
+        runs = [{"purpose": "reference", "control_mode": "fixed", "water_l": 1.0, "solute_g": 0.5,
+                 "has_summary": True, "label": ""},
+                {"purpose": "clear", "control_mode": "fixed", "water_l": 1.0, "solute_g": 0, "has_summary": True,
+                 "label": ""},
+                {"purpose": None, "control_mode": "rule", "water_l": 1.0, "solute_g": 0.5, "has_summary": True,
+                 "label": "내 이름"},
+                {"purpose": "reference", "control_mode": "fixed", "water_l": 1.0, "solute_g": 0.5,
+                 "has_summary": True, "label": ""}]
+        results._auto_names(runs)
+        self.assertEqual([r["label"] for r in runs], ["기준 1L 0.5g_2", "맹물 1L 0g_1", "내 이름", "기준 1L 0.5g_1"])
+
+
 class PassCountTests(unittest.TestCase):
     def test_compare_shows_n_of_m(self):
         def r(rid, mode, q):

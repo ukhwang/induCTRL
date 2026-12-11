@@ -203,7 +203,33 @@ def list_runs(db_path: str, limit: int = 200) -> List[Dict[str, Any]]:
             "avg_turbidity_v": None if avg_turb.get(r["batch_id"]) is None else round(avg_turb[r["batch_id"]], 4),
             "has_summary": bool(s),
         })
+    _auto_names(runs)
     return runs
+
+
+SHORT_MODE = {"fixed": "RUNNING", "timed": "고정", "rule": "RULE", "ai": "AI"}
+
+
+def _num_text(v: Any) -> str:
+    try:
+        return "{:g}".format(float(v))
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _auto_names(runs: List[Dict[str, Any]]) -> None:
+    """이름이 없으면 쌓인 순서대로 '{모드} {물}L {가루}g_{n}' (예: 맹물 1L 0g_1, 기준 1L 0.5g_2)."""
+    counts = {}  # type: Dict[Tuple[str, str, str], int]
+    for r in reversed(runs):                     # 오래된 것부터 번호
+        mode = PURPOSE_TEXT.get(r.get("purpose") or "", "").replace(" 실험", "") or \
+            SHORT_MODE.get(r.get("control_mode") or "", "")
+        if not mode or not r.get("has_summary"):
+            continue
+        key = (mode, _num_text(r.get("water_l")), _num_text(r.get("solute_g")))
+        counts[key] = counts.get(key, 0) + 1
+        r["auto_name"] = "{} {}L {}g_{}".format(key[0], key[1], key[2], counts[key])
+        if not r.get("label"):
+            r["label"] = r["auto_name"]
 
 
 def running_hint(runs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
