@@ -43,84 +43,106 @@
     </div>
     <p id="live-fold-note" class="live-fold-note" role="status" hidden>MIC가 꺼져 있어 실제 교반은 시작할 수 없습니다. 아래 <b>SIMULATOR</b>는 그대로 돌려 볼 수 있습니다.</p>
 
+    <!-- 핵심 KPI (Telemetry Bento): 혼합 지수 히어로 + 전력 · 상부 탁도 · 온도 · 전도도(대기) -->
+    <div id="kpi-bento" class="kpi-bento" aria-label="핵심 지표" aria-live="polite" hidden></div>
+
     <div id="live-body" class="live-grid">
-      <form id="live-form" class="live-form" autocomplete="off">
-        <div class="sim-block">
-          <span class="label">실험 종류</span>
-          <div class="chip-row">
-            <label class="chip"><input type="radio" name="lmaterial" value="saltwater"><span>소금물 · 김치 염수</span></label>
-            <label class="chip"><input type="radio" name="lmaterial" value="caco3" checked><span>탄산칼슘 · 상부 탁도</span></label>
-          </div>
-        </div>
-
-        <label class="sim-field">
-          <span class="label">물 투입량 (L, 실제 넣은 양 · 최대 1) <output id="live-water-out">1 L</output></span>
-          <input id="live-water" class="control" type="number" inputmode="decimal" min="0.05" max="1" step="any" value="1" required>
-        </label>
-        <label class="sim-field">
-          <span class="label">용질 투입량 (g, 실제 넣은 양 · 최대 200, 맑은 물은 0) <output id="live-solute-out">100 g</output></span>
-          <input id="live-solute" class="control" type="number" inputmode="decimal" min="0" max="200" step="any" value="100" required>
-        </label>
-
-        <div class="sim-block">
-          <span class="label">제어 모드</span>
-          <div class="segment" id="live-mode" role="group" aria-label="제어 모드">
-            <button type="button" data-mode="fixed" title="작업자가 보고 다 섞였을 때 '교반 정지'를 누름">RUNNING</button>
-            <button type="button" data-mode="rule" aria-pressed="true">RULE</button>
-            <button type="button" data-mode="ai">AI</button>
-          </div>
-        </div>
-
-        <fieldset id="rule-panel" class="rule-panel" hidden>
-          <legend>RULE 목표 (상부 탁도 센서 기준) — 교반 시작 때 저장돼서 다음에도 남아요</legend>
-          <p id="rule-hint" class="sim-note" hidden></p>
-          <div class="rule-grid">
-            <label>목표 탁도 최소 (V)<input data-key="turbidity_top_min" type="number" step="any" placeholder="비우면 안 씀"></label>
-            <label>목표 탁도 최대 (V)<input data-key="turbidity_top_max" type="number" step="any" placeholder="비우면 안 씀"></label>
-            <label>편차 허용폭 (V)<input data-key="turbidity_max_range" type="number" step="any" min="0.001" max="5"></label>
-            <label>안정 유지 시간 (초)<input data-key="hold_seconds" type="number" step="any" min="0" max="60"></label>
-            <label>최소 교반 시간 (초)<input data-key="min_stir_seconds" type="number" step="any" min="0" max="600"></label>
-            <label>최대 교반 시간 (초, 안전)<input data-key="max_run_seconds" type="number" step="any" min="10" max="7200"></label>
-            <label>맑은 물 기준값 (V)<input data-key="clear_water_v" type="number" step="any" placeholder="비우면 안 씀"></label>
-          </div>
-          <p class="sim-note">다 섞임 = 탁도가 목표 범위 안 + 10초 동안 편차(최대−최소)가 허용폭보다 작음 + 그 상태가 유지 시간만큼 계속. 맑은 물 기준값 근처면 '섞을 재료 없음'으로 멈춤.</p>
-        </fieldset>
-
-        <label class="sim-field">
-          <span class="label">교반 세기 <output id="live-rpm-out">60 %</output></span>
-          <input id="live-rpm" type="range" min="10" max="100" step="5" value="60">
-        </label>
-
-        <label class="sim-field">
-          <span class="label">메모 (선택, 예: 1회차)</span>
-          <input id="live-label" class="control" type="text" maxlength="40" autocomplete="off" placeholder="결과 표에 같이 남아요">
-        </label>
-
-        <label class="sim-field" id="live-pin-field" hidden>
-          <span class="label">운영 PIN</span>
-          <input id="live-pin" class="control" type="password" inputmode="numeric" maxlength="12" autocomplete="off">
-        </label>
-
-        <div class="live-actions">
-          <button id="live-start" class="control primary" type="submit">교반 시작</button>
-          <button id="live-stop" class="control danger" type="button">비상 정지</button>
-        </div>
-        <p id="live-mode-help" class="sim-note">RULE: 센서가 다 섞임을 판단해 자동 정지 · AI: 빠르게 시작 후 자동 정지</p>
-        <p id="live-note" class="sim-note" role="status"></p>
-      </form>
-
-      <div class="live-side">
+      <div class="live-col">
         <div class="live-state" id="live-state" data-kind="idle">
           <span class="label">현재 상태</span>
           <strong id="live-state-text">대기</strong>
           <small id="live-state-detail">MIC 연결을 확인하고 있습니다.</small>
         </div>
-        <div class="live-facts" id="live-facts"></div>
-        <ol class="live-history" id="live-history" aria-label="최근 명령"></ol>
+
+        <form id="live-form" class="live-form" autocomplete="off">
+          <!-- 실험 종류는 전시 재료(탄산칼슘 · 상부 탁도)로 고정. 입력 단계를 줄이려고 숨김 -->
+          <div class="sim-block" hidden>
+            <span class="label">실험 종류</span>
+            <div class="chip-row">
+              <label class="chip"><input type="radio" name="lmaterial" value="saltwater"><span>소금물</span></label>
+              <label class="chip"><input type="radio" name="lmaterial" value="caco3" checked><span>탄산칼슘</span></label>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <label class="sim-field">
+              <span class="label">물 (L)</span>
+              <input id="live-water" class="control" type="number" inputmode="decimal" min="0.05" max="1" step="any" value="1" required placeholder="실제 넣은 양 · 최대 1">
+            </label>
+            <label class="sim-field">
+              <span class="label">가루 (g)</span>
+              <input id="live-solute" class="control" type="number" inputmode="decimal" min="0" max="200" step="any" value="100" required placeholder="최대 200 · 맑은 물은 0">
+            </label>
+          </div>
+
+          <div class="sim-block">
+            <span class="label">제어 모드</span>
+            <div class="segment" id="live-mode" role="group" aria-label="제어 모드">
+              <button type="button" data-mode="fixed" title="작업자가 보고 다 섞였을 때 '교반 정지'를 누름">RUNNING</button>
+              <button type="button" data-mode="rule" aria-pressed="true">RULE</button>
+              <button type="button" data-mode="ai">AI</button>
+            </div>
+          </div>
+
+          <button id="rule-toggle" class="rule-toggle" type="button" aria-expanded="false" aria-controls="rule-panel" hidden>상세 목표 설정 ▾</button>
+          <fieldset id="rule-panel" class="rule-panel" hidden>
+            <legend>RULE 목표 (상부 탁도 기준)</legend>
+            <p id="rule-hint" class="sim-note" hidden></p>
+            <div class="rule-grid">
+              <label>목표 탁도 최소 (V)<input data-key="turbidity_top_min" type="number" step="any" placeholder="비우면 안 씀"></label>
+              <label>목표 탁도 최대 (V)<input data-key="turbidity_top_max" type="number" step="any" placeholder="비우면 안 씀"></label>
+              <label>편차 허용폭 (V)<input data-key="turbidity_max_range" type="number" step="any" min="0.001" max="5"></label>
+              <label>안정 유지 시간 (초)<input data-key="hold_seconds" type="number" step="any" min="0" max="60"></label>
+              <label>최소 교반 시간 (초)<input data-key="min_stir_seconds" type="number" step="any" min="0" max="600"></label>
+              <label>최대 교반 시간 (초, 안전)<input data-key="max_run_seconds" type="number" step="any" min="10" max="7200"></label>
+              <label>맑은 물 기준값 (V)<input data-key="clear_water_v" type="number" step="any" placeholder="비우면 안 씀"></label>
+            </div>
+            <p class="sim-note">교반 시작 때 저장돼서 다음에도 남아요. 다 섞임 = 탁도가 목표 범위 안 + 10초 동안 편차(최대−최소)가 허용폭보다 작음 + 유지 시간만큼 계속. 맑은 물 기준값 근처면 '섞을 재료 없음'으로 멈춤.</p>
+          </fieldset>
+
+          <label class="sim-field">
+            <span class="label">교반 세기 <output id="live-rpm-out">60 %</output></span>
+            <input id="live-rpm" type="range" min="10" max="100" step="5" value="60">
+          </label>
+
+          <label class="sim-field">
+            <span class="label">메모</span>
+            <input id="live-label" class="control" type="text" maxlength="40" autocomplete="off" placeholder="예: 1회차 · 결과 표에 같이 남아요">
+          </label>
+
+          <label class="sim-field" id="live-pin-field" hidden>
+            <span class="label">운영 PIN</span>
+            <input id="live-pin" class="control" type="password" inputmode="numeric" maxlength="12" autocomplete="off">
+          </label>
+
+          <div class="live-actions">
+            <button id="live-start" class="control primary" type="submit">교반 시작</button>
+            <button id="live-stop" class="control danger" type="button">비상 정지</button>
+          </div>
+          <p id="live-mode-help" class="sim-note">RULE: 센서가 다 섞임을 판단해 자동 정지 · AI: 빠르게 시작 후 자동 정지</p>
+          <p id="live-note" class="sim-note" role="status"></p>
+        </form>
+
+        <details class="live-more">
+          <summary>기기 정보 · 최근 명령</summary>
+          <div class="live-side">
+            <div class="live-facts" id="live-facts"></div>
+            <ol class="live-history" id="live-history" aria-label="최근 명령"></ol>
+          </div>
+        </details>
       </div>
-      <aside id="run-view" class="run-view" aria-label="실시간 센서와 실험 결과" hidden></aside>
+
+      <div class="live-col live-main">
+        <aside id="run-view" class="run-view" aria-label="실시간 그래프와 실험 결과" hidden></aside>
+        <section id="run-compare" class="run-compare" aria-label="결과 비교" hidden></section>
+      </div>
     </div>
   </section>
+
+  <div id="sim-fold" class="shell sim-fold" hidden>
+    <button id="sim-fold-btn" class="control sim-fold-btn" type="button" aria-expanded="false" aria-controls="sim">SIMULATOR 열기 ▾</button>
+    <span class="sim-fold-note">실장비가 연결돼 있어 시뮬레이터는 접어 두었습니다.</span>
+  </div>
 
   <section id="sim" class="shell sim" aria-label="실시간 실험 시뮬레이터" hidden>
     <div class="sim-head">

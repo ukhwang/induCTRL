@@ -107,3 +107,16 @@ class SummaryCsvFusionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StaticFilesTests(unittest.TestCase):
+    def test_every_public_module_is_served_by_mic(self):
+        """index.html·모듈이 부르는 .js 가 MIC 서버 STATIC 목록에 모두 있어야 함(없으면 화면이 통째로 멈춤)."""
+        import re
+        from local_server import STATIC
+        public = HERE.parent / "public"
+        names = set(re.findall(r'src="/([\w.-]+\.js)"', (public / "index.html").read_text(encoding="utf-8")))
+        for js in public.glob("*.js"):
+            names |= set(re.findall(r"from '\./([\w.-]+\.js)'", js.read_text(encoding="utf-8")))
+        missing = sorted(n for n in names if "/" + n not in STATIC)
+        self.assertEqual(missing, [])

@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  MI_DEFAULTS, cumulativeWh, energyPer100g, minStirProgress, mixingIndex, mixingIndexAt, mixingIndexSeries,
+  powerStability, sensorBadge, turbidityStability,
+} from '../public/metrics.js';
+
+const line = (from, to, fn) => {
+  const out = [];
+  for (let t = from; t <= to; t += 1) out.push([t, fn(t)]);
+  return out;
+};
+
+test('turbidity stability: flat → 1, 0.05 V swing → 0, saturation band excluded', () => {
+  assert.equal(turbidityStability(line(0, 20, () => 3.2), 20).score, 1);
+  const swing = turbidityStability(line(0, 20, (t) => (t % 2 ? 3.2 : 3.25)), 20);
+  assert.ok(Math.abs(swing.score) < 1e-9);
+  const half = turbidityStability(line(0, 20, (t) => (t % 2 ? 3.2 : 3.225)), 20);
+  assert.ok(Math.abs(half.score - 0.5) < 1e-9);
+  const sat = turbidityStability(line(0, 20, () => 0.035), 20);
+  assert.equal(sat.saturated, true);
+  assert.equal(sat.score, null);
+  assert.equal(turbidityStability([[0, 3], [1, 3]], 1).score, null);          // 표본 부족
+});
+
+test('power stability uses only motor-on samples and the 15 % band', () => {
+  assert.equal(powerStability(line(0, 20, () => 7), 20).score, 1);
+  const shaky = powerStability(line(0, 20, (t) => (t % 2 ? 6.0 : 7.9)), 20);
+  assert.equal(shaky.score, 0);
+  assert.ok(shaky.variation > 0.15);
+  assert.equal(powerStability(line(0, 20, () => 0.1), 20).score, null);       // 모터 꺼짐(대기 전류)
+  assert.equal(powerStability([], 20).score, null);
+});
+
+test('temperature-corrected minimum stir time', () => {
+  assert.equal(minStirProgress(15, 25).effectiveS, 30);
+  assert.equal(minStirProgress(15, 25).score, 0.5);
+  assert.equal(minStirProgress(30, 15).effectiveS, 45);                       // 10°C × 1.5 s
+  assert.equal(minStirProgress(0, -40).effectiveS, 60);                       // 최대 +30 s
+  assert.equal(minStirProgress(40, null).effectiveS, 30);                     // 온도 없음 → 기본
+  assert.equal(minStirProgress(90, 20).score, 1);
+});
+
+test('mixing index is a weighted 0–100 sum and drops missing sensors', () => {
+  assert.equal(mixingIndex({ turb: 1, power: 1, time: 1 }), 100);
+  assert.equal(mixingIndex({ turb: 0, power: 0, time: 0 }), 0);
+  assert.equal(mixingIndex({ turb: 1, power: 0, time: 0 }), 45);
+  assert.equal(mixingIndex({ turb: 1, power: null, time: 0 }), 64.3);        // 0.45 / 0.70
+  assert.equal(mixingIndex({}), null);
+  const { weights } = MI_DEFAULTS;
+  assert.ok(Math.abs(weights.turb / weights.power - 1.5) < 1e-9);             // 0.6 : 0.4
+});
+
+test('mixing index works without conductivity, power or temperature', () => {
+  const series = { turb: line(0, 60, () => 3.1), power: [], temp: [] };
+  const at = mixingIndexAt(series, 60);
+  assert.equal(at.power.score, null);
+  assert.equal(at.value, 100);
+  const early = mixingIndexAt(series, 15);
+  assert.ok(early.value < 100);
+  const trend = mixingIndexSeries(series, 60, {}, 60);
+  assert.equal(trend.length, 60);
+  assert.ok(trend.at(-1)[1] >= trend[10][1]);
+  assert.equal(mixingIndexAt({ turb: [], power: [], temp: [] }, 0).value, 0);  // 시간 항목만: 0 %
+});
+
+test('energy totals and efficiency per 100 g', () => {
+  const wh = cumulativeWh(line(0, 3600, () => 7));
+  assert.ok(Math.abs(wh - 7) < 1e-6);
+  assert.ok(Math.abs(cumulativeWh([[0, 10], [100, 10]]) - (10 * 5) / 3600) < 1e-9);   // 빈 구간은 5초로 자름
+  assert.equal(energyPer100g(0.2, 200), 0.1);
+  assert.equal(energyPer100g(0.2, 0), null);
+  assert.equal(energyPer100g(null, 100), null);
+});
+
+test('sensor badge shows waiting until a value arrives', () => {
+  assert.deepEqual(sensorBadge(null), { waiting: true, text: '센서 대기' });
+  assert.deepEqual(sensorBadge(undefined), { waiting: true, text: '센서 대기' });
+  assert.equal(sensorBadge(0.42).waiting, false);
+  assert.equal(sensorBadge(0.004, 0.05).waiting, true);                       // 선 빠진 AI_2 ≈ 0 V
+  assert.equal(sensorBadge(1.3, 0.05).waiting, false);                        // 값이 들어오면 자동 활성화
+});

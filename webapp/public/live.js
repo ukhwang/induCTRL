@@ -113,8 +113,8 @@ function init(root) {
   });
 
   const syncOutputs = () => {
-    el.waterOut.textContent = `${el.water.value} L`;
-    el.soluteOut.textContent = `${el.solute.value} g`;
+    if (el.waterOut) el.waterOut.textContent = `${el.water.value} L`;
+    if (el.soluteOut) el.soluteOut.textContent = `${el.solute.value} g`;
     el.rpmOut.textContent = `${el.rpm.value}%`;
   };
 
@@ -141,20 +141,36 @@ function init(root) {
   });
   // RUNNING(작업자 판단): 팀원이 보고 다 섞였다고 판단할 때 '교반 정지'를 누릅니다(그 시간이 기준값).
   const MODE_HELP = {
-    fixed: 'RUNNING: 작업자가 보고 다 섞였다고 판단하면 \'교반 정지\'를 누르세요. 그 시간·탁도가 기준이 됩니다.',
-    rule: 'RULE: 센서가 다 섞임을 판단해 자동 정지 (멈춘 뒤 10초 다시 확인)',
-    ai: 'AI: 빠르게 시작 → 센서가 다 섞임을 판단해 자동 정지',
+    fixed: 'RUNNING: 다 섞였다고 보이면 \'교반 정지\'를 누르세요. 이 실험이 비교 기준이 됩니다.',
+    rule: 'RULE: 탁도·전력·온도를 함께 보고 다 섞이면 자동 정지',
+    ai: 'AI: 빠르게 시작 → 감속 → 다 섞이면 자동 정지',
   };
   function paintModeText() {
     const mode = readForm().control_mode;
     el.stop.textContent = mode === 'fixed' ? '교반 정지' : '비상 정지';
     const help = document.getElementById('live-mode-help');
     if (help) help.textContent = MODE_HELP[mode] ?? '';
-    if (rulePanel) {
-      rulePanel.hidden = mode !== 'rule';
-      if (mode === 'rule') loadRule();
-    }
+    paintRule();
   }
+
+  /* RULE 상세 목표: 기본은 접어 두고 [상세 목표 설정 ▾] 를 눌렀을 때만 엽니다. */
+  const ruleToggle = root.querySelector('#rule-toggle');
+  let ruleOpen = false;
+  function paintRule() {
+    if (!rulePanel) return;
+    const isRule = readForm().control_mode === 'rule';
+    if (ruleToggle) {
+      ruleToggle.hidden = !isRule;
+      ruleToggle.setAttribute('aria-expanded', String(isRule && ruleOpen));
+      ruleToggle.textContent = ruleOpen ? '상세 목표 설정 ▴' : '상세 목표 설정 ▾';
+    }
+    rulePanel.hidden = !(isRule && (ruleOpen || !ruleToggle));
+    if (!rulePanel.hidden) loadRule();
+  }
+  ruleToggle?.addEventListener('click', () => {
+    ruleOpen = !ruleOpen;
+    paintRule();
+  });
 
   /* ── RULE 목표 입력칸: 지금 설정값을 채우고, 시작할 때 저장 ─────────── */
   const rulePanel = root.querySelector('#rule-panel');
@@ -211,7 +227,7 @@ function init(root) {
     } catch { /* MIC 서버가 아니면(시뮬레이터) 입력칸만 비워 둡니다 */ }
   }
   async function saveRule() {
-    if (!rulePanel || rulePanel.hidden || !ruleLoaded) return true;
+    if (!rulePanel || readForm().control_mode !== 'rule' || !ruleLoaded) return true;
     const body = {};
     for (const input of ruleInputs) body[input.dataset.key] = input.value.trim();
     try {
@@ -343,6 +359,8 @@ function init(root) {
       el.fold.setAttribute('aria-expanded', String(!folded));
     }
     if (el.foldNote) el.foldNote.hidden = !folded;
+    state.liveActive = !folded;
+    syncSim();
     if (el.title) {
       const title = folded ? 'MIC가 연결되면 실제 교반을 시작할 수 있습니다' : liveTitle;
       if (el.title.textContent !== title) el.title.textContent = title;
@@ -369,6 +387,32 @@ function init(root) {
     if (pending) rows.unshift(`<li data-kind="PENDING"><span>정지 · ${STATUS_TEXT[pending.status] ?? pending.status}</span><time>${fmtTime(pending.created_at)}</time></li>`);
     el.history.innerHTML = rows.join('') || '<li data-kind="empty">아직 명령이 없습니다.</li>';
   }
+
+  /* ── 실장비가 켜져 있으면 SIMULATOR 는 접어 둡니다(첫 화면 = 제어 · 그래프 · 결과 비교) ── */
+  const sim = document.querySelector('#sim');
+  const simFold = document.querySelector('#sim-fold');
+  const simFoldBtn = document.querySelector('#sim-fold-btn');
+  let simOpen = false;
+  function syncSim() {
+    if (!sim || !simFold) return;
+    const page = location.hash.slice(1);
+    const simPage = !(page === 'compare' || page === 'replay' || page === 'sensors');
+    const collapse = Boolean(state.visible && state.liveActive && simPage);
+    simFold.hidden = !collapse;
+    const closed = collapse && !simOpen;
+    if (sim.classList.contains('is-collapsed') !== closed) {
+      sim.classList.toggle('is-collapsed', closed);
+      if (!closed) requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+    }
+    if (simFoldBtn) {
+      simFoldBtn.textContent = simOpen ? 'SIMULATOR 접기 ▴' : 'SIMULATOR 열기 ▾';
+      simFoldBtn.setAttribute('aria-expanded', String(!closed));
+    }
+  }
+  simFoldBtn?.addEventListener('click', () => {
+    simOpen = !simOpen;
+    syncSim();
+  });
 
   /* ── 폴링 ──────────────────────────────────────────────────────────── */
   async function refresh({ immediate = false } = {}) {
@@ -416,6 +460,7 @@ function init(root) {
       state.visible = false;
       root.hidden = true;
     }
+    syncSim();
   }
 
   const syncVisibility = () => {
@@ -424,6 +469,7 @@ function init(root) {
     if (hiddenPage) hide();
     else if (state.mode && state.mode !== 'sim_only') show();
     else if (!state.mode) hide();
+    syncSim();
   };
 
   window.addEventListener('hashchange', syncVisibility);

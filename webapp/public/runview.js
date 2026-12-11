@@ -1,28 +1,37 @@
 /**
- * 실험 화면 옆 '실시간 센서' 칸 + 실험이 끝나면 자동으로 뜨는 '실험 결과' 칸.
+ * LIVE 화면의 '핵심 KPI · 실시간 그래프 · 결과' (MIC 로컬 서버 전용).
  *
- *   MIC 로컬 서버(local_server.py)의 GET /api/live 를 1.5초마다 읽습니다.
- *   · 교반 중: 상부 탁도 · 전도도 · 온도 · 전력 숫자 + 작은 그래프가 계속 바뀜
- *   · 교반 끝: 그 배치의 시간 · 멈춘 이유 · 평균/마지막 값 · 그래프 · CSV 받기 를 자동으로 보여 줌
- * /api/live 가 없으면(인터넷 배포) 칸을 숨깁니다. 아래 시뮬레이터는 건드리지 않습니다.
+ *   GET /api/live     1.5초마다: 상부 탁도 · 전도도 · 온도 · 전력 표본 + 이벤트 + 끝난 배치 요약
+ *   GET /api/results  20초마다(실험이 끝나면 바로): RUNNING · RULE · AI 비교 + 기준값
+ *
+ *   #kpi-bento   혼합 지수(히어로) · 실시간 전력(W · 누적 Wh) · 상부 탁도(V) · 온도(°C) · 전도도(센서 대기)
+ *   #run-view    혼합 지수 추이 + 상부 탁도 그래프(chart.js) · 실험이 끝나면 결과 카드 자동 표시
+ *   #run-compare 같은 투입량 기준 결과 비교(교반 시간 · Wh · 가루 100g당 Wh)
+ *
+ * /api/live 가 없으면(인터넷 배포) 모두 숨깁니다. 아래 시뮬레이터는 건드리지 않습니다.
+ * 계산식은 metrics.js(순수 함수, 테스트 있음)에 있습니다.
  */
-const root = document.querySelector('#run-view');
-if (root) init(root);
+import { drawChart } from './chart.js';
+import {
+  MI_DEFAULTS, cumulativeWh, energyPer100g, mixingIndexAt, mixingIndexSeries, sensorBadge,
+} from './metrics.js';
+import { tweenNumber } from './ui.js';
 
-const CHANNELS = [
-  // 화면 표시만 3초 이동평균 + 소수 2자리 (ADC 0.003 V 떨림이 안 보이게). CSV 는 원래 값 그대로.
-  { key: 'turbidity_top', label: '상부 탁도', unit: 'V', digits: 2, color: '#36745e', fallback: 'turbidity_bottom', smooth: 3, minSpan: 0.2 },
-  { key: 'conductivity', label: '전도도', unit: 'V', digits: 2, color: '#2f5f8a', smooth: 3, minSpan: 0.2 },
-  { key: 'temp_c', label: '온도', unit: '°C', digits: 1, color: '#b84b23' },
-  { key: 'power_w', label: '모터 전력 (전압×전류)', unit: 'W', digits: 2, color: '#7a5a1f' },
-];
-const MATERIAL = { saltwater: '소금물', caco3: '탄산칼슘', caco3_top: '탄산칼슘(상부 탁도)' };
+const MATERIAL = { saltwater: '소금물', caco3: '탄산칼슘', caco3_top: '탄산칼슘(상부 탁도)', caco3_bottom: '탄산칼슘(하부 탁도)' };
+const MODE = { fixed: 'RUNNING', rule: 'RULE', ai: 'AI' };
 const DONE_TEXT = {
   AUTO_STOP_CONFIRMED: '다 섞여서 자동 정지',
   STOP_UNCONFIRMED: '정지 응답 없음 — 모터 확인',
   INTERRUPTED: '정지 버튼으로 멈춤',
   COMPLETED: '완료',
 };
+const REASON = {
+  mix_complete: '다 섞여서 자동 정지', fixed_time: '정해진 시간 끝', max_run_time: '최대 시간 안전 정지',
+  sensor_stale: '센서 끊김 안전 정지', manual_or_exit: '정지 버튼 (작업자)', no_material: '섞을 재료 없음(맑은 물)',
+};
+const COLOR = { mi: '#2c5544', turb: '#36745e', power: '#7a5a1f', temp: '#b84b23', cond: '#2f5f8a' };
+const TURB_SMOOTH_S = 3;
+const COND_FLOOR_V = 0.05;   // 전도도 선이 빠진 AI_2 는 0 V 근처 → '센서 대기'
 
 const esc = (text) => String(text ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmt = (value, digits) => (Number.isFinite(value) ? value.toFixed(digits) : '—');
@@ -72,25 +81,52 @@ export function smoothSeries(points, windowS) {
   return out;
 }
 
-function sparkline(points, color, height = 46, minSpan = 1e-6) {
-  if (points.length < 2) return `<svg class="rv-spark" viewBox="0 0 200 ${height}" aria-hidden="true"></svg>`;
+function sparkline(points, color, minSpan = 1e-6) {
+  const height = 34;
+  if (points.length < 2) return `<svg class="kpi-spark" viewBox="0 0 200 ${height}" aria-hidden="true"></svg>`;
   const t0 = points[0][0]; const t1 = points[points.length - 1][0] || t0 + 1;
   const st = stats(points); const span = Math.max(st.max - st.min, minSpan);
-  const mid = (st.max + st.min) / 2; st.min = mid - span / 2;
-  const step = Math.max(1, Math.floor(points.length / 300));
+  const lo = (st.max + st.min) / 2 - span / 2;
+  const step = Math.max(1, Math.floor(points.length / 200));
   const d = [];
   for (let i = 0; i < points.length; i += step) {
     const [t, v] = points[i];
     const x = ((t - t0) / Math.max(t1 - t0, 1e-6)) * 200;
-    const y = height - 3 - ((v - st.min) / span) * (height - 6);
+    const y = height - 3 - ((v - lo) / span) * (height - 6);
     d.push(`${d.length ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`);
   }
-  return `<svg class="rv-spark" viewBox="0 0 200 ${height}" preserveAspectRatio="none" aria-hidden="true">`
-    + `<path d="${d.join('')}" fill="none" stroke="${color}" stroke-width="1.8" vector-effect="non-scaling-stroke"/></svg>`;
+  return `<svg class="kpi-spark" viewBox="0 0 200 ${height}" preserveAspectRatio="none" aria-hidden="true">`
+    + `<path d="${d.join('')}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>`;
 }
 
-function init(el) {
-  const state = { lastId: null, lastStatus: null, shownResultFor: null, failures: 0 };
+const kpiRoot = document.querySelector('#kpi-bento');
+const viewRoot = document.querySelector('#run-view');
+const cmpRoot = document.querySelector('#run-compare');
+if (viewRoot) init();
+
+function init() {
+  const state = { lastId: null, lastStatus: null, shownResultFor: null, failures: 0, settings: null, cmpAt: 0 };
+  const kpi = buildKpis();
+  viewRoot.innerHTML = `<div class="rv-head"><span class="label" id="rv-title">실시간 그래프</span><span class="rv-badge" id="rv-badge">기록 없음</span></div>
+    <figure class="rv-chart-box">
+      <figcaption><span class="legend-dot" style="--c:${COLOR.mi}"></span>혼합 지수 추이 (%)</figcaption>
+      <canvas id="rv-chart-mi" class="rv-chart" role="img" aria-label="혼합 지수 추이 그래프"></canvas>
+    </figure>
+    <figure class="rv-chart-box">
+      <figcaption><span class="legend-dot" style="--c:${COLOR.turb}"></span>상부 탁도 (V, ${TURB_SMOOTH_S}초 평균)</figcaption>
+      <canvas id="rv-chart-turb" class="rv-chart rv-chart-sm" role="img" aria-label="상부 탁도 그래프"></canvas>
+    </figure>
+    <div id="rv-result"></div>`;
+  const chartMi = viewRoot.querySelector('#rv-chart-mi');
+  const chartTurb = viewRoot.querySelector('#rv-chart-turb');
+  const resultBox = viewRoot.querySelector('#rv-result');
+  let lastDraw = null;
+
+  function setHidden(hidden) {
+    viewRoot.hidden = hidden;
+    if (kpiRoot) kpiRoot.hidden = hidden;
+    if (cmpRoot && hidden) cmpRoot.hidden = true;
+  }
 
   async function tick() {
     let data;
@@ -101,99 +137,297 @@ function init(el) {
       state.failures = 0;
     } catch {
       state.failures += 1;
-      if (state.failures > 3) el.hidden = true;
+      if (state.failures > 3) setHidden(true);
       return schedule(5000);
     }
-    if (data?.mode !== 'sqlite') { el.hidden = true; return schedule(15000); }
-    el.hidden = false;
+    if (data?.mode !== 'sqlite') { setHidden(true); return schedule(15000); }
+    setHidden(false);
     render(data.live);
+    if (Date.now() - state.cmpAt > 20000) loadCompare();
     schedule(document.hidden ? 10000 : 1500);
   }
   function schedule(ms) { setTimeout(tick, ms); }
 
+  function miOptions() {
+    const s = state.settings ?? {};
+    const opts = {};
+    if (Number.isFinite(s.turbidity_max_range)) opts.turbAllowV = s.turbidity_max_range;
+    if (Number.isFinite(s.min_stir_seconds)) opts.minStirS = s.min_stir_seconds;
+    if (Number.isFinite(s.saturation_v)) opts.saturationV = s.saturation_v;
+    if (Number.isFinite(s.power_stable_range)) opts.powerStableRange = s.power_stable_range;
+    if (Number.isFinite(s.temp_min_stir_per_c)) opts.tempPerC = s.temp_min_stir_per_c;
+    if (Number.isFinite(s.temp_min_stir_max_extra_s)) opts.tempMaxExtraS = s.temp_min_stir_max_extra_s;
+    return opts;
+  }
+
   function render(run) {
     if (!run) {
-      el.innerHTML = '<div class="rv-head"><span class="label">실시간 센서</span><span class="rv-badge">기록 없음</span></div>'
-        + '<p class="rv-note">교반을 시작하면 여기에 센서 값이 바로 나옵니다.</p>';
+      paintKpis(kpi, null);
+      viewRoot.querySelector('#rv-title').textContent = '실시간 그래프';
+      viewRoot.querySelector('#rv-badge').textContent = '기록 없음';
+      resultBox.innerHTML = '<p class="rv-note">교반을 시작하면 혼합 지수와 센서 값이 바로 나옵니다.</p>';
+      lastDraw = null;
+      drawCharts();
       return;
     }
     const running = run.final_status === 'RUNNING';
-    const series = Object.fromEntries(CHANNELS.map((c) => {
-      let pts = seriesOf(run.samples, c.key);
-      if (!pts.length && c.fallback) pts = seriesOf(run.samples, c.fallback);
-      return [c.key, pts];
-    }));
-    const latestOf = (c) => run.latest?.[c.key]?.value ?? (c.fallback ? run.latest?.[c.fallback]?.value : null);
-
-    const tiles = CHANNELS.map((c) => {
-      const pts = smoothSeries(series[c.key], c.smooth);
-      const value = pts.length ? pts[pts.length - 1][1] : latestOf(c);
-      return `<div class="rv-tile" style="--c:${c.color}">
-        <span class="label">${c.label}${c.smooth ? ` <small>(${c.smooth}초 평균)</small>` : ''}</span>
-        <strong>${fmt(value, c.digits)}<span class="unit">${c.unit}</span></strong>
-        ${sparkline(pts, c.color, 46, c.minSpan)}
-      </div>`;
-    }).join('');
+    let turbRaw = seriesOf(run.samples, 'turbidity_top');
+    if (!turbRaw.length) turbRaw = seriesOf(run.samples, 'turbidity_bottom');
+    const series = {
+      turb: turbRaw,
+      power: seriesOf(run.samples, 'power_w'),
+      temp: seriesOf(run.samples, 'temp_c'),
+      cond: seriesOf(run.samples, 'conductivity'),
+    };
+    const end = Number.isFinite(run.elapsed_s) ? run.elapsed_s : 0;
+    const opts = miOptions();
+    const now = mixingIndexAt(series, end, opts);
+    const sm = run.summary ?? null;
+    const onPower = series.power;
+    const liveWh = cumulativeWh(onPower);
+    const wh = !running && Number.isFinite(sm?.energy_wh) ? sm.energy_wh : liveWh;
+    const latest = (key, pts) => {
+      if (pts.length) return pts[pts.length - 1][1];
+      const v = run.latest?.[key]?.value;
+      return Number.isFinite(v) ? v : null;
+    };
+    const turbSmooth = smoothSeries(series.turb, TURB_SMOOTH_S);
+    paintKpis(kpi, {
+      running,
+      mi: now,
+      power: running ? latest('power_w', series.power) : (Number.isFinite(sm?.power_avg_w) ? sm.power_avg_w : latest('power_w', series.power)),
+      powerIsAvg: !running && Number.isFinite(sm?.power_avg_w),
+      wh,
+      turb: turbSmooth.length ? turbSmooth[turbSmooth.length - 1][1] : latest('turbidity_top', []),
+      temp: latest('temp_c', series.temp),
+      cond: latest('conductivity', series.cond),
+      sparks: { power: series.power, turb: turbSmooth, temp: series.temp, cond: series.cond },
+    });
 
     const phase = phaseOf(run.events);
-    const badge = !running ? '정지'
-      : phase === 'recheck' ? `멈추고 확인 중 · ${clock(run.elapsed_s)}`
-        : phase === 'restir' ? `덜 섞임 → 다시 교반 · ${clock(run.elapsed_s)}`
-          : `교반 중 · ${clock(run.elapsed_s)}`;
-    const head = `<div class="rv-head"><span class="label">${running ? '실시간 센서' : '지난 실험 센서'}</span>
-      <span class="rv-badge" data-run="${running ? (phase === 'recheck' ? 'check' : 'on') : 'off'}">${badge}</span></div>`;
+    viewRoot.querySelector('#rv-title').textContent = running ? '실시간 그래프' : '지난 실험 그래프';
+    const badge = viewRoot.querySelector('#rv-badge');
+    badge.textContent = !running ? '정지'
+      : phase === 'recheck' ? `멈추고 확인 중 · ${clock(end)}`
+        : phase === 'restir' ? `덜 섞임 → 다시 교반 · ${clock(end)}`
+          : `교반 중 · ${clock(end)}`;
+    badge.dataset.run = running ? (phase === 'recheck' ? 'check' : 'on') : 'off';
 
-    let result = '';
-    if (!running) result = resultCard(run, series);
-    el.innerHTML = head + `<div class="rv-tiles">${tiles}</div>` + result;
+    lastDraw = {
+      end: Math.max(end, 10),
+      mi: mixingIndexSeries(series, end, opts).map(([t, v]) => ({ elapsed_s: t, mixing_index: v })),
+      turb: turbSmooth.map(([t, v]) => ({ elapsed_s: t, turbidity: v })),
+    };
+    drawCharts();
 
-    // 방금 끝난 실험이면 결과 칸으로 스크롤해 '자동으로 빡' 보여 줍니다.
+    if (running) {
+      if (resultBox.innerHTML) { resultBox.innerHTML = ''; delete resultBox.dataset.for; }
+    } else if (resultBox.dataset.for !== `${run.id}:${sm ? 1 : 0}`) {
+      resultBox.innerHTML = resultCard(run, series, wh, now);
+      resultBox.dataset.for = `${run.id}:${sm ? 1 : 0}`;
+    }
+
+    // 방금 끝난 실험이면 결과 칸을 보여 주고 비교표를 새로 읽습니다.
     const justFinished = state.lastId === run.id && state.lastStatus === 'RUNNING' && !running;
     state.lastId = run.id; state.lastStatus = run.final_status;
     if (justFinished && state.shownResultFor !== run.id) {
       state.shownResultFor = run.id;
-      el.querySelector('.rv-result')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      el.querySelector('.rv-result')?.classList.add('rv-flash');
+      resultBox.querySelector('.rv-result')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      resultBox.querySelector('.rv-result')?.classList.add('rv-flash');
+      setTimeout(loadCompare, 1500);
     }
   }
 
-  function resultCard(run, series) {
+  function drawCharts() {
+    const d = lastDraw;
+    const end = d?.end ?? 60;
+    drawChart(chartMi, [{ samples: d?.mi ?? [], color: COLOR.mi }], {
+      key: 'mixing_index', unit: '%', min: 0, max: end, formatTime: clock, yMin: 0, yMax: 100,
+      fill: ['#d5e4da', '#f4f8f5'], emptyText: '교반을 시작하면 혼합 지수가 그려집니다',
+    });
+    drawChart(chartTurb, [{ samples: d?.turb ?? [], color: COLOR.turb }], {
+      key: 'turbidity', unit: 'V', min: 0, max: end, formatTime: clock,
+      fill: ['#dcebe2', '#f7faf8'], emptyText: '상부 탁도 값 대기',
+    });
+  }
+  window.addEventListener('resize', () => requestAnimationFrame(drawCharts), { passive: true });
+
+  function resultCard(run, series, wh, mi) {
     const stopEv = (run.events ?? []).find((e) => e.code === 'stop_requested');
     const cand = (run.events ?? []).find((e) => e.code === 'candidate');
-    const reason = stopEv?.detail || DONE_TEXT[run.final_status] || run.final_status || '—';
-    const rows = CHANNELS.map((c) => {
-      const st = stats(series[c.key]);
-      return `<tr><th>${c.label}</th><td>${st ? fmt(st.avg, c.digits) : '—'}</td><td>${st ? fmt(st.min, c.digits) : '—'} ~ ${st ? fmt(st.max, c.digits) : '—'}</td><td>${st ? fmt(st.last, c.digits) : '—'}</td><td>${c.unit}</td></tr>`;
-    }).join('');
-    const power = stats(series.power_w);
     const sm = run.summary ?? null;
-    // 끝난 뒤 요약(run_summary)이 있으면 그 값, 없으면 화면 샘플로 대략 계산
+    const reason = REASON[sm?.stop_reason] || stopEv?.detail || DONE_TEXT[run.final_status] || run.final_status || '—';
     const onS = Number.isFinite(sm?.on_s) ? sm.on_s : (run.elapsed_s || 0);
-    const wh = Number.isFinite(sm?.energy_wh) ? sm.energy_wh : (power ? (power.avg * onS) / 3600 : null);
-    const joule = Number.isFinite(sm?.energy_j) ? sm.energy_j : (wh !== null ? wh * 3600 : null);
-    const avgW = Number.isFinite(sm?.power_avg_w) ? sm.power_avg_w : (power ? power.avg : null);
-    const maxW = Number.isFinite(sm?.power_max_w) ? sm.power_max_w : (power ? power.max : null);
-    const est = sm && sm.energy_measured === false ? ' (정격 전력으로 추정)' : '';
-    const energy = wh !== null ? `
-        <div><dt>모터 켜진 시간</dt><dd>${clock(onS)}</dd></div>
-        <div><dt>총 사용 전력량</dt><dd>${wh.toFixed(3)} Wh${est}</dd></div>
-        <div><dt>전력 총합 (W×초)</dt><dd>${joule.toFixed(0)} J</dd></div>
-        <div><dt>평균 / 최대 전력</dt><dd>${avgW !== null ? avgW.toFixed(2) : '—'} / ${maxW !== null ? maxW.toFixed(2) : '—'} W</dd></div>` : '';
+    const est = sm && sm.energy_measured === false ? ' (추정)' : '';
+    const per100 = energyPer100g(wh, Number(sm?.solute_g));
+    const fusion = sm?.fusion ?? {};
+    const amount = sm && (sm.water_l != null || sm.solute_g != null)
+      ? `물 ${sm.water_l ?? '—'} L · 가루 ${sm.solute_g ?? '—'} g` : '—';
     return `<div class="rv-result" role="status">
-      <div class="rv-head"><span class="label">실험 결과 (자동 표시)</span>
+      <div class="rv-head"><span class="label">실험 결과</span>
         <a class="rv-csv" href="/api/csv?id=${encodeURIComponent(run.id)}">CSV 받기</a></div>
       <dl class="rv-facts">
-        <div><dt>재료</dt><dd>${esc(MATERIAL[run.material] ?? run.material)}</dd></div>
-        <div><dt>교반 시간</dt><dd>${clock(run.elapsed_s)}</dd></div>
-        <div><dt>완료 판정</dt><dd>${cand && Number.isFinite(cand.elapsed_s) ? `${clock(cand.elapsed_s)} 에 다 섞임` : '판정 없음'}</dd></div>
+        <div><dt>재료 · 양</dt><dd>${esc(MATERIAL[run.material] ?? run.material)} · ${esc(amount)}</dd></div>
+        <div><dt>모드</dt><dd>${esc(MODE[sm?.control_mode] ?? '—')}</dd></div>
+        <div><dt>모터 켜진 시간</dt><dd>${clock(onS)}</dd></div>
+        <div><dt>다 섞임 판정</dt><dd>${cand && Number.isFinite(cand.elapsed_s) ? clock(cand.elapsed_s) : '판정 없음'}</dd></div>
         <div><dt>멈춘 이유</dt><dd>${esc(reason)}</dd></div>
+        <div><dt>혼합 지수 (끝)</dt><dd>${mi?.value != null ? `${fmt(mi.value, 0)} %` : '—'}</dd></div>
+        <div><dt>총 사용 전력량</dt><dd>${fmt(wh, 3)} Wh${est}</dd></div>
+        <div class="rv-em"><dt>에너지 효율</dt><dd>${per100 !== null ? `${per100.toFixed(3)} Wh / 100 g` : '— (가루 0 g)'}</dd></div>
+        ${Number.isFinite(fusion.effective_min_stir_s) ? `<div><dt>최소 교반 (온도 보정)</dt><dd>${fmt(fusion.effective_min_stir_s, 1)} 초${Number.isFinite(fusion.temp_c) ? ` · ${fmt(fusion.temp_c, 1)} °C` : ''}</dd></div>` : ''}
         <div><dt>다시 교반</dt><dd>${(run.events ?? []).filter((e) => e.code === 'restir_started').length}회</dd></div>
-        ${energy}
       </dl>
-      <table class="rv-table"><thead><tr><th></th><th>평균</th><th>범위</th><th>마지막</th><th></th></tr></thead><tbody>${rows}</tbody></table>
-      <p class="rv-note">전체 기록 비교는 <a href="/results">실험 기록</a> 화면에 있습니다.</p>
     </div>`;
   }
 
+  /* ── 결과 비교 (같은 투입량 기준) ─────────────────────────────────── */
+  async function loadCompare() {
+    state.cmpAt = Date.now();
+    try {
+      const res = await fetch('/api/results', { cache: 'no-store', signal: AbortSignal.timeout(6000) });
+      if (!res.ok) throw new Error(String(res.status));
+      const data = await res.json();
+      state.settings = data.settings ?? null;
+      renderCompare(data.compare ?? []);
+    } catch {
+      if (cmpRoot) cmpRoot.hidden = true;
+    }
+  }
+
+  function renderCompare(items) {
+    if (!cmpRoot) return;
+    const item = items.find((c) => c.material === 'caco3_top') ?? items.find((c) => c.material === 'caco3') ?? items[0];
+    cmpRoot.hidden = false;
+    if (!item) {
+      cmpRoot.innerHTML = `<div class="rv-head"><span class="label">결과 비교</span><a class="rv-csv" href="/results">실험 기록</a></div>
+        <p class="rv-note">RUNNING(작업자 판단) 한 번과 RULE 또는 AI 한 번을 같은 양으로 돌리면 여기서 비교됩니다.</p>`;
+      return;
+    }
+    const modes = ['fixed', 'rule', 'ai'];
+    const cell = (m, fn) => `<td>${item[m] ? fn(item[m]) : '—'}</td>`;
+    const per100 = (r) => {
+      const v = Number.isFinite(r.wh_per_100g) ? r.wh_per_100g : energyPer100g(r.energy_wh, r.solute_g);
+      return v === null ? '—' : `${v.toFixed(3)}`;
+    };
+    const vs = (m) => {
+      if (m === 'fixed') return item.fixed ? '기준' : '—';
+      const v = item.vs?.[m];
+      if (!v) return '—';
+      const word = (x) => (x === null || x === undefined ? '—' : `${Math.abs(x).toFixed(1)}% ${x >= 0 ? '↓' : '↑'}`);
+      return `시간 ${word(v.time_saved_pct)} · 전력 ${word(v.energy_saved_pct)}`;
+    };
+    const a = item.amount ?? {};
+    const amountText = a.water_l != null || a.solute_g != null ? `물 ${a.water_l ?? '—'} L · 가루 ${a.solute_g ?? '—'} g 기준` : '투입량 미입력';
+    const warn = item.amount_mismatch ? '<p class="rv-warn">넣은 양이 다른 실험이 섞여 있어요 (참고용 비교)</p>' : '';
+    const headline = Number.isFinite(item.energy_saved_pct)
+      ? `<p class="cmp-headline"><strong>${Math.abs(item.energy_saved_pct).toFixed(1)}%</strong> ${item.energy_saved_pct >= 0 ? '전력 절약' : '전력 더 씀'} <span>RUNNING 대비 · ${item.vs?.rule ? 'RULE' : 'AI'}</span></p>` : '';
+    cmpRoot.innerHTML = `<div class="rv-head"><span class="label">결과 비교 · ${esc(MATERIAL[item.material] ?? item.material)}</span>
+        <a class="rv-csv" href="/results">실험 기록 →</a></div>
+      <p class="rv-note">${esc(amountText)} · 모드마다 최근 1회</p>${warn}${headline}
+      <table class="cmp-table"><thead><tr><th></th>${modes.map((m) => `<th>${MODE[m]}</th>`).join('')}</tr></thead><tbody>
+        <tr><th>교반 시간</th>${modes.map((m) => cell(m, (r) => clock(r.on_s))).join('')}</tr>
+        <tr><th>사용 전력량 (Wh)</th>${modes.map((m) => cell(m, (r) => fmt(r.energy_wh, 3))).join('')}</tr>
+        <tr class="cmp-em"><th>가루 100g당 (Wh)</th>${modes.map((m) => cell(m, per100)).join('')}</tr>
+        <tr><th>RUNNING 대비</th>${modes.map((m) => `<td>${vs(m)}</td>`).join('')}</tr>
+      </tbody></table>`;
+  }
+
+  loadCompare();
   tick();
+}
+
+/* ── KPI 카드: 한 번 만들고 숫자만 바꿉니다(데모 영상에서 깜빡임 없음) ───────── */
+function buildKpis() {
+  if (!kpiRoot) return null;
+  kpiRoot.innerHTML = `
+    <article class="kpi kpi-hero">
+      <div class="kpi-top"><span class="kpi-label">혼합 지수 <small>Mixing Index</small></span><span class="kpi-chip" data-k="state">대기</span></div>
+      <strong class="kpi-value"><span data-k="mi">—</span><span class="kpi-unit">%</span></strong>
+      <span class="kpi-meter" aria-hidden="true"><i data-k="meter"></i></span>
+      <ul class="kpi-parts">
+        <li>탁도 안정 <b data-k="p-turb">—</b></li>
+        <li>전력 안정 <b data-k="p-power">—</b></li>
+        <li>최소 교반 <b data-k="p-time">—</b></li>
+      </ul>
+    </article>
+    <article class="kpi" style="--c:${COLOR.power}">
+      <span class="kpi-label" data-k="power-label">실시간 전력</span>
+      <strong class="kpi-value"><span data-k="power">—</span><span class="kpi-unit">W</span></strong>
+      <span class="kpi-sub">누적 <b data-k="wh">—</b> Wh</span>
+      <span data-k="spark-power"></span>
+    </article>
+    <article class="kpi" style="--c:${COLOR.turb}">
+      <span class="kpi-label">상부 탁도 <small>${TURB_SMOOTH_S}초 평균</small></span>
+      <strong class="kpi-value"><span data-k="turb">—</span><span class="kpi-unit">V</span></strong>
+      <span class="kpi-sub" data-k="turb-sub">10초 흔들림 —</span>
+      <span data-k="spark-turb"></span>
+    </article>
+    <article class="kpi" style="--c:${COLOR.temp}">
+      <span class="kpi-label">온도</span>
+      <strong class="kpi-value"><span data-k="temp">—</span><span class="kpi-unit">°C</span></strong>
+      <span class="kpi-sub" data-k="temp-sub">최소 교반 —</span>
+      <span data-k="spark-temp"></span>
+    </article>
+    <article class="kpi kpi-cond" data-waiting="true" style="--c:${COLOR.cond}">
+      <div class="kpi-top"><span class="kpi-label">전도도</span><span class="kpi-badge" data-k="cond-badge">센서 대기</span></div>
+      <strong class="kpi-value"><span data-k="cond">—</span><span class="kpi-unit">V</span></strong>
+      <span data-k="spark-cond"></span>
+    </article>`;
+  const q = (k) => kpiRoot.querySelector(`[data-k="${k}"]`);
+  return {
+    mi: q('mi'), meter: q('meter'), state: q('state'), pTurb: q('p-turb'), pPower: q('p-power'), pTime: q('p-time'),
+    power: q('power'), powerLabel: q('power-label'), wh: q('wh'), turb: q('turb'), turbSub: q('turb-sub'),
+    temp: q('temp'), tempSub: q('temp-sub'), cond: q('cond'), condBadge: q('cond-badge'),
+    condCard: kpiRoot.querySelector('.kpi-cond'),
+    spark: { power: q('spark-power'), turb: q('spark-turb'), temp: q('spark-temp'), cond: q('spark-cond') },
+  };
+}
+
+/** 숫자는 부드럽게, 값이 없으면 연한 '--' (센서 미수신이 화면에서 바로 보이게). */
+function showNumber(node, value, digits) {
+  if (Number.isFinite(value)) {
+    node.removeAttribute('data-empty');
+    tweenNumber(node, value, { digits });
+  } else {
+    tweenNumber(node, NaN);
+    node.textContent = '--';
+    node.setAttribute('data-empty', '');
+  }
+}
+
+const pct = (score) => (Number.isFinite(score) ? `${Math.round(score * 100)}%` : '—');
+
+function paintKpis(k, v) {
+  if (!k) return;
+  const mi = v?.mi?.value;
+  showNumber(k.mi, mi, 0);
+  k.meter.style.transform = `scaleX(${Number.isFinite(mi) ? mi / 100 : 0})`;
+  k.state.textContent = !v ? '대기' : v.running ? (mi >= 90 ? '거의 다 섞임' : '교반 중') : '정지';
+  k.state.dataset.on = v?.running ? 'true' : 'false';
+  k.pTurb.textContent = v?.mi?.turb?.saturated ? '포화' : pct(v?.mi?.turb?.score);
+  k.pPower.textContent = pct(v?.mi?.power?.score);
+  k.pTime.textContent = pct(v?.mi?.time?.score);
+
+  k.powerLabel.textContent = v && !v.running && v.powerIsAvg ? '평균 전력' : '실시간 전력';
+  showNumber(k.power, v?.power, 2);
+  k.wh.textContent = fmt(v?.wh, 3);
+  showNumber(k.turb, v?.turb, 2);
+  const t = v?.mi?.turb;
+  k.turbSub.textContent = t?.saturated ? '포화 — 전력으로 판단'
+    : Number.isFinite(t?.range) ? `10초 흔들림 ${t.range.toFixed(3)} V` : '10초 흔들림 —';
+  showNumber(k.temp, v?.temp, 1);
+  const eff = v?.mi?.time?.effectiveS;
+  k.tempSub.textContent = Number.isFinite(eff) ? `최소 교반 ${eff.toFixed(1)}초` : `최소 교반 ${MI_DEFAULTS.minStirS}초`;
+
+  const badge = sensorBadge(v?.cond, COND_FLOOR_V);
+  k.condCard.dataset.waiting = String(badge.waiting);
+  k.condBadge.textContent = badge.text;
+  showNumber(k.cond, badge.waiting ? null : v.cond, 2);
+
+  const spark = (node, pts, color, minSpan) => { node.innerHTML = sparkline(pts ?? [], color, minSpan); };
+  spark(k.spark.power, v?.sparks?.power, COLOR.power, 0.5);
+  spark(k.spark.turb, v?.sparks?.turb, COLOR.turb, 0.2);
+  spark(k.spark.temp, v?.sparks?.temp, COLOR.temp, 1);
+  spark(k.spark.cond, v?.sparks?.cond, COLOR.cond, 0.2);
 }

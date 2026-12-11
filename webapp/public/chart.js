@@ -3,7 +3,9 @@ const tickLabel = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 1 });
 /** 캔버스마다 마지막으로 맞춘 픽셀 크기를 기억해, 매 프레임 재할당(전체 지우기·버퍼 생성)을 피합니다. */
 const sizes = new WeakMap();
 
-export function drawChart(canvas, series, { key, unit, min, max, formatTime, cursor, emptyText = '유효한 측정값 없음' }) {
+export function drawChart(canvas, series, {
+  key, unit, min, max, formatTime, cursor, emptyText = '유효한 측정값 없음', yMin, yMax, fill,
+}) {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
   if (!width || !height) return;
@@ -29,9 +31,11 @@ export function drawChart(canvas, series, { key, unit, min, max, formatTime, cur
   const span = Math.max(hi - lo, 1);
   const rawStep = span / 4;
   const magnitude = 10 ** Math.floor(Math.log10(rawStep));
-  const step = [1, 2, 2.5, 5, 10].find((value) => value * magnitude >= rawStep) * magnitude;
-  const lower = values.length ? Math.floor(lo / step) * step : 0;
-  const upper = values.length ? Math.max(lower + step, Math.ceil(hi / step) * step) : 1;
+  const fixed = Number.isFinite(yMin) && Number.isFinite(yMax) && yMax > yMin;   // 예: 혼합 지수 0~100 %
+  const step = fixed ? (yMax - yMin) / 4
+    : [1, 2, 2.5, 5, 10].find((value) => value * magnitude >= rawStep) * magnitude;
+  const lower = fixed ? yMin : values.length ? Math.floor(lo / step) * step : 0;
+  const upper = fixed ? yMax : values.length ? Math.max(lower + step, Math.ceil(hi / step) * step) : 1;
   const left = width < 400 ? 36 : 46;
   const right = width - 18;
   const top = 24;
@@ -96,8 +100,8 @@ export function drawChart(canvas, series, { key, unit, min, max, formatTime, cur
     for (const points of segments) {
       if (series.length === 1 && points.length > 1) {
         const gradient = ctx.createLinearGradient(0, top, 0, bottom);
-        gradient.addColorStop(0, '#f4dacb');
-        gradient.addColorStop(1, '#fdf7f2');
+        gradient.addColorStop(0, fill?.[0] ?? '#f4dacb');
+        gradient.addColorStop(1, fill?.[1] ?? '#fdf7f2');
         ctx.beginPath();
         ctx.moveTo(points[0][0], bottom);
         for (const point of points) ctx.lineTo(...point);

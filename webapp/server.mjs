@@ -24,6 +24,8 @@ const files = new Map([
   ['/sensors.js', ['sensors.js', 'text/javascript; charset=utf-8']],
   ['/engine.js', ['engine.js', 'text/javascript; charset=utf-8']],
   ['/ui.js', ['ui.js', 'text/javascript; charset=utf-8']],
+  ['/runview.js', ['runview.js', 'text/javascript; charset=utf-8']],
+  ['/metrics.js', ['metrics.js', 'text/javascript; charset=utf-8']],
 ]);
 
 /* ── 내장 모의 데이터(--demo) ───────────────────────────────────────────── */
