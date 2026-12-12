@@ -190,6 +190,47 @@ class AutoControlTests(unittest.TestCase):
         self.assertEqual(pwm.stops, 1)
         self.assertEqual([e[1].get("reason") for e in db.events][0], "sensor_stale")
 
+    def _running(self, pwm=None):
+        clock, db = Clock(), FakeDb()
+        pwm = pwm or Pwm()
+        settings = control_settings({"control": {"stale_decision_s": 15, "after_stop_record_s": 5}})
+        control = AutoControl(pwm=pwm, db=db, settings=settings, clock=clock, log=lambda _m: None)
+        control.begin("b1", {"control_mode": "fixed", "material": "caco3_top", "target_rpm_pct": 60})
+        return control, clock, db, pwm
+
+    def test_running_keeps_going_when_sensor_record_stalls(self):
+        control, clock, db, pwm = self._running()
+        for _ in range(60):           # 60초 동안 판정 기록이 안 늘어도
+            clock.t += 1.0
+            self.assertIsNone(control.step())
+        self.assertEqual(pwm.stops, 0)
+        self.assertFalse(control.stop_sent)
+        self.assertEqual([e[0] for e in db.events].count("sensor_stale_warn"), 1)
+        db.seq += 1
+        clock.t += 1.0
+        control.step()
+        self.assertIn("sensor_back", [e[0] for e in db.events])
+
+    def test_motor_on_is_resent_while_running_but_not_when_paused(self):
+        pwm = Pwm()
+        pwm.keeps = 0
+        def keep():
+            pwm.keeps += 1
+            return True
+        pwm.keepalive = keep
+        control, clock, db, _ = self._running(pwm)
+        for _ in range(20):
+            clock.t += 1.0
+            db.seq += 1
+            control.step()
+        self.assertEqual(pwm.keeps, 4)                 # 5초마다
+        control.pause()
+        for _ in range(20):
+            clock.t += 1.0
+            db.seq += 1
+            control.step()
+        self.assertEqual(pwm.keeps, 4)                 # 일시정지 중엔 안 켬
+
     def test_failed_stop_is_marked_and_retried_once_at_finish(self):
         agent, clock, db, pwm, queue, _ = build("rule", stop_ok=False)
         db.candidate = {"verified": True}
@@ -295,7 +336,9 @@ class AdamDoTests(unittest.TestCase):
             clock.t += 1
             db.seq += 1
             ctl.step()
-        self.assertEqual(client.calls, [])               # 감속 쓰기 없음
+        self.assertTrue(all(c[1] is True for c in client.calls))   # 감속 쓰기 없음(켜기 유지만)
+        self.assertEqual(len(client.calls), 6)                     # 5초마다 켜기 다시 보냄
+        client.calls.clear()
         db.candidate = {"verified": True}
         clock.t += 1
         db.seq += 1

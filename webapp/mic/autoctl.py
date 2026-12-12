@@ -46,7 +46,8 @@ DEFAULT_CONTROL = {
     "cruise_pct": 50,           # ai: Njs 근처로 감속
     "boost_seconds": 20.0,      # ai: 빠르게 도는 최대 시간
     "max_run_seconds": 600.0,   # RULE/AI 는 이 시간이 지나면 정지(RUNNING 은 작업자가 멈춤 — fixed_max_run=true 면 RUNNING 도)
-    "stale_decision_s": 15.0,   # 판정 기록이 이만큼 멈추면 정지(ADAM 통신 끊김 등)
+    "stale_decision_s": 15.0,   # 판정 기록이 이만큼 멈추면 정지(ADAM 통신 끊김 등). RUNNING 은 경고만(작업자가 멈춤)
+    "motor_keepalive_s": 5.0,   # 모터가 켜져 있어야 할 때 이 간격으로 '켜기'를 다시 보냄(ADAM 이 혼자 꺼도 다시 켬). 0 = 끔
     "after_stop_record_s": 5.0, # 정지 후 센서 기록을 조금 더 남기는 시간
     "stop_on_unverified": True, # 임계값 미검증 판정이어도 정지(전시용)
     # 멈춘 뒤 다시 확인(rule/ai): 멈추고 recheck_seconds 동안 판정 센서를 지켜보다가
@@ -111,6 +112,9 @@ NULLABLE_CONTROL = {"ai_max_restirs", "clear_water_v", "turb_rel_ratio", "satura
 FUSION_W_TURB = 0.6                     # 통합 지수 가중치(승인값)
 FUSION_W_POWER = 0.4
 EV_NO_MATERIAL = "no_material"
+EV_SENSOR_STALE_WARN = "sensor_stale_warn"
+EV_SENSOR_BACK = "sensor_back"
+EV_KEEPALIVE_FAILED = "motor_keepalive_failed"
 EV_ML_STOP = "ml_stop"
 EV_ML_MISSING = "ml_missing"
 EV_PAUSED = "paused"
@@ -359,6 +363,8 @@ class AutoControl:
         self.stopped_at = None  # type: Optional[float]
         self.last_seq = None  # type: Optional[int]
         self.last_seq_change = 0.0
+        self.stale_warned = False
+        self.last_keepalive = None  # type: Optional[float]
         self.last_temp_t = None  # type: Optional[float]
         self.material = None  # type: Optional[str]
         self.candidate_at = None  # type: Optional[float]
@@ -428,6 +434,8 @@ class AutoControl:
                 self._log("설정 다시 읽기 실패(이전 값 사용): {}".format(error))
         self.started = self._clock()
         self.last_seq_change = self.started
+        self.stale_warned = False
+        self.last_keepalive = self.started
         if self.mode == "ai":
             try:
                 import mlstop
@@ -695,6 +703,22 @@ class AutoControl:
         self._stop("mix_complete", dict(self.ref_detail, by="reference", hold_s=round(now - self.ref_ok_since, 1)))
         return True
 
+    def _running_manual(self) -> bool:
+        """RUNNING(작업자 판단) 본 실험: 맹물·기준이 아닌 fixed 모드."""
+        return self.mode == "fixed" and not self.purpose and not self.s.get("fixed_auto_stop")
+
+    def _keep_motor_on(self, now: float) -> None:
+        """모터가 돌아야 하는 동안 '켜기'를 주기적으로 다시 보냄(ADAM DO 가 혼자 꺼지는 것 방지)."""
+        every = float(self.s.get("motor_keepalive_s") or 0.0)
+        keep = getattr(self.pwm, "keepalive", None)
+        if every <= 0 or keep is None or self.paused or (self.stop_sent and self.phase != "restir"):
+            return
+        if self.last_keepalive is not None and now - self.last_keepalive < every:
+            return
+        self.last_keepalive = now
+        if not keep():
+            self.db.add_event(self.batch_id, EV_KEEPALIVE_FAILED, now - self.started, {})
+
     def _recheck_s(self) -> float:
         if self.mode == "ai" and self.s.get("ai_recheck_seconds") is not None:
             return float(self.s["ai_recheck_seconds"])
@@ -791,6 +815,9 @@ class AutoControl:
         if seq != self.last_seq:
             self.last_seq = seq
             self.last_seq_change = now
+            if self.stale_warned:
+                self.stale_warned = False
+                self.db.add_event(self.batch_id, EV_SENSOR_BACK, now - self.started, {})
         self._record_temp(seq)
         self._record_power(seq)
         if not self.stop_sent:
@@ -803,6 +830,7 @@ class AutoControl:
                                 or self.mode == "settle") else 1.0, "")
         if self.mode == "settle":
             return self._settle_step(now)
+        self._keep_motor_on(now)
 
         if self.paused:
             if self.purpose == "reference" and not self.stop_sent:
@@ -861,6 +889,12 @@ class AutoControl:
                                             "since_t0_s": cand.get("since_t0_s")})
         elif self._max_run_applies() and elapsed - self.pause_total_s >= float(self.s["max_run_seconds"]):
             self._stop("max_run_time", {"limit_s": self.s["max_run_seconds"]})
+        elif now - self.last_seq_change >= float(self.s["stale_decision_s"]) and self._running_manual():
+            if not self.stale_warned:             # RUNNING: 작업자가 멈출 때까지 계속 돎 — 기록만 남김
+                self.stale_warned = True
+                self.db.add_event(self.batch_id, EV_SENSOR_STALE_WARN, elapsed,
+                                  {"no_decision_s": round(now - self.last_seq_change, 1)})
+                self._log("센서 기록이 {:.0f}초째 멈춤 — RUNNING 이라 계속 돕니다".format(now - self.last_seq_change))
         elif now - self.last_seq_change >= float(self.s["stale_decision_s"]):
             self._stop("sensor_stale", {"no_decision_s": round(now - self.last_seq_change, 1)})
         elif self.mode == "ai" and not self.slowed and getattr(self.pwm, "can_vary_speed", True) and (
@@ -1757,6 +1791,10 @@ class AdamDoDriver:
             self._log("ADAM 코일 {} 켜기 (모터 ON)".format(self.coil))
             return 100
         return None
+
+    def keepalive(self) -> bool:
+        """켜진 상태를 다시 씀(같은 값이라 모터는 그대로). ADAM 이 혼자 DO 를 꺼도 다시 켜짐."""
+        return self._write_once(self.on_value)
 
     def stop(self) -> bool:
         # 먼저 바로 끄기를 보냅니다(센서 읽기는 계속 → 멈춘 뒤 확인 가능).
