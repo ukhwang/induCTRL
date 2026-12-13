@@ -157,7 +157,7 @@ def _amount(v: Any) -> Optional[float]:
 
 def interpolate_reference(refs: Any, water_l: Any, solute_g: Any) -> Optional[Dict[str, Any]]:
     """같은 양 기준값이 없을 때: 같은 물 양에서 바로 아래·위 가루 양 기준값을 직선으로 이음(밖으로 늘리지는 않음).
-    예) 0.2 g 2.40 V, 0.5 g 1.90 V → 0.3 g 2.233 V. drift 도 같은 비율. n = 두 기준 중 적은 횟수."""
+    예) 0.2 g 2.40 V, 0.5 g 1.90 V → 0.3 g 2.233 V. drift·noise 도 같은 비율. n = 두 기준 중 적은 횟수."""
     w, g = _amount(water_l), _amount(solute_g)
     if w is None or not g or not isinstance(refs, list):
         return None
@@ -175,11 +175,12 @@ def interpolate_reference(refs: Any, water_l: Any, solute_g: Any) -> Optional[Di
     out = {"water_l": a.get("water_l"), "solute_g": solute_g, "interpolated": True, "from_g": [lo[0], hi[0]],
            "turb_v": round(float(a["turb_v"]) + k * (float(b["turb_v"]) - float(a["turb_v"])), 4),
            "n": min(int(a.get("n") or 0), int(b.get("n") or 0))}
-    da, db = a.get("drift_v"), b.get("drift_v")
-    if isinstance(da, (int, float)) and isinstance(db, (int, float)):
-        out["drift_v"] = round(float(da) + k * (float(db) - float(da)), 4)
-    elif isinstance(da, (int, float)) or isinstance(db, (int, float)):
-        out["drift_v"] = float(da if isinstance(da, (int, float)) else db)
+    for key in ("drift_v", "noise_v"):   # 멈춘 뒤 변화 · 다 섞였을 때 흔들림도 같은 비율
+        da, db = a.get(key), b.get(key)
+        if isinstance(da, (int, float)) and isinstance(db, (int, float)):
+            out[key] = round(float(da) + k * (float(db) - float(da)), 4)
+        elif isinstance(da, (int, float)) or isinstance(db, (int, float)):
+            out[key] = float(da if isinstance(da, (int, float)) else db)
     return out
 
 

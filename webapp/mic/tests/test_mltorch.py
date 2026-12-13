@@ -67,8 +67,8 @@ class AugmentTests(unittest.TestCase):
 
 
 class InterpolateTests(unittest.TestCase):
-    REFS = [{"water_l": 1.0, "solute_g": 0.2, "turb_v": 2.4, "drift_v": 0.02, "n": 3},
-            {"water_l": 1.0, "solute_g": 0.5, "turb_v": 1.9, "drift_v": 0.05, "n": 4},
+    REFS = [{"water_l": 1.0, "solute_g": 0.2, "turb_v": 2.4, "drift_v": 0.02, "noise_v": 0.01, "n": 3},
+            {"water_l": 1.0, "solute_g": 0.5, "turb_v": 1.9, "drift_v": 0.05, "noise_v": 0.04, "n": 4},
             {"water_l": 2.0, "solute_g": 0.3, "turb_v": 9.0, "n": 3}]
 
     def test_between_neighbours(self):
@@ -77,6 +77,7 @@ class InterpolateTests(unittest.TestCase):
         self.assertEqual(r["from_g"], [0.2, 0.5])
         self.assertAlmostEqual(r["turb_v"], 2.4 - 0.5 / 3, places=3)
         self.assertAlmostEqual(r["drift_v"], 0.03, places=3)
+        self.assertAlmostEqual(r["noise_v"], 0.02, places=3)
         self.assertEqual(r["n"], 3)
 
     def test_no_extrapolation_and_exact_wins(self):

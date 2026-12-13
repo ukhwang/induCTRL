@@ -40,7 +40,7 @@ DEFAULT_CONTROL = {
     "ref_settle_min_s": 30.0,   # 기준 모드: 멈춘 뒤 30초 변화(drift)를 재야 하므로 최소 이만큼은 기다림
     "settle_plateau_s": 20.0,   # 가라앉음 = 최근 20초 탁도 변화(최대−최소)가
     "settle_plateau_v": 0.02,   #   0.02 V 아래(더 안 변함). 고운 탄산칼슘은 맹물 값까지 안 내려가서 이걸로 봄
-    "timed_seconds": 600.0,     # 고정 시간(10분, 비교 기준)(TIMED) 비교 모드: [가루 넣음](없으면 START) 뒤 이 시간 돌리고 정지 → 30초 확인
+    "timed_seconds": 600.0,     # 고정 시간(TIMED, 기본 10분) 비교 모드: [가루 넣음](없으면 START) 뒤 이 시간 돌리고 정지 → 30초 확인
     "motor_rated_w": 24.0,      # 전력 센서가 없어 에너지 = 정격 전력 × 켜진 시간 으로 추정
     "high_pct": 90,             # ai: 처음 빠르게
     "cruise_pct": 50,           # ai: Njs 근처로 감속
