@@ -235,6 +235,16 @@ def events(db, kind):
 
 
 class AiModeTests(unittest.TestCase):
+    def test_confident_model_waits_for_recipe_target(self):
+        agent, clock, db, pwm, ctl = build_ai(model_file())
+        db.window_values = lambda *a, **kw: [(clock.t-i, 3.0) for i in (2, 1, 0)]
+        step(agent, clock, db, 40)
+        self.assertGreater(ctl.ml_prob, .6)
+        self.assertFalse(events(db, "ml_stop"))
+        db.window_values = lambda *a, **kw: [(clock.t-i, 2.0) for i in (2, 1, 0)]
+        step(agent, clock, db, 5)
+        self.assertTrue(events(db, "ml_stop"))
+
     def test_ai_stops_by_model_but_not_before_min_stir(self):
         agent, clock, db, pwm, ctl = build_ai(model_file())
         db.rng = 0.01                                              # 처음부터 '유지' 확률 높음

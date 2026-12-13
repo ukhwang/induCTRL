@@ -383,6 +383,7 @@ class AutoControl:
         self.model = None  # type: Optional[Dict[str, Any]]
         self.ml_prob = None  # type: Optional[float]
         self.ml_streak = 0
+        self.ml_sample_at = None
         self.ml_stopped = False
         self.ml_restir_stops = 0
         self.recheck_failed = False        # 멈춘 뒤 확인에서 변했는데 다시 교반을 못 함(품질 미달)
@@ -1180,6 +1181,14 @@ class AutoControl:
             return None
         now = self._clock()
         turb = reader(self.batch_id, ch, mlstop.WINDOW_S, now=now)
+        if not turb:
+            return None
+        sample_at = turb[-1][0]
+        if self.ml_sample_at is not None and sample_at <= self.ml_sample_at:
+            return None
+        if self.ml_sample_at is not None and sample_at - self.ml_sample_at > 2.0:
+            self.ml_streak = 0
+        self.ml_sample_at = sample_at
         f = mlstop.features(turb, self.clear_v, self.ref.get("turb_v"))
         if f is not None:
             tail = [v for _, v in turb][-3:]
@@ -1202,15 +1211,20 @@ class AutoControl:
     def _ml_ready(self, on_s: float, elapsed: float) -> bool:
         """이번 주기 '유지 확률' 을 계산·기록하고, 기준을 연속으로 넘었는지 돌려줌."""
         import mlstop
+        previous_at = self.ml_sample_at
         f = self._ml_features(on_s)
         if f is None:
+            if self.ml_sample_at != previous_at or previous_at is None or elapsed - previous_at > 2.0:
+                self.ml_streak = 0
+                self.ml_prob = None
             return False
         self.ml_prob = mlstop.predict(self.model, f)
         add_reading = getattr(self.db, "add_reading", None)
         if add_reading is not None:
             add_reading(self.batch_id, self.last_seq or 0, elapsed, "ml_prob", round(self.ml_prob, 4), "")
         threshold, need = self._ml_limits()
-        self.ml_streak = self.ml_streak + 1 if self.ml_prob >= threshold else 0
+        reached = f[0] <= float(self.s["ref_reach_pct"])
+        self.ml_streak = self.ml_streak + 1 if reached and self.ml_prob >= threshold else 0
         return self.ml_streak >= need
 
     def _ml_step(self, elapsed: float) -> bool:
