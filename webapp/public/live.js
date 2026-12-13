@@ -182,7 +182,7 @@ function init(root) {
       : readForm().control_mode;
     paintButtons();
     const help = document.getElementById('live-mode-help');
-    if (help) help.textContent = (MODE_HELP[mode] ?? '').replace('@@T@@', String(refCache?.timed_seconds ?? 90));
+    if (help) help.textContent = (MODE_HELP[mode] ?? '').replace('@@T@@', String(refCache?.timed_seconds ?? 600));
     paintRule();
   }
 
