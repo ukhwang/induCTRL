@@ -155,6 +155,14 @@ def _amount(v: Any) -> Optional[float]:
         return None
 
 
+def _grams(v: Any) -> Optional[float]:
+    """가루 양은 0.01 g 단위로 비교(autoctl·results 와 같음)."""
+    try:
+        return round(float(v), 2)
+    except (TypeError, ValueError):
+        return None
+
+
 def interpolate_reference(refs: Any, water_l: Any, solute_g: Any) -> Optional[Dict[str, Any]]:
     """같은 양 기준값이 없을 때: 같은 물 양에서 바로 아래·위 가루 양 기준값을 직선으로 이음(밖으로 늘리지는 않음).
     예) 0.2 g 2.40 V, 0.5 g 1.90 V → 0.3 g 2.233 V. drift·noise 도 같은 비율. n = 두 기준 중 적은 횟수."""
@@ -185,9 +193,9 @@ def interpolate_reference(refs: Any, water_l: Any, solute_g: Any) -> Optional[Di
 
 
 def _find_ref(refs: Any, water_l: Any, solute_g: Any) -> Optional[Dict[str, Any]]:
-    w, g = _amount(water_l), _amount(solute_g)
+    w, g = _amount(water_l), _grams(solute_g)
     for r in refs or []:
-        if isinstance(r, dict) and _amount(r.get("water_l")) == w and _amount(r.get("solute_g")) == g:
+        if isinstance(r, dict) and _amount(r.get("water_l")) == w and _grams(r.get("solute_g")) == g:
             return r
     return interpolate_reference(refs, water_l, solute_g)
 

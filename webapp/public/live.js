@@ -127,14 +127,25 @@ function init(root) {
     el.note.dataset.kind = kind;
   };
 
-  // 가루: 마우스 스크롤(휠)로 0.1 g 씩. 직접 입력도 그대로 됨.
+  // 가루: 직접 입력(소수점 2자리, 예: 0.01) · 빠른 선택 버튼 · 마우스 스크롤(0.1 g 아래는 0.01 g, 그 위는 0.1 g 씩)
   el.solute?.addEventListener('wheel', (event) => {
     event.preventDefault();
     const now = Number(el.solute.value) || 0;
-    const next = Math.min(200, Math.max(0, Math.round((now + (event.deltaY < 0 ? 0.1 : -0.1)) * 10) / 10));
+    const up = event.deltaY < 0;
+    const step = (up ? now >= 0.1 : now > 0.1) ? 0.1 : 0.01;
+    const next = Math.min(200, Math.max(0, Math.round((now + (up ? step : -step)) * 100) / 100));
     el.solute.value = String(next);
     el.solute.dispatchEvent(new Event('input', { bubbles: true }));
   }, { passive: false });
+  root.querySelectorAll('[data-solute]').forEach((chip) => chip.addEventListener('click', () => {
+    if (!el.solute || el.solute.disabled) return;
+    el.solute.value = chip.dataset.solute;
+    el.solute.dispatchEvent(new Event('input', { bubbles: true }));
+  }));
+  el.solute?.addEventListener('change', () => {        // 손으로 친 값은 소수점 2자리로
+    const v = Number(el.solute.value);
+    if (Number.isFinite(v) && el.solute.value !== '') el.solute.value = String(Math.round(v * 100) / 100);
+  });
   el.form.addEventListener('input', syncOutputs);
   el.form.addEventListener('change', syncOutputs);
   // MIC 가 꺼져 있으면 패널을 접어 두고, 필요할 때 직접 펼쳐 볼 수 있게 합니다.
@@ -436,7 +447,7 @@ function init(root) {
     if (!el.ref) return;
     const f = readForm();
     if (!refCache || !(f.solute_g > 0)) { el.ref.textContent = ''; return; }
-    const key = (w, g) => `${Number(w).toFixed(3)}|${Number(g).toFixed(1)}`;
+    const key = (w, g) => `${Number(w).toFixed(3)}|${Number(g).toFixed(2)}`;
     const ref = (refCache.references ?? []).find((r) => key(r.water_l, r.solute_g) === key(f.water_l, f.solute_g))
       ?? (['clear', 'reference'].includes(f.control_mode) ? null : interpolateRef(refCache.references, f.water_l, f.solute_g));
     el.ref.dataset.has = ref ? 'true' : 'false';

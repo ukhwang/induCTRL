@@ -245,7 +245,7 @@ def _amount(r: Optional[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
     if not r or r.get("water_l") is None or r.get("solute_g") is None:
         return None
     try:
-        return round(float(r["water_l"]), 3), round(float(r["solute_g"]), 1)
+        return round(float(r["water_l"]), 3), round(float(r["solute_g"]), 2)   # 가루 0.01 g 단위
     except (TypeError, ValueError):
         return None
 
@@ -1005,7 +1005,7 @@ def render_reference_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], 
                      "{on}초 · 멈춘 순간 {v} V<br><small>{t} {label}</small></span>"
                      "<button type='button' class='ghost'>추가</button></div>".format(
                          id=e(r["id"]), mode=e(PURPOSE_TEXT.get(r.get("purpose") or "") or MODE_TEXT.get(r.get("control_mode") or "", "—")),
-                         w=_fmt(r.get("water_l"), 2), g=_fmt(r.get("solute_g"), 0), on=_fmt(r.get("on_s")),
+                         w=_fmt(r.get("water_l"), 2), g=_num_text(r.get("solute_g")), on=_fmt(r.get("on_s")),
                          v=_fmt(r.get("stop_turbidity_v"), 3), t=e(_local_time(r.get("created_at"))),
                          label=e(r.get("label") or "")))
     rows = _ref_rows(settings.get("references"))
@@ -1033,7 +1033,7 @@ def _fair_html(fair: Optional[Dict[str, Any]]) -> str:
     return ("<h4>공평 비교 (물 {} L · 가루 {} g · 기준값 실험 제외)</h4><table><tr><th></th>{}</tr>"
             "<tr><td>실험 · 합격</td>{}</tr><tr><td>전체 전력량 (실패·다시 교반 포함)</td>{}</tr>"
             "<tr><td><b>합격 1회당 전력량</b></td>{}</tr><tr><td>고정 시간 대비</td>{}</tr></table>").format(
-        _fmt(fair.get("water_l"), 2), _fmt(fair.get("solute_g"), 0),
+        _fmt(fair.get("water_l"), 2), _num_text(fair.get("solute_g")),
         "".join("<th>{}</th>".format(n) for _, n in names),
         row(lambda v, m: "{}회 중 {}회".format(v["runs"], v["passes"]) if v["runs"] else "—"),
         row(lambda v, m: _fmt(v["total_wh"], 3) + " Wh" if v["runs"] else "—"),
@@ -1070,7 +1070,7 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
         sub = ""
         if amount.get("water_l") is not None or amount.get("solute_g") is not None:
             sub = "<p class='muted amt'>기준 양: 물 {} L · 가루 {} g</p>".format(
-                _fmt(amount.get("water_l"), 2), _fmt(amount.get("solute_g"), 0))
+                _fmt(amount.get("water_l"), 2), _num_text(amount.get("solute_g")))
         if item.get("amount_mismatch"):
             parts = []
             for m, name in (("rule", "RULE"), ("ai", "AI")):

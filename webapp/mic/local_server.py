@@ -115,6 +115,8 @@ def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
     material = MATERIAL_ALIAS.get(material, material)
     water = _number(data.get("water_l", data.get("waterL", 1)), 0.05, 1)
     solute = _number(data.get("solute_g", data.get("soluteG", 0.5)), 0, 200)
+    if solute is not None:
+        solute = round(solute, 2)              # 가루는 0.01 g 단위(0.01, 0.02, 0.05 …)
     rpm = _number(data.get("target_rpm_pct", data.get("targetRpmPct", 60)), 10, 100)
     if water is None or solute is None or rpm is None:
         return None

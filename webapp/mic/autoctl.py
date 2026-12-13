@@ -168,7 +168,7 @@ def control_settings(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 def _amount_key(water_l: Any, solute_g: Any) -> Optional[Tuple[float, float]]:
     try:
-        return round(float(water_l), 3), round(float(solute_g), 1)
+        return round(float(water_l), 3), round(float(solute_g), 2)   # 가루 0.01 g 단위
     except (TypeError, ValueError):
         return None
 

@@ -174,3 +174,25 @@ class TorchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SmallAmountTests(unittest.TestCase):
+    """가루 0.01 g 단위: 0.01 과 0.02 가 다른 양으로 구분되고, 입력은 소수점 2자리로."""
+
+    def test_reference_keys_two_decimals(self):
+        import results
+        refs = [{"water_l": 1.0, "solute_g": 0.01, "turb_v": 2.6, "n": 3},
+                {"water_l": 1.0, "solute_g": 0.05, "turb_v": 2.4, "n": 3}]
+        self.assertIs(find_reference(refs, 1.0, 0.01), refs[0])
+        r = find_reference(refs, 1.0, 0.02)                     # 0.01 과 같은 양으로 보지 않고 보간
+        self.assertTrue(r["interpolated"])
+        self.assertAlmostEqual(r["turb_v"], 2.55, places=3)
+        self.assertIs(mlstop._find_ref(refs, 1.0, 0.01), refs[0])
+        self.assertNotEqual(results._amount({"water_l": 1, "solute_g": 0.01}),
+                            results._amount({"water_l": 1, "solute_g": 0.02}))
+
+    def test_command_rounds_to_two_decimals(self):
+        from local_server import normalize_command
+        cmd = normalize_command({"action": "START", "material": "caco3_top", "control_mode": "rule",
+                                 "water_l": 1, "solute_g": 0.014})
+        self.assertEqual(cmd["payload"]["solute_g"], 0.01)

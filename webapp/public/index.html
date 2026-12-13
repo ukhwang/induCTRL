@@ -71,8 +71,12 @@
             </label>
             <label class="sim-field">
               <span class="label">가루 (g)</span>
-              <input id="live-solute" class="control" type="number" inputmode="decimal" min="0" max="200" step="0.1" value="0.5" required placeholder="기본 0.5 · 스크롤 0.1씩 · 직접 입력 가능">
+              <input id="live-solute" class="control" type="number" inputmode="decimal" min="0" max="200" step="0.01" value="0.5" required placeholder="소수점 2자리까지 직접 입력 (예: 0.01)">
             </label>
+          </div>
+          <div class="solute-chips" role="group" aria-label="가루 양 빠른 선택">
+            <span class="sim-note">가루 빠른 선택</span>
+            <button type="button" data-solute="0.01">0.01</button><button type="button" data-solute="0.02">0.02</button><button type="button" data-solute="0.05">0.05</button><button type="button" data-solute="0.1">0.1</button><button type="button" data-solute="0.2">0.2</button><button type="button" data-solute="0.3">0.3</button><button type="button" data-solute="0.5">0.5</button><button type="button" data-solute="0.7">0.7</button><button type="button" data-solute="1">1.0</button>
           </div>
 
           <p id="live-ref" class="sim-note live-ref" role="status"></p>

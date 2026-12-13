@@ -547,3 +547,7 @@ tr:last-child td { border: 0; }
 .live-ref { margin: 0; }
 .live-ref[data-has="true"] { color: var(--green); }
 .live-ref a { color: inherit; }
+
+.solute-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0 8px; }
+.solute-chips button { font: inherit; font-size: 0.85rem; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line, #ccc); background: transparent; color: inherit; cursor: pointer; }
+.solute-chips button:hover { border-color: var(--green, #2a7); }
