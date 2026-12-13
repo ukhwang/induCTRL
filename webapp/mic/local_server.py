@@ -300,6 +300,8 @@ LABELS = {
     "no_material": "섞을 재료 없음(맑은 물)", "recheck_started": "멈추고 확인 중", "restir_started": "덜 섞임 → 다시 교반", "recheck_ok": "확인 끝: 다 섞임 유지",
     "fusion_hold": "퓨전 보류", "fusion_ready": "퓨전 조건 충족", "fusion_timeout": "퓨전 우회 정지",
     "turbidity_saturated": "탁도 포화(전력으로 확인)", "paused": "일시정지", "resumed": "다시 시작",
+    "sensor_stale_warn": "데이터 끊김(ADAM 응답 없음)", "sensor_back": "데이터 다시 들어옴",
+    "motor_keepalive_failed": "모터 켜기 다시 보내기 실패",
     "powder_added": "가루 넣음", "settled": "맑은 물 값 근처(가라앉음)", "settle_started": "가라앉히기(모터 꺼짐)", "clear_saved": "맹물 값 저장", "reference_auto": "기준 실험 처리", "reference_used": "기준값 판정", "reference_missing": "기준값 없음(예전 판정)",
     "ml_stop": "AI 판단: 멈춰도 합격 예상", "restir_limit": "재교반 최대 도달", "ml_missing": "AI 못 씀(RULE 방식)",
 }

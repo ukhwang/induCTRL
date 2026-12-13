@@ -56,6 +56,23 @@ export function offIntervals(events, endS = Infinity) {
   return out;
 }
 
+/** 데이터 끊김 구간 [[끊긴 시각, 다시 들어온 시각]] (ADAM 응답 없음). 아직 끊겨 있으면 끝 = endS. */
+export function gapIntervals(events, endS = Infinity) {
+  const out = [];
+  let start = null;
+  for (const e of events ?? []) {
+    const t = Number(e.elapsed_s);
+    if (!Number.isFinite(t)) continue;
+    if (e.code === 'sensor_stale_warn' && start === null) start = t;
+    else if (e.code === 'sensor_back' && start !== null) {
+      out.push([start, Math.max(start, t)]);
+      start = null;
+    }
+  }
+  if (start !== null) out.push([start, Math.max(start, endS)]);
+  return out;
+}
+
 const inOff = (t, offs) => (offs ?? []).some(([a, b]) => t > a && t <= b);
 
 /** 경과 시간 → 모터가 켜져 있던 시간(꺼진 구간 뺌). */

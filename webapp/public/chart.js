@@ -4,7 +4,7 @@ const tickLabel = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 1 });
 const sizes = new WeakMap();
 
 export function drawChart(canvas, series, {
-  key, unit, min, max, formatTime, cursor, emptyText = '유효한 측정값 없음', yMin, yMax, fill,
+  key, unit, min, max, formatTime, cursor, emptyText = '유효한 측정값 없음', yMin, yMax, fill, gaps,
 }) {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
@@ -84,6 +84,15 @@ export function drawChart(canvas, series, {
   ctx.beginPath();
   ctx.rect(left - 1, top - 3, right - left + 2, bottom - top + 6);
   ctx.clip();
+  for (const [from, to] of gaps ?? []) {          // 데이터 끊김 구간: 옅은 빨강 + 글자
+    const x0 = x(Math.max(min, from));
+    const x1 = Math.max(x0 + 2, x(Math.min(max, to)));
+    ctx.fillStyle = 'rgba(196, 72, 60, 0.12)';
+    ctx.fillRect(x0, top, x1 - x0, bottom - top);
+    ctx.fillStyle = '#a5402f';
+    ctx.textAlign = 'left';
+    ctx.fillText('데이터 끊김', x0 + 3, top + 12);
+  }
   for (const { samples, color } of series) {
     const segments = [];
     let segment = [];

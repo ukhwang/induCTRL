@@ -104,3 +104,13 @@ test('pause: power 0 and spin-up spike do not move the index; value is held whil
   assert.equal(during.value, before);
   for (let t = 61; t <= 90; t += 1) assert.ok(mixingIndexAt(series, t, { offs }).value >= 99, `t=${t}`);
 });
+
+test('gapIntervals: 데이터 끊김 구간(끊긴 시각 → 다시 들어온 시각, 열려 있으면 끝까지)', async () => {
+  const { gapIntervals } = await import('../public/metrics.js');
+  const events = [
+    { code: 'sensor_stale_warn', elapsed_s: 20 }, { code: 'sensor_back', elapsed_s: 45 },
+    { code: 'sensor_stale_warn', elapsed_s: 70 },
+  ];
+  assert.deepEqual(gapIntervals(events, 100), [[20, 45], [70, 100]]);
+  assert.deepEqual(gapIntervals([], 100), []);
+});

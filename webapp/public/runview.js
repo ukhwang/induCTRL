@@ -13,7 +13,7 @@
  */
 import { drawChart } from './chart.js';
 import {
-  MI_DEFAULTS, cumulativeWh, offIntervals, energyPer100g, mixingIndexAt, mixingIndexSeries, sensorBadge,
+  MI_DEFAULTS, cumulativeWh, gapIntervals, offIntervals, energyPer100g, mixingIndexAt, mixingIndexSeries, sensorBadge,
 } from './metrics.js';
 import { tweenNumber } from './ui.js';
 
@@ -284,6 +284,7 @@ function init() {
       mi: mixingIndexSeries(series, end, opts).map(([t, v]) => ({ elapsed_s: t, mixing_index: Math.max(0, Math.min(120, v)) })),
       miMode: state.miMode,
       turb: turbSmooth.map(([t, v]) => ({ elapsed_s: t, turbidity: v })),
+      gaps: gapIntervals(run.events, end),
     };
     drawCharts();
 
@@ -314,11 +315,11 @@ function init() {
     const cap = viewRoot.querySelector('#rv-mi-cap');
     if (cap) cap.textContent = refMode ? '도달률 추이 (%, 기준값 = 100)' : '안정 지수 추이 (%)';
     drawChart(chartMi, [{ samples: d?.mi ?? [], color: COLOR.mi }], {
-      key: 'mixing_index', unit: '%', min: 0, max: end, formatTime: clock, yMin: 0, yMax: refMode ? 120 : 100,
+      key: 'mixing_index', unit: '%', min: 0, max: end, formatTime: clock, yMin: 0, yMax: refMode ? 120 : 100, gaps: d?.gaps,
       fill: ['#d5e4da', '#f4f8f5'], emptyText: refMode ? '교반을 시작하면 도달률이 그려집니다' : '교반을 시작하면 안정 지수가 그려집니다',
     });
     drawChart(chartTurb, [{ samples: d?.turb ?? [], color: COLOR.turb }], {
-      key: 'turbidity', unit: 'V', min: 0, max: end, formatTime: clock,
+      key: 'turbidity', unit: 'V', min: 0, max: end, formatTime: clock, gaps: d?.gaps,
       fill: ['#dcebe2', '#f7faf8'], emptyText: '상부 탁도 값 대기',
     });
   }

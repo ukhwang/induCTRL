@@ -46,7 +46,8 @@ DEFAULT_CONTROL = {
     "cruise_pct": 50,           # ai: Njs 근처로 감속
     "boost_seconds": 20.0,      # ai: 빠르게 도는 최대 시간
     "max_run_seconds": 600.0,   # RULE/AI 는 이 시간이 지나면 정지(RUNNING 은 작업자가 멈춤 — fixed_max_run=true 면 RUNNING 도)
-    "stale_decision_s": 15.0,   # 판정 기록이 이만큼 멈추면 정지(ADAM 통신 끊김 등). RUNNING 은 경고만(작업자가 멈춤)
+    "stale_decision_s": 15.0,   # 판정 기록이 이만큼 멈추면 정지(ADAM 통신 끊김 등). RUNNING 은 '데이터 끊김' 표시만
+    "running_stale_stop_s": 60.0,  # RUNNING: 데이터 끊김이 이만큼 이어지면 안전 정지
     "motor_keepalive_s": 5.0,   # 모터가 켜져 있어야 할 때 이 간격으로 '켜기'를 다시 보냄(ADAM 이 혼자 꺼도 다시 켬). 0 = 끔
     "after_stop_record_s": 5.0, # 정지 후 센서 기록을 조금 더 남기는 시간
     "stop_on_unverified": True, # 임계값 미검증 판정이어도 정지(전시용)
@@ -889,12 +890,17 @@ class AutoControl:
                                             "since_t0_s": cand.get("since_t0_s")})
         elif self._max_run_applies() and elapsed - self.pause_total_s >= float(self.s["max_run_seconds"]):
             self._stop("max_run_time", {"limit_s": self.s["max_run_seconds"]})
-        elif now - self.last_seq_change >= float(self.s["stale_decision_s"]) and self._running_manual():
-            if not self.stale_warned:             # RUNNING: 작업자가 멈출 때까지 계속 돎 — 기록만 남김
+        elif self._running_manual() and now - self.last_seq_change >= float(self.s["running_stale_stop_s"]):
+            self._stop("sensor_stale", {"no_decision_s": round(now - self.last_seq_change, 1)})
+        elif self._running_manual() and now - self.last_seq_change >= float(self.s["stale_decision_s"]):
+            if not self.stale_warned:             # RUNNING: '데이터 끊김' 표시하고 계속 돎(길어지면 위에서 정지)
                 self.stale_warned = True
-                self.db.add_event(self.batch_id, EV_SENSOR_STALE_WARN, elapsed,
-                                  {"no_decision_s": round(now - self.last_seq_change, 1)})
-                self._log("센서 기록이 {:.0f}초째 멈춤 — RUNNING 이라 계속 돕니다".format(now - self.last_seq_change))
+                gap_start = self.last_seq_change - self.started   # 기록 시각 = 끊긴 순간(그래프 구간 시작)
+                self.db.add_event(self.batch_id, EV_SENSOR_STALE_WARN, gap_start,
+                                  {"no_decision_s": round(now - self.last_seq_change, 1),
+                                   "stop_after_s": float(self.s["running_stale_stop_s"])})
+                self._log("센서 기록이 {:.0f}초째 멈춤(데이터 끊김) — {:.0f}초 넘으면 정지".format(
+                    now - self.last_seq_change, float(self.s["running_stale_stop_s"])))
         elif now - self.last_seq_change >= float(self.s["stale_decision_s"]):
             self._stop("sensor_stale", {"no_decision_s": round(now - self.last_seq_change, 1)})
         elif self.mode == "ai" and not self.slowed and getattr(self.pwm, "can_vary_speed", True) and (

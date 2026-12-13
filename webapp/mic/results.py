@@ -359,6 +359,7 @@ EVENT_TEXT = {"batch_started": "교반 시작", "candidate": "다 섞임 판정"
               "run_finished": "기록 끝", "fusion_hold": "퓨전 보류", "fusion_ready": "퓨전 조건 충족",
               "fusion_timeout": "퓨전 우회 정지", "turbidity_saturated": "탁도 포화(전력으로 확인)",
               "paused": "일시정지", "resumed": "다시 시작",
+              "sensor_stale_warn": "데이터 끊김 시작(ADAM 응답 없음)", "sensor_back": "데이터 다시 들어옴",
               "ml_stop": "AI 판단: 멈춰도 합격 예상", "restir_limit": "재교반 최대 도달", "ml_missing": "AI 못 씀(RULE 방식)"}
 
 

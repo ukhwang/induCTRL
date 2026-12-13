@@ -198,18 +198,29 @@ class AutoControlTests(unittest.TestCase):
         control.begin("b1", {"control_mode": "fixed", "material": "caco3_top", "target_rpm_pct": 60})
         return control, clock, db, pwm
 
-    def test_running_keeps_going_when_sensor_record_stalls(self):
+    def test_running_marks_short_data_gap_and_keeps_going(self):
         control, clock, db, pwm = self._running()
-        for _ in range(60):           # 60초 동안 판정 기록이 안 늘어도
+        for _ in range(50):           # 50초 동안 판정 기록이 안 늘어도
             clock.t += 1.0
             self.assertIsNone(control.step())
         self.assertEqual(pwm.stops, 0)
         self.assertFalse(control.stop_sent)
-        self.assertEqual([e[0] for e in db.events].count("sensor_stale_warn"), 1)
+        warns = [e for e in db.events if e[0] == "sensor_stale_warn"]
+        self.assertEqual(len(warns), 1)
         db.seq += 1
         clock.t += 1.0
         control.step()
         self.assertIn("sensor_back", [e[0] for e in db.events])
+        self.assertFalse(control.stop_sent)
+
+    def test_running_stops_safely_after_long_data_gap(self):
+        control, clock, db, pwm = self._running()
+        for _ in range(61):
+            clock.t += 1.0
+            control.step()
+        self.assertTrue(control.stop_sent)
+        self.assertEqual(control.stop_reason, "sensor_stale")
+        self.assertEqual(pwm.stops, 1)
 
     def test_motor_on_is_resent_while_running_but_not_when_paused(self):
         pwm = Pwm()
