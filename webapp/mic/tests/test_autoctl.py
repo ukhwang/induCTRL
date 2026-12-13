@@ -333,6 +333,22 @@ class AdamDoTests(unittest.TestCase):
         self.assertFalse(drv.stop())
         self.assertEqual(client.calls, [])
 
+    def test_pause_retries_off_without_killing_the_recording(self):
+        drv, client = self.make()
+        released = []
+        drv.release_bus = lambda: released.append(1)
+        drv._sleep = lambda _s: None
+        fails = {"n": 2}
+        real = drv._write_once
+        def flaky(value):
+            if fails["n"] > 0:
+                fails["n"] -= 1
+                return False
+            return real(value)
+        drv._write_once = flaky
+        self.assertTrue(drv.stop_keep_reading())
+        self.assertEqual(released, [])                  # stirctl(기록) 은 살아 있음
+
     def test_missing_address_is_clear_error(self):
         with self.assertRaises(ValueError):
             AdamDoDriver.from_config({"host": "h", "motor_do": {"coil_address": None}})

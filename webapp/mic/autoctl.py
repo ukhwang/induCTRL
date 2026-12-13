@@ -1247,7 +1247,8 @@ class AutoControl:
     def pause(self) -> Dict[str, Any]:
         if not self.can_pause():
             return {"ok": False, "message": "RUNNING 모드에서 교반 중일 때만 일시정지할 수 있습니다."}
-        stopped = bool(self.pwm.stop())
+        soft = getattr(self.pwm, "stop_keep_reading", None)   # PAUSE 는 실험이 이어지므로 읽기(stirctl)를 살려 둠
+        stopped = bool(soft() if soft is not None else self.pwm.stop())
         now = self._clock()
         self.paused = True
         self.paused_at = now
@@ -1801,6 +1802,15 @@ class AdamDoDriver:
     def keepalive(self) -> bool:
         """켜진 상태를 다시 씀(같은 값이라 모터는 그대로). ADAM 이 혼자 DO 를 꺼도 다시 켜짐."""
         return self._write_once(self.on_value)
+
+    def stop_keep_reading(self) -> bool:
+        """PAUSE 용: 읽기 연결(stirctl)은 끊지 않고 새 연결로 여러 번 끄기. 그래도 안 되면 마지막에만 끊음."""
+        for attempt in range(6):
+            if self._write_once(not self.on_value):
+                self._log("ADAM 코일 {} 끄기 (모터 OFF, 기록 유지)".format(self.coil))
+                return True
+            self._sleep(0.2)
+        return self.stop()                  # 모터 안전이 먼저: 이때만 기록 연결을 비우고 끔
 
     def stop(self) -> bool:
         # 먼저 바로 끄기를 보냅니다(센서 읽기는 계속 → 멈춘 뒤 확인 가능).
