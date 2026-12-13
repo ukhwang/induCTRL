@@ -59,7 +59,7 @@ REC_EACH = 15
 REACH_PCT = 5.0         # 합격: 멈춘 순간 도달률 100 ± 5 % (ref_reach_pct)
 THRESHOLD = 0.9         # AI 멈춤: 합격 확률 ≥ 0.9 가 3초 연속 (ml_threshold / ml_consecutive)
 CONSECUTIVE = 3
-CHECK_S = 30.0          # 멈춘 뒤 확인 시간(ref_check_s)
+CHECK_S = 10.0          # 멈춘 뒤 확인 시간(ref_check_s)
 DRIFT_FACTOR = 1.5      # 기준 drift × 1.5 (ref_drift_factor)
 DRIFT_MIN_V = 0.02      # 최소 허용 (ref_drift_min_v)
 POST_SLACK_S = 2.0      # 확인 시간이 이만큼 모자라도 씀(기록 주기 오차)
@@ -120,6 +120,12 @@ def _off_intervals(con: sqlite3.Connection, batch_id: str, end_s: float) -> List
             "SELECT event_type, elapsed_s, detail_json FROM events WHERE batch_id = ? AND event_type IN "
             "('paused', 'resumed', 'stop_requested', 'restir_started') ORDER BY id", (batch_id,)):
         at = float(at or 0)
+        if kind == "restir_started":
+            try:
+                if json.loads(detail or "{}").get("ok") is False:
+                    continue
+            except (ValueError, AttributeError):
+                continue
         if kind == "stop_requested":
             try:
                 reason = (json.loads(detail or "{}") or {}).get("reason")
@@ -200,6 +206,29 @@ def _find_ref(refs: Any, water_l: Any, solute_g: Any) -> Optional[Dict[str, Any]
     return interpolate_reference(refs, water_l, solute_g)
 
 
+def stopped_window(points, start, end, clear_v, ref_v, reach_pct, allow):
+    """Score one uninterrupted stop, using measured seconds 0–2 and 8–10."""
+    if end - start < CHECK_S:
+        return None
+    post = [(t-start, v) for t, v in points if start < t <= start+CHECK_S]
+    if not post or post[0][0] > 1.5 or post[-1][0] < 9.0:
+        return None
+    if any(not math.isfinite(v) for _, v in post) or any(
+            not 0 < b[0]-a[0] <= 1.5 for a,b in zip(post,post[1:])):
+        return None
+    early = [v for t,v in post if t <= 2]
+    late = [v for t,v in post if t > 8]
+    if not early or not late:
+        return None
+    first, last = sum(early)/len(early), sum(late)/len(late)
+    rate = reach_rate(last, clear_v, ref_v)
+    if rate is None:
+        return None
+    drift = abs(last-first)
+    return {"passed": abs(rate-100) <= reach_pct and drift <= allow,
+            "first": first, "last": last, "drift": drift, "reach_rate": rate}
+
+
 def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs: Any = None,
                   clear_water_v: Optional[float] = None, check_s: float = CHECK_S,
                   factor: float = DRIFT_FACTOR, min_v: float = DRIFT_MIN_V,
@@ -243,26 +272,19 @@ def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs:
     for idx, (a, b) in enumerate(offs):
         if powder and a <= powder_at:
             continue
-        end = min(b, a + check_s)
-        post = [v for t, v in turb if a < t <= end]
-        before = [v for t, v in turb if a - 3.0 < t <= a]
-        if end - a < check_s - POST_SLACK_S or len(post) < 5 or not before:
+        result = stopped_window(turb, a, b, clear_v, ref["turb_v"], reach_pct, allow)
+        if result is None:
             continue
-        base = sum(before) / len(before)
-        drift = max(abs(v - base) for v in post)
+        drift = result["drift"]
         win = [(t, v) for t, v in turb if a - WINDOW_S < t <= a]
         f = features(win, float(clear_v), float(ref["turb_v"]))
         if f is None:
             continue
-        rate = reach_rate(base, float(clear_v), float(ref["turb_v"]))
-        reached = rate is not None and abs(rate - 100.0) <= reach_pct
+        rate = result["reach_rate"]
+        reached = result["passed"]
         if dispersion_config is not None:
             import dispersion
             if turb_ch != "turbidity_top":
-                continue
-            post_times = [t for t,_ in turb if a < t <= end]
-            if post_times[-1] < a + check_s - POST_SLACK_S or any(
-                    y-x > 1.5 for x,y in zip([a]+post_times, post_times)):
                 continue
             start = max(powder_at, offs[idx-1][1] if idx else 0.)
             history = [(t,v) for t,v in turb if max(start, a-65) <= t <= a]
@@ -530,7 +552,7 @@ def train(db_path: str, model_path: str, *, threshold: float = THRESHOLD, consec
         "real_samples": len(samples), "aug_samples": n_aug, "train_samples": len(X),
         "augment": "jitter+mix" if use_augment else "none",
         "amounts": ["{:g}".format(g) for g in amounts],
-        "check_s": float(kw.get("check_s", CHECK_S)), "cv": "leave_one_run_out", "cv_folds": len(runs),
+        "check_s": CHECK_S, "cv": "leave_one_run_out", "cv_folds": len(runs),
         "cv_accuracy": round(100.0 * correct / total, 1) if total else None, "cv_tested": total,
         "baseline_accuracy": round(100.0 * max(holds, len(samples) - holds) / len(samples), 1),
         "false_stops": false_stops, "tested_fails": tested_fails,
@@ -580,7 +602,7 @@ def load(model_path: Optional[str]) -> Optional[Dict[str, Any]]:
             data = json.load(fh)
     except (OSError, ValueError):
         return None
-    if data.get("features") != list(FEATURES):
+    if data.get("check_s", CHECK_S) != CHECK_S or data.get("features") != list(FEATURES):
         return None
     d = len(FEATURES)
     if data.get("version") == MLP_VERSION and data.get("kind") == "mlp":

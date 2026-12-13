@@ -69,25 +69,30 @@ def make_db(runs, ref=True):
 
 
 class SampleTests(unittest.TestCase):
-    def test_each_stop_is_one_sample_with_30s_label(self):
+    def test_each_stop_is_one_sample_with_10s_label(self):
         path = make_db([("b1", [(15, 50, 0.8), (70, 105, 0.05), (120, None, 0.05)])])
         samples = mlstop.collect(path)
         self.assertEqual(len(samples), 3)
         self.assertEqual([s["label"] for s in samples], [0, 1, 1])     # 15초: 도달률 69 % → 불합격
         self.assertEqual(samples[0]["allow"], 0.075)
-        self.assertAlmostEqual(samples[0]["reach_rate"], 69.0, delta=1.5)
+        self.assertGreater(samples[0]["reach_rate"], 105)
         self.assertEqual(mlstop.FEATURES, ("reach_dev", "turb_range", "turb_slope"))
         self.assertAlmostEqual(samples[1]["features"][0], 0.0, delta=0.5)    # |100 − 도달률|
         self.assertGreater(samples[0]["features"][0], 25)
 
+    def test_restart_is_boundary_not_failure_label(self):
+        path = make_db([("b", [(50, 59, 0), (70, 84, 0), (100, 118, .3)])])
+        samples = mlstop.collect(path)
+        self.assertEqual([(s["at_s"], s["label"]) for s in samples], [(70, 1), (100, 0)])
+
     def test_reached_but_drifting_is_fail(self):
         path = make_db([("b1", [(70, None, 0.3)])])                    # 도달률 100 %, 30초에 0.3 V 변함
         s = mlstop.collect(path)[0]
-        self.assertAlmostEqual(s["reach_rate"], 100.0, delta=0.5)
+        self.assertAlmostEqual(s["reach_rate"], 115.0, delta=0.5)
         self.assertEqual(s["label"], 0)
 
     def test_short_stops_clear_water_and_no_reference_skipped(self):
-        path = make_db([("b1", [(15, 25, 0.8)])])                     # 멈춘 뒤 10초뿐 → 30초 확인 못 함
+        path = make_db([("b1", [(15, 24, 0.8)])])                     # 멈춘 뒤 10초뿐 → 30초 확인 못 함
         self.assertEqual(mlstop.collect(path), [])
         path = os.path.join(tempfile.mkdtemp(), "d.sqlite3")
         con = stir_db.connect(path)
@@ -180,7 +185,7 @@ class MlDb(FakeDb):
         self.readings = []
 
     def window_values(self, batch_id, channel, seconds, now=None):
-        return [(self.clock.t - 9 + i, 2.0 + (self.rng if i % 2 else 0.0)) for i in range(10)]
+        return [(self.clock.t - 9 + i, 2.0 + (self.rng if i % 2 else 0.0) - (self.drift if self.off else 0)) for i in range(10)]
 
     def latest_value(self, batch_id, channel, n=3):
         return 2.0 - self.drift if self.off else 2.0
@@ -301,13 +306,13 @@ class AiModeTests(unittest.TestCase):
         self.assertIsNone(ctl.model)                               # 기준값 없으면 RULE 판정
         self.assertIn("기준값 없음", events(db, "ml_missing")[0]["message"])
 
-    def test_ai_stop_detail_has_reach_rate_and_30s_check(self):
+    def test_ai_stop_detail_has_reach_rate_and_10s_check(self):
         agent, clock, db, pwm, ctl = build_ai(model_file())
         db.rng = 0.01
         step(agent, clock, db, 40)
         stop = events(db, "ml_stop")[0]
         self.assertAlmostEqual(stop["reach_rate"], 100.0, delta=1.0)
-        self.assertEqual(events(db, "recheck_started")[0]["seconds"], 30.0)
+        self.assertEqual(events(db, "recheck_started")[0]["seconds"], 10.0)
 
     def test_ai_without_model_logs_missing(self):
         agent, clock, db, pwm, ctl = build_ai(os.path.join(tempfile.mkdtemp(), "none.json"))

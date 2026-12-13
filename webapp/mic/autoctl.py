@@ -537,7 +537,7 @@ class AutoControl:
                 and self._recheck_channel() is not None
         return (reason == "mix_complete" and self.stop_ok and self.mode in ("rule", "ai")
                 and hasattr(self.db, "latest_value")
-                and self._max_restirs() > 0 and self._recheck_channel() is not None)
+                and (self._max_restirs() > 0 or (self.mode == "ai" and self.model is not None)) and self._recheck_channel() is not None)
 
     def _begin_verify(self) -> None:
         self.phase = "verify"
@@ -553,14 +553,34 @@ class AutoControl:
                                                        None if self.ref_value is None else round(self.ref_value, 3)))
 
     def _verify_step(self, now: float) -> None:
-        value = self.db.latest_value(self.batch_id, self._recheck_channel())
-        if self.ref_value is None:
-            self.ref_value = value
-        drift = None if value is None or self.ref_value is None else abs(value - self.ref_value)
         within_time = (now - self.started) < float(self.s["max_run_seconds"])
-        if drift is not None and self.stop_reach_ok is False:
-            drift = max(drift, self._verify_delta() + 1e-6)   # 멈춘 순간 도달률 95~105% 밖 → 불합격(바닥에 깔림 등)
-        if drift is not None and drift > self._verify_delta() and \
+        if self.mode == "ai" and self.model is not None:
+            import mlstop
+            if now - self.phase_started < mlstop.CHECK_S:
+                return
+            start = self.phase_started - self.started
+            history = self.db.window_values(self.batch_id, self._recheck_channel(),
+                                            now-self.phase_started+1, now=now)
+            result = mlstop.stopped_window(history, start, self._elapsed(), self.clear_v,
+                                           self.ref.get("turb_v"), self.s["ref_reach_pct"], self._verify_delta())
+            if result is None:
+                self.phase = "done"
+                self.recheck_failed = True
+                self.stop_reason = "sensor_stale"
+                return
+            self.ref_value, value = result["first"], result["last"]
+            self.stop_reach = result["reach_rate"]
+            drift = result["drift"]
+            failed = not result["passed"]
+        else:
+            value = self.db.latest_value(self.batch_id, self._recheck_channel())
+            if self.ref_value is None:
+                self.ref_value = value
+            drift = None if value is None or self.ref_value is None else abs(value - self.ref_value)
+            if drift is not None and self.stop_reach_ok is False:
+                drift = max(drift, self._verify_delta() + 1e-6)   # 멈춘 순간 도달률 95~105% 밖 → 불합격(바닥에 깔림 등)
+            failed = drift is not None and drift > self._verify_delta()
+        if failed and \
                 self.restirs < self._max_restirs() and within_time:
             applied = self.pwm.set_speed(self.start_pct(self.payload))
             self.restirs += 1
@@ -575,7 +595,7 @@ class AutoControl:
                 self.candidate_at = None
                 self.ml_streak = 0
             return
-        if drift is not None and drift > self._verify_delta() and self.mode in ("rule", "ai") and within_time:
+        if failed and self.mode in ("rule", "ai") and within_time:
             # 다시 교반을 다 써도 변함 → '실패(재교반 최대 도달)' 로 끝(다 섞임으로 기록하지 않음)
             self.phase = "done"
             self.stop_reason = "restir_limit"
@@ -584,7 +604,7 @@ class AutoControl:
                 "max_restirs": self._max_restirs()})
             self._log("다시 교반 {}회 다 씀 → 재교반 최대 도달로 끝".format(self.restirs))
             return
-        if drift is not None and drift > self._verify_delta():
+        if failed:
             self.recheck_failed = True     # RULE: 다시 교반을 다 써도 변함 → 멈춤은 그대로, 품질만 미달로 기록
         if now - self.phase_started >= self._verify_s():
             self.phase = "done"
@@ -608,6 +628,9 @@ class AutoControl:
         return "ok"
 
     def _verify_s(self) -> float:
+        if self.mode == "ai" and self.model is not None:
+            import mlstop
+            return mlstop.CHECK_S
         if self.ref is not None:
             return float(self.s["ref_check_s"])
         return self._recheck_s()

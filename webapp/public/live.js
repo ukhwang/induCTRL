@@ -169,7 +169,7 @@ function init(root) {
     reference: '기준: 한 번 누르면 기계가 3번 반복 — 길게 교반(기본 180초) → 자동 PAUSE → 더 안 가라앉으면(20초 동안 0.02 V 아래, 최대 3분) 자동 STOP → 5초 뒤 다음. 끝나면 기준값·대기 시간 자동 저장. STOP 누르면 중단',
     timed: '고정 시간(비교용): START 뒤 @@T@@초 돌리고 멈춤 → 30초 확인해서 합격/불합격만 기록(다시 교반 없음)',
     rule: 'RULE: START 뒤 최소 시간(30~60초) + 도달률 95~105% + 10초 안정 → 자동 정지 → 30초 확인, 불합격이면 다시 교반',
-    ai: 'AI: |100−도달률|·흔들림·기울기로 "지금 멈추면 합격할 확률" 계산 → 기준을 연속으로 넘으면 멈추고 30초 확인(RULE 과 같은 다시 교반 횟수)',
+    ai: 'AI: |100−도달률|·흔들림·기울기로 "지금 멈추면 합격할 확률" 계산 → 기준을 연속으로 넘으면 멈추고 10초 확인(RULE 과 같은 다시 교반 횟수)',
   };
   /** 버튼 글자: RUNNING = START · PAUSE · STOP, RULE/AI = 교반 시작 · 비상 정지. 실험 중이면 그 실험의 모드 기준. */
   function paintButtons() {
@@ -249,7 +249,7 @@ function init(root) {
       const data = await response.json();
       ai.samples.textContent = `멈춤 샘플 ${data.samples}/${data.min_samples}개`;
       ai.need.textContent = data.enough ? `(실험 ${data.runs}회 · 합격 ${data.holds} / 불합격 ${data.samples - data.holds})`
-        : '데이터 부족 — 기준값 만든 양으로 RUNNING: PAUSE 30초씩 여러 번(일찍도, 늦게도)';
+        : '데이터 부족 — 기준값 만든 양으로 RUNNING: PAUSE 10초 이상씩 여러 번(일찍도, 늦게도)';
       const rule = data.stop_rule;
       ai.model.textContent = aiModelText(data.model, data.torch) + (rule
         ? ` · 멈춤 기준: 합격 확률 ${Math.round(rule.threshold * 100)}% 이상 ${rule.consecutive}초 연속 (비교 실험 중엔 바꾸지 마세요)` : '')
