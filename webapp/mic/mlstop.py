@@ -16,8 +16,17 @@
     온도·가루 양·경과 시간은 넣지 않습니다(같은 조건 실험에선 배울 수 없고, 시간은 타이머가 되어 버림).
     온도는 최소 교반 시간(30~60초) 계산에만 씁니다. 전력은 모터 확인·전력량 계산에만 씁니다.
 
-모델 = 로지스틱 회귀(합격 확률 0~1). 표준화 + L2 + 양/음 균형 가중치.
-    scikit-learn 이 있으면 그것으로, 없으면 표준 라이브러리 구현으로(샘플이 수백 개라 몇 초면 끝).
+모델 = PyTorch 작은 신경망(MLP 3→8→1, mltorch.py)을 MIC 에서 학습. 합격 확률 0~1.
+    PyTorch 가 없으면(설치 안 됨) 자동으로 로지스틱 회귀(scikit-learn 또는 표준 라이브러리)로 대신하고 화면에 그렇게 표시.
+    예측(1초마다)은 저장된 가중치로 표준 라이브러리가 같은 계산을 함 → 교반 제어가 torch 에 묶이지 않음.
+
+데이터 늘리기(증강) = 실측 샘플에서만 만듦(LLM·가짜 데이터 없음). 학습에만 쓰고 정확도는 실측으로만 잼.
+    ① 흔들기: 실측 샘플 특징에 아주 작은 잡음(특징별 표준편차의 5 %)을 더한 복사본 2개
+    ② 이웃 양 섞기: 같은 물 양·같은 정답(합격끼리/불합격끼리)인 이웃 가루 양(예: 0.2 g 와 0.5 g) 샘플을 30~70 % 비율로 섞음
+    증강 샘플은 학습 가중치 0.5, 실측의 3배를 넘지 않음. 검증 때는 '빼 둔 실험'으로 증강하지 않음(새어 나감 방지).
+
+처음 보는 양(예: 0.3 g): 기준값이 없으면 같은 물 양의 양쪽 이웃 기준값(0.2 g·0.5 g)을 직선으로 이어서 씀(interpolate_reference).
+    검증 = '가루 양 하나를 통째로 빼고 학습 → 그 양을 맞혀 보기' 정확도(양이 3가지 이상일 때).
 AI 모드는 1초마다 '지금 멈추면 합격할 확률'을 계산해 기준(기본 0.6)을 연속으로 넘으면 멈춥니다.
 최소 교반 시간(온도 보정, 30초 이상)은 안전장치로 꼭 지키고, 멈춘 뒤 30초 확인·다시 교반 횟수는 RULE 과 같습니다.
 
@@ -28,13 +37,19 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import sqlite3
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-MODEL_VERSION = 3
+MODEL_VERSION = 3        # 로지스틱(대체용)
+MLP_VERSION = 4          # PyTorch 신경망
+AUG_WEIGHT = 0.5        # 증강 샘플 학습 가중치(실측 = 1)
+AUG_MAX_RATIO = 3       # 증강 ≤ 실측 × 3
+JITTER_COPIES = 2
+JITTER_SCALE = 0.05     # 특징별 표준편차의 5 %
 FEATURES = ("reach_dev", "turb_range", "turb_slope")
 WINDOW_S = 10.0
 DEFAULT_TEMP_C = 25.0
@@ -140,12 +155,40 @@ def _amount(v: Any) -> Optional[float]:
         return None
 
 
+def interpolate_reference(refs: Any, water_l: Any, solute_g: Any) -> Optional[Dict[str, Any]]:
+    """같은 양 기준값이 없을 때: 같은 물 양에서 바로 아래·위 가루 양 기준값을 직선으로 이음(밖으로 늘리지는 않음).
+    예) 0.2 g 2.40 V, 0.5 g 1.90 V → 0.3 g 2.233 V. drift 도 같은 비율. n = 두 기준 중 적은 횟수."""
+    w, g = _amount(water_l), _amount(solute_g)
+    if w is None or not g or not isinstance(refs, list):
+        return None
+    pts = []
+    for r in refs:
+        if isinstance(r, dict) and _amount(r.get("water_l")) == w and _amount(r.get("solute_g")) \
+                and isinstance(r.get("turb_v"), (int, float)) and r["turb_v"] > 0:
+            pts.append((_amount(r.get("solute_g")), r))
+    lo = max((p for p in pts if p[0] < g), default=None, key=lambda p: p[0])
+    hi = min((p for p in pts if p[0] > g), default=None, key=lambda p: p[0])
+    if lo is None or hi is None:
+        return None
+    k = (g - lo[0]) / (hi[0] - lo[0])
+    a, b = lo[1], hi[1]
+    out = {"water_l": a.get("water_l"), "solute_g": solute_g, "interpolated": True, "from_g": [lo[0], hi[0]],
+           "turb_v": round(float(a["turb_v"]) + k * (float(b["turb_v"]) - float(a["turb_v"])), 4),
+           "n": min(int(a.get("n") or 0), int(b.get("n") or 0))}
+    da, db = a.get("drift_v"), b.get("drift_v")
+    if isinstance(da, (int, float)) and isinstance(db, (int, float)):
+        out["drift_v"] = round(float(da) + k * (float(db) - float(da)), 4)
+    elif isinstance(da, (int, float)) or isinstance(db, (int, float)):
+        out["drift_v"] = float(da if isinstance(da, (int, float)) else db)
+    return out
+
+
 def _find_ref(refs: Any, water_l: Any, solute_g: Any) -> Optional[Dict[str, Any]]:
     w, g = _amount(water_l), _amount(solute_g)
     for r in refs or []:
         if isinstance(r, dict) and _amount(r.get("water_l")) == w and _amount(r.get("solute_g")) == g:
             return r
-    return None
+    return interpolate_reference(refs, water_l, solute_g)
 
 
 def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs: Any = None,
@@ -207,7 +250,8 @@ def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs:
         out.append({"batch_id": batch_id, "at_s": round(a, 1), "features": f, "drift": round(drift, 4),
                     "allow": round(allow, 4), "reach_rate": None if rate is None else round(rate, 1),
                     "label": 1 if reached and drift <= allow else 0,
-                    "mode": summary.get("control_mode")})
+                    "mode": summary.get("control_mode"), "solute_g": _amount(summary.get("solute_g")),
+                    "water_l": _amount(summary.get("water_l"))})
     return out
 
 
@@ -241,7 +285,57 @@ def collect(db_path: str, **kw: Any) -> List[Dict[str, Any]]:
 
 
 # --------------------------------------------------------------------------- #
-# 로지스틱 회귀
+# 데이터 늘리기(증강): 실측 샘플에서만
+# --------------------------------------------------------------------------- #
+def augment(real: List[Dict[str, Any]], seed: int = 7, copies: int = JITTER_COPIES, scale: float = JITTER_SCALE,
+            max_ratio: int = AUG_MAX_RATIO) -> List[Dict[str, Any]]:
+    """실측 샘플 → 증강 샘플 목록(augmented=True, aug='jitter'|'mix'). 같은 입력·시드 → 같은 결과."""
+    if len(real) < 2:
+        return []
+    rng = random.Random(seed)
+    d = len(real[0]["features"])
+    std = []
+    for j in range(d):
+        col = [x["features"][j] for x in real]
+        m = sum(col) / len(col)
+        std.append(math.sqrt(sum((v - m) ** 2 for v in col) / len(col)))
+
+    def clip(f: List[float]) -> List[float]:
+        f = list(f)
+        f[0] = max(0.0, f[0])          # |100 − 도달률| ≥ 0
+        if d > 1:
+            f[1] = max(0.0, f[1])      # 흔들림 ≥ 0
+        return f
+
+    out = []  # type: List[Dict[str, Any]]
+    for x in real:   # ① 흔들기
+        for _ in range(copies):
+            f = clip([v + rng.gauss(0.0, scale * s) for v, s in zip(x["features"], std)])
+            out.append({"batch_id": x["batch_id"], "features": f, "label": x["label"], "augmented": True,
+                        "aug": "jitter", "solute_g": x.get("solute_g"), "water_l": x.get("water_l")})
+    groups = {}  # type: Dict[Tuple[Any, int], Dict[float, List[Dict[str, Any]]]]
+    for x in real:   # ② 이웃 양 섞기 (같은 물 양, 같은 정답)
+        if x.get("solute_g"):
+            groups.setdefault((x.get("water_l"), x["label"]), {}).setdefault(float(x["solute_g"]), []).append(x)
+    for (_w, label), by_amt in sorted(groups.items(), key=lambda kv: str(kv[0])):
+        amts = sorted(by_amt)
+        for a, b in zip(amts, amts[1:]):
+            A, B = by_amt[a], by_amt[b]
+            for _ in range(max(len(A), len(B))):
+                xa, xb = rng.choice(A), rng.choice(B)
+                k = rng.uniform(0.3, 0.7)
+                f = clip([(1 - k) * u + k * v for u, v in zip(xa["features"], xb["features"])])
+                out.append({"batch_id": "mix:{}+{}".format(xa["batch_id"], xb["batch_id"]), "features": f,
+                            "label": label, "augmented": True, "aug": "mix",
+                            "solute_g": round((1 - k) * a + k * b, 3), "water_l": xa.get("water_l")})
+    limit = max_ratio * len(real)
+    if len(out) > limit:
+        out = rng.sample(out, limit)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# 모델: PyTorch 신경망(있으면) / 로지스틱 회귀(대체)
 # --------------------------------------------------------------------------- #
 def _sigmoid(z: float) -> float:
     if z < -40:
@@ -258,7 +352,8 @@ def _standardize(X: List[List[float]]) -> Tuple[List[float], List[float], List[L
     return mean, std, [[(r[j] - mean[j]) / std[j] for j in range(d)] for r in X]
 
 
-def fit(X: List[List[float]], y: List[int], epochs: int = 400, lr: float = 0.3, l2: float = 1e-3) -> Dict[str, Any]:
+def fit(X: List[List[float]], y: List[int], epochs: int = 400, lr: float = 0.3, l2: float = 1e-3,
+        sample_weight: Optional[Sequence[float]] = None) -> Dict[str, Any]:
     """표준 라이브러리 로지스틱 회귀(양/음 균형 가중치)."""
     mean, std, Z = _standardize(X)
     n, d = len(Z), len(Z[0])
@@ -266,14 +361,15 @@ def fit(X: List[List[float]], y: List[int], epochs: int = 400, lr: float = 0.3, 
     neg = n - pos
     w_pos = n / (2.0 * pos) if pos else 1.0
     w_neg = n / (2.0 * neg) if neg else 1.0
+    sw = list(sample_weight) if sample_weight is not None else [1.0] * n
     w = [0.0] * d
     b = 0.0
     for _ in range(epochs):
         gw = [0.0] * d
         gb = 0.0
-        for zi, yi in zip(Z, y):
+        for zi, yi, si in zip(Z, y, sw):
             p = _sigmoid(b + sum(wj * xj for wj, xj in zip(w, zi)))
-            g = (p - yi) * (w_pos if yi else w_neg)
+            g = (p - yi) * (w_pos if yi else w_neg) * si
             gb += g
             for j in range(d):
                 gw[j] += g * zi[j]
@@ -283,25 +379,44 @@ def fit(X: List[List[float]], y: List[int], epochs: int = 400, lr: float = 0.3, 
     return {"mean": mean, "std": std, "weights": w, "bias": b, "engine": "python"}
 
 
-def _fit_any(X: List[List[float]], y: List[int], epochs: int) -> Dict[str, Any]:
+def _fit_logistic(X: List[List[float]], y: List[int], epochs: int,
+                  sample_weight: Optional[Sequence[float]] = None) -> Dict[str, Any]:
     """scikit-learn 이 있으면 그것으로, 없으면 표준 라이브러리. 저장 모양은 같습니다."""
     try:
         from sklearn.linear_model import LogisticRegression  # type: ignore
     except Exception:
-        return fit(X, y, epochs=epochs)
+        return fit(X, y, epochs=epochs, sample_weight=sample_weight)
     if len(set(y)) < 2:
-        return fit(X, y, epochs=epochs)
+        return fit(X, y, epochs=epochs, sample_weight=sample_weight)
     mean, std, Z = _standardize(X)
-    clf = LogisticRegression(class_weight="balanced", C=10.0, max_iter=1000).fit(Z, y)
+    clf = LogisticRegression(class_weight="balanced", C=10.0, max_iter=1000).fit(Z, y, sample_weight=sample_weight)
     return {"mean": mean, "std": std, "weights": [float(v) for v in clf.coef_[0]],
             "bias": float(clf.intercept_[0]), "engine": "scikit-learn"}
 
 
+def torch_engine() -> Tuple[Any, Optional[str]]:
+    """(mltorch 모듈 또는 None, 못 쓰는 이유)."""
+    try:
+        import mltorch  # noqa: WPS433
+        return mltorch, None
+    except Exception as error:   # ImportError 뿐 아니라 깨진 설치(OSError 등)도
+        return None, "PyTorch 없음({}) → 기본 로지스틱 회귀로 학습".format(type(error).__name__)
+
+
+def _fit_any(X: List[List[float]], y: List[int], epochs: int, sample_weight: Optional[Sequence[float]] = None,
+             engine: str = "auto", torch_mod: Any = None) -> Dict[str, Any]:
+    if engine != "logistic" and torch_mod is not None and len(set(y)) >= 2:
+        return torch_mod.fit(X, y, epochs=epochs, sample_weight=sample_weight)
+    return _fit_logistic(X, y, epochs, sample_weight)
+
+
 def predict(model: Dict[str, Any], f: Sequence[float]) -> float:
-    z = model["bias"]
-    for wj, xj, mj, sj in zip(model["weights"], f, model["mean"], model["std"]):
-        z += wj * (xj - mj) / (sj or 1.0)
-    return _sigmoid(z)
+    """합격 확률. 신경망이면 PyTorch 로 학습한 가중치로 같은 계산(행렬곱 → tanh → 행렬곱 → sigmoid)."""
+    z = [(xj - mj) / (sj or 1.0) for xj, mj, sj in zip(f, model["mean"], model["std"])]
+    if model.get("kind") == "mlp":
+        h = [math.tanh(b + sum(w * x for w, x in zip(row, z))) for row, b in zip(model["w1"], model["b1"])]
+        return _sigmoid(model["b2"] + sum(w * v for w, v in zip(model["w2"], h)))
+    return _sigmoid(model["bias"] + sum(wj * xj for wj, xj in zip(model["weights"], z)))
 
 
 # --------------------------------------------------------------------------- #
@@ -316,9 +431,22 @@ def advice(samples: int, passes: int) -> Optional[str]:
         REC_SAMPLES, REC_EACH, samples, passes, fails)
 
 
+def _train_set(real: List[Dict[str, Any]], use_aug: bool, seed: int) -> Tuple[List[List[float]], List[int],
+                                                                              List[float], int]:
+    aug = augment(real, seed=seed) if use_aug else []
+    rows = real + aug
+    return ([x["features"] for x in rows], [x["label"] for x in rows],
+            [AUG_WEIGHT if x.get("augmented") else 1.0 for x in rows], len(aug))
+
+
+def _engine_label(engine: Optional[str]) -> str:
+    return {"pytorch": "PyTorch 신경망", "scikit-learn": "로지스틱 회귀(scikit-learn)",
+            "python": "로지스틱 회귀"}.get(engine or "", engine or "—")
+
+
 def train(db_path: str, model_path: str, *, threshold: float = THRESHOLD, consecutive: int = CONSECUTIVE,
-          min_samples: int = MIN_SAMPLES, epochs: int = 400,
-          clock: Any = time.time, **kw: Any) -> Dict[str, Any]:
+          min_samples: int = MIN_SAMPLES, epochs: int = 400, engine: str = "auto", use_augment: bool = True,
+          seed: int = 7, clock: Any = time.time, **kw: Any) -> Dict[str, Any]:
     samples = collect(db_path, **kw)
     runs = sorted({x["batch_id"] for x in samples})
     holds = sum(x["label"] for x in samples)
@@ -330,14 +458,20 @@ def train(db_path: str, model_path: str, *, threshold: float = THRESHOLD, consec
         return {"ok": False, "reason": "one_class", "samples": len(samples), "runs": len(runs),
                 "message": "멈춘 뒤 확인 결과가 전부 '{}' 입니다. 일찍 멈춘(불합격) 경우와 충분히 섞인(합격) 경우가 둘 다 있어야 배울 수 있어요."
                 .format("합격" if holds else "불합격")}
-    # 정확도: 실험 1개를 통째로 빼고 나머지로 학습 → 뺀 실험을 맞혀 봄 (같은 실험 샘플이 섞이면 부풀려짐)
+    torch_mod, fallback = (None, None) if engine == "logistic" else torch_engine()
+
+    def fit_on(train_real: List[Dict[str, Any]]) -> Dict[str, Any]:
+        X, y, sw, _k = _train_set(train_real, use_augment, seed)
+        return _fit_any(X, y, epochs, sw, engine, torch_mod)
+
+    # 정확도: 실험 1개를 통째로 빼고 나머지(+ 나머지로만 만든 증강)로 학습 → 뺀 실험의 '실측'을 맞혀 봄
     correct = total = false_stops = tested_fails = 0
     for run in runs:
         tr = [x for x in samples if x["batch_id"] != run]
         te = [x for x in samples if x["batch_id"] == run]
         if not te or len({x["label"] for x in tr}) < 2:
             continue
-        m = _fit_any([x["features"] for x in tr], [x["label"] for x in tr], epochs)
+        m = fit_on(tr)
         for x in te:
             p = predict(m, x["features"])
             correct += int((p >= 0.5) == bool(x["label"]))
@@ -345,30 +479,72 @@ def train(db_path: str, model_path: str, *, threshold: float = THRESHOLD, consec
             if not x["label"]:
                 tested_fails += 1
                 false_stops += int(p >= threshold)      # 불합격인데 '멈춰도 된다'고 한 횟수
-    model = _fit_any([x["features"] for x in samples], [x["label"] for x in samples], epochs)
+    # 처음 보는 양: 가루 양 하나를 통째로 빼고 학습 → 그 양 실측을 맞혀 봄 (양이 3가지 이상일 때)
+    amounts = sorted({x["solute_g"] for x in samples if x.get("solute_g")})
+    by_amount = {}  # type: Dict[str, Optional[float]]
+    a_correct = a_total = 0
+    if len(amounts) >= 3:
+        for g in amounts:
+            tr = [x for x in samples if x.get("solute_g") != g]
+            te = [x for x in samples if x.get("solute_g") == g]
+            if not te or len({x["label"] for x in tr}) < 2:
+                by_amount["{:g}".format(g)] = None
+                continue
+            m = fit_on(tr)
+            ok = sum(int((predict(m, x["features"]) >= 0.5) == bool(x["label"])) for x in te)
+            by_amount["{:g}".format(g)] = round(100.0 * ok / len(te), 1)
+            a_correct += ok
+            a_total += len(te)
+    X, y, sw, n_aug = _train_set(samples, use_augment, seed)
+    model = _fit_any(X, y, epochs, sw, engine, torch_mod)
+    used = model.get("engine")
     info = {
-        "version": MODEL_VERSION, "features": list(FEATURES), "threshold": threshold, "consecutive": consecutive,
+        "version": MLP_VERSION if model.get("kind") == "mlp" else MODEL_VERSION,
+        "features": list(FEATURES), "threshold": threshold, "consecutive": consecutive,
         "samples": len(samples), "runs": len(runs), "holds": holds, "drifts": len(samples) - holds,
+        "real_samples": len(samples), "aug_samples": n_aug, "train_samples": len(X),
+        "augment": "jitter+mix" if use_augment else "none",
+        "amounts": ["{:g}".format(g) for g in amounts],
         "check_s": float(kw.get("check_s", CHECK_S)), "cv": "leave_one_run_out", "cv_folds": len(runs),
         "cv_accuracy": round(100.0 * correct / total, 1) if total else None, "cv_tested": total,
         "baseline_accuracy": round(100.0 * max(holds, len(samples) - holds) / len(samples), 1),
         "false_stops": false_stops, "tested_fails": tested_fails,
+        "amount_cv_accuracy": round(100.0 * a_correct / a_total, 1) if a_total else None,
+        "amount_cv": by_amount or None,
         "advice": advice(len(samples), holds),
+        "engine": used, "engine_label": _engine_label(used), "torch_version": model.get("torch_version"),
+        "fallback": fallback if used != "pytorch" and engine != "logistic" else None,
+        "trained_on": "MIC",
         "trained_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock())),
     }
-    data = dict(model, **info)
     folder = os.path.dirname(os.path.abspath(model_path)) or "."
     os.makedirs(folder, exist_ok=True)
+    state = model.pop("state_dict", None)
+    if state is not None and torch_mod is not None:
+        pt_path = os.path.splitext(model_path)[0] + ".pt"
+        try:
+            torch_mod.save_pt(dict(model, state_dict=state), pt_path, info)
+            info["model_file"] = os.path.basename(pt_path)
+        except Exception as error:   # .pt 저장 실패해도 JSON 가중치로 동작
+            info["model_file"] = None
+            info["pt_error"] = str(error)
+    data = dict(model, **info)
     fd, tmp = tempfile.mkstemp(prefix=".ml-", suffix=".json", dir=folder)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=1)
     os.replace(tmp, model_path)
-    msg = "학습 완료: 샘플 {}개(실험 {}회) · 정확도 {}% (모두 '{}'로 찍으면 {}%) · 불합격인데 멈추라 한 횟수 {}/{}".format(
-        info["samples"], info["runs"], "—" if info["cv_accuracy"] is None else info["cv_accuracy"],
+    msg = "학습 완료({}{} · MIC): 샘플 {}개 (실측 {} + 증강 {}) · 실험 {}회 · 정확도 {}% (실측만, 모두 '{}'으로 찍으면 {}%) · 불합격인데 멈추라 한 횟수 {}/{}".format(
+        info["engine_label"], " " + str(info["torch_version"]) if info["torch_version"] else "",
+        info["train_samples"], info["real_samples"], n_aug, info["runs"],
+        "—" if info["cv_accuracy"] is None else info["cv_accuracy"],
         "합격" if holds * 2 >= len(samples) else "불합격", info["baseline_accuracy"], false_stops, tested_fails)
+    if info["amount_cv_accuracy"] is not None:
+        msg += " · 처음 보는 양 정확도 {}%".format(info["amount_cv_accuracy"])
+    if info["fallback"]:
+        msg += " · " + info["fallback"]
     if info["advice"]:
         msg += " · " + info["advice"]
-    return dict(info, ok=True, engine=model.get("engine"), message=msg)
+    return dict(info, ok=True, message=msg)
 
 
 def load(model_path: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -379,9 +555,16 @@ def load(model_path: Optional[str]) -> Optional[Dict[str, Any]]:
             data = json.load(fh)
     except (OSError, ValueError):
         return None
-    if data.get("version") != MODEL_VERSION or data.get("features") != list(FEATURES):
+    if data.get("features") != list(FEATURES):
         return None
-    if len(data.get("weights") or []) != len(FEATURES):
+    d = len(FEATURES)
+    if data.get("version") == MLP_VERSION and data.get("kind") == "mlp":
+        w1, b1, w2 = data.get("w1") or [], data.get("b1") or [], data.get("w2") or []
+        if not w1 or any(len(r) != d for r in w1) or len(b1) != len(w1) or len(w2) != len(w1) \
+                or not isinstance(data.get("b2"), (int, float)):
+            return None
+        return data
+    if data.get("version") != MODEL_VERSION or len(data.get("weights") or []) != d:
         return None
     return data
 
@@ -390,16 +573,23 @@ def public_info(model: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if not model:
         return None
     keys = ("samples", "runs", "holds", "drifts", "cv", "cv_folds", "cv_accuracy", "cv_tested", "baseline_accuracy",
-            "false_stops", "tested_fails", "advice", "check_s", "threshold", "consecutive", "engine", "trained_at")
+            "false_stops", "tested_fails", "advice", "check_s", "threshold", "consecutive", "engine", "trained_at",
+            "engine_label", "torch_version", "fallback", "real_samples", "aug_samples", "train_samples", "augment",
+            "amounts", "amount_cv_accuracy", "amount_cv", "model_file", "trained_on", "hidden")
     out = {k: model.get(k) for k in keys}
-    out["weights"] = {name: round(w, 3) for name, w in zip(FEATURES, model.get("weights") or [])}
+    out["kind"] = model.get("kind") or "logistic"
+    if model.get("kind") != "mlp":
+        out["weights"] = {name: round(w, 3) for name, w in zip(FEATURES, model.get("weights") or [])}
     return out
 
 
 def status(db_path: str, model_path: Optional[str], min_samples: int = MIN_SAMPLES, **kw: Any) -> Dict[str, Any]:
     samples = collect(db_path, **kw)
     holds = sum(x["label"] for x in samples)
+    torch_mod, why = torch_engine()
     return {"samples": len(samples), "runs": len({x["batch_id"] for x in samples}),
             "holds": holds, "min_samples": min_samples, "rec_samples": REC_SAMPLES, "rec_each": REC_EACH,
             "advice": advice(len(samples), holds),
+            "torch": {"ok": torch_mod is not None, "version": getattr(getattr(torch_mod, "torch", None), "__version__", None),
+                      "message": why},
             "enough": len(samples) >= min_samples, "model": public_info(load(model_path))}

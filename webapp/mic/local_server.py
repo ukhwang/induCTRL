@@ -545,6 +545,17 @@ class ResultsContext:
         return {"threshold": float(th) if isinstance(th, (int, float)) else mlstop.THRESHOLD,
                 "consecutive": int(need) if isinstance(need, (int, float)) else mlstop.CONSECUTIVE}
 
+    def _ml_options(self) -> Dict[str, Any]:
+        """학습 방식: ml_engine "auto"(PyTorch 있으면 PyTorch) | "logistic", ml_augment true/false."""
+        try:
+            with open(self.config_path, encoding="utf-8") as fh:
+                control = json.load(fh).get("control") or {}
+        except (OSError, ValueError, AttributeError):
+            control = {}
+        engine = control.get("ml_engine")
+        return {"engine": engine if engine in ("auto", "logistic") else "auto",
+                "use_augment": control.get("ml_augment") is not False}
+
     def ml_status(self) -> Dict[str, Any]:
         try:
             out = mlstop.status(self.db_path, self.model_path, **self._recheck())
@@ -564,7 +575,8 @@ class ResultsContext:
 
         def work() -> None:
             try:
-                result = mlstop.train(self.db_path, self.model_path, **self._ml_stop_rule(), **self._recheck())
+                result = mlstop.train(self.db_path, self.model_path, **self._ml_stop_rule(), **self._ml_options(),
+                                      **self._recheck())
             except Exception as error:
                 result = {"ok": False, "reason": "error", "message": "학습 실패: {}".format(error)}
             LOGGER.info("AI 학습: %s", result.get("message"))

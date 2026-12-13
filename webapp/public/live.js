@@ -215,12 +215,20 @@ function init(root) {
     ai.panel.hidden = !show;
     if (show) loadAi();
   }
-  function aiModelText(m) {
-    if (!m) return '학습된 모델 없음(또는 예전 모델) → 학습 전에는 RULE 방식으로 멈춰요.';
+  function aiModelText(m, torchInfo) {
+    const tip = torchInfo && !torchInfo.ok ? ' (이 MIC 에 PyTorch 없음 → 학습하면 기본 로지스틱으로)' : '';
+    if (!m) return `학습된 모델 없음(또는 예전 모델) → 학습 전에는 RULE 방식으로 멈춰요.${tip}`;
     const acc = m.cv_accuracy == null ? '—' : `${m.cv_accuracy}%`;
     const base = m.baseline_accuracy == null ? '' : ` (모두 한쪽으로 찍으면 ${m.baseline_accuracy}%)`;
     const fs = m.false_stops == null ? '' : ` · 불합격인데 멈추라 한 횟수 ${m.false_stops}/${m.tested_fails ?? '—'}`;
-    return `모델: 샘플 ${m.samples}개 · 실험 ${m.runs}회 · 정확도 ${acc}${base}${fs} (실험 1개씩 통째로 빼고 시험) · ${m.trained_at ?? ''}`;
+    const head = m.engine === 'pytorch'
+      ? `PyTorch 모델${m.torch_version ? ` ${m.torch_version}` : ''} · MIC에서 학습`
+      : `기본 로지스틱 모델 · MIC에서 학습${m.fallback ? ' (PyTorch 없음)' : ''}`;
+    const n = m.real_samples != null
+      ? `샘플 ${m.train_samples ?? m.samples} (실측 ${m.real_samples} + 증강 ${m.aug_samples ?? 0})`
+      : `샘플 ${m.samples}개`;
+    const amt = m.amount_cv_accuracy == null ? '' : ` · 처음 보는 양 정확도 ${m.amount_cv_accuracy}%`;
+    return `${head} · ${n} · 실험 ${m.runs}회 · 정확도 ${acc}${base}${fs}${amt} (실측만, 실험 1개씩 통째로 빼고 시험) · ${m.trained_at ?? ''}`;
   }
   async function loadAi() {
     if (!ai.panel) return;
@@ -232,7 +240,7 @@ function init(root) {
       ai.need.textContent = data.enough ? `(실험 ${data.runs}회 · 합격 ${data.holds} / 불합격 ${data.samples - data.holds})`
         : '데이터 부족 — 기준값 만든 양으로 RUNNING: PAUSE 30초씩 여러 번(일찍도, 늦게도)';
       const rule = data.stop_rule;
-      ai.model.textContent = aiModelText(data.model) + (rule
+      ai.model.textContent = aiModelText(data.model, data.torch) + (rule
         ? ` · 멈춤 기준: 합격 확률 ${Math.round(rule.threshold * 100)}% 이상 ${rule.consecutive}초 연속 (비교 실험 중엔 바꾸지 마세요)` : '')
         + (data.advice ? ` · ${data.advice}` : '');
       ai.train.disabled = Boolean(data.training) || !data.enough;
@@ -409,15 +417,34 @@ function init(root) {
     settleBox.dataset.ready = ready ? 'true' : 'false';
   }
 
+  /* 처음 보는 양: 같은 물 양의 바로 아래·위 기준값을 직선으로 이음 (mlstop.interpolate_reference 와 같은 계산) */
+  function interpolateRef(refs, waterL, soluteG) {
+    const w = Number(waterL).toFixed(3);
+    const g = Number(soluteG);
+    const pts = (refs ?? []).filter((r) => Number(r.water_l).toFixed(3) === w && Number(r.solute_g) > 0
+      && Number(r.turb_v) > 0);
+    const lo = pts.filter((r) => Number(r.solute_g) < g).sort((a, b) => b.solute_g - a.solute_g)[0];
+    const hi = pts.filter((r) => Number(r.solute_g) > g).sort((a, b) => a.solute_g - b.solute_g)[0];
+    if (!lo || !hi) return null;
+    const k = (g - lo.solute_g) / (hi.solute_g - lo.solute_g);
+    return { interpolated: true, from_g: [Number(lo.solute_g), Number(hi.solute_g)], solute_g: g,
+      turb_v: Number(lo.turb_v) + k * (Number(hi.turb_v) - Number(lo.turb_v)),
+      n: Math.min(Number(lo.n) || 0, Number(hi.n) || 0) };
+  }
+
   function paintRef() {
     if (!el.ref) return;
     const f = readForm();
     if (!refCache || !(f.solute_g > 0)) { el.ref.textContent = ''; return; }
     const key = (w, g) => `${Number(w).toFixed(3)}|${Number(g).toFixed(1)}`;
-    const ref = (refCache.references ?? []).find((r) => key(r.water_l, r.solute_g) === key(f.water_l, f.solute_g));
+    const ref = (refCache.references ?? []).find((r) => key(r.water_l, r.solute_g) === key(f.water_l, f.solute_g))
+      ?? (['clear', 'reference'].includes(f.control_mode) ? null : interpolateRef(refCache.references, f.water_l, f.solute_g));
     el.ref.dataset.has = ref ? 'true' : 'false';
+    const refTitle = (r) => r.interpolated
+      ? `<b>기준값 (가루 ${Number(f.solute_g)} g, ${r.from_g[0]} g·${r.from_g[1]} g 기준값을 이어서 계산)</b>`
+      : `<b>기준값 (가루 ${Number(r.solute_g)} g) 적용</b>`;
     el.ref.innerHTML = ref
-      ? `<b>기준값 (가루 ${Number(ref.solute_g)} g) 적용</b> · ${Number(ref.turb_v).toFixed(3)} V (${ref.n}회) · ` + (state.powder?.marked
+      ? `${refTitle(ref)} · ${Number(ref.turb_v).toFixed(3)} V (${ref.n}회) · ` + (state.powder?.marked
         ? `맹물 ${state.powder.clear_v == null ? '—' : Number(state.powder.clear_v).toFixed(3) + ' V'} · 도달률 판정 중`
         : (Number.isFinite(refCache.clear_water_v) ? `맹물 ${Number(refCache.clear_water_v).toFixed(3)} V` : '맹물 값 없음 → 먼저 <b>[맹물]</b> 모드로 30초'))
       : (['clear', 'reference'].includes(f.control_mode) ? '이 양의 기준값 없음 → 지금 [기준]으로 만들면 돼요'

@@ -45,4 +45,6 @@ if os.path.exists(mine_p):
     json.dump(new, open(new_p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     print("내 설정(온도 주소·센서 배율·기준값) 다시 넣음")
 PY
+python3 -c "import torch" 2>/dev/null && echo "PyTorch 있음 (AI 학습 = PyTorch)" \
+  || echo "PyTorch 없음 (AI 학습 = 기본 로지스틱). 설치하려면 인터넷 연결된 지금: sh torch.sh"
 git log -1 --format="지금 버전: %h  %s"

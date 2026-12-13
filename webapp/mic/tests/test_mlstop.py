@@ -139,7 +139,7 @@ class TrainTests(unittest.TestCase):
     def test_train_saves_model_that_separates(self):
         path = make_db(self.runs(12))
         model_path = os.path.join(tempfile.mkdtemp(), "m.json")
-        out = mlstop.train(path, model_path, epochs=200)
+        out = mlstop.train(path, model_path, epochs=200, engine="logistic")   # 로지스틱 가중치 확인(신경망은 test_mltorch)
         self.assertTrue(out["ok"], out)
         self.assertEqual((out["samples"], out["runs"], out["holds"]), (24, 12, 12))
         self.assertGreaterEqual(out["cv_accuracy"], 90.0)

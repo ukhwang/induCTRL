@@ -174,7 +174,7 @@ def _amount_key(water_l: Any, solute_g: Any) -> Optional[Tuple[float, float]]:
 
 
 def find_reference(refs: Any, water_l: Any, solute_g: Any) -> Optional[Dict[str, Any]]:
-    """같은 물·가루 양의 기준값(없으면 None)."""
+    """같은 물·가루 양의 기준값. 없으면 양쪽 이웃 양 기준값을 직선으로 이은 값(interpolated=True). 그것도 없으면 None."""
     key = _amount_key(water_l, solute_g)
     if key is None or not key[1] or not isinstance(refs, list):
         return None
@@ -182,7 +182,8 @@ def find_reference(refs: Any, water_l: Any, solute_g: Any) -> Optional[Dict[str,
         if isinstance(ref, dict) and _amount_key(ref.get("water_l"), ref.get("solute_g")) == key \
                 and isinstance(ref.get("turb_v"), (int, float)) and ref["turb_v"] > 0:
             return ref
-    return None
+    import mlstop
+    return mlstop.interpolate_reference(refs, water_l, solute_g)
 
 
 class BatchDb:
@@ -460,7 +461,8 @@ class AutoControl:
                     "water_l": self.ref.get("water_l"), "solute_g": self.ref.get("solute_g"),
                     "reach_pct": float(self.s["ref_reach_pct"]), "allow_v": self._ref_allow(),
                     "steady_s": float(self.s["ref_steady_s"]), "hold_s": float(self.s["ref_hold_s"]),
-                    "clear_v": self.clear_v})
+                    "clear_v": self.clear_v, "interpolated": bool(self.ref.get("interpolated")),
+                    "from_g": self.ref.get("from_g")})
             elif payload.get("solute_g"):
                 self.db.add_event(batch_id, EV_REF_MISSING, 0.0, {"water_l": payload.get("water_l"),
                                                                   "solute_g": payload.get("solute_g")})
@@ -1220,7 +1222,7 @@ class AutoControl:
             threshold, need = self._ml_limits()
             detail = dict(self.ref_detail or {}, prob=round(self.ml_prob or 0.0, 3), threshold=threshold,
                           consecutive=need, on_s=round(on_s - self.powder_on_s, 1), min_stir_s=round(min_on, 1),
-                          samples=self.model.get("samples"))
+                          samples=self.model.get("samples"), engine=self.model.get("engine"))
             self.db.add_event(self.batch_id, EV_ML_STOP, elapsed, detail)
             self.ml_stopped = True
             self._stop("mix_complete", dict(detail, by="ml"))
