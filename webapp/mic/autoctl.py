@@ -484,7 +484,7 @@ class AutoControl:
         elapsed = self._elapsed()
         self.db.add_event(self.batch_id, EV_STOP_REQUESTED, elapsed,
                           dict(detail, reason=reason, actuator="arduino_pwm", mode=self.mode))
-        self.stop_ok = bool(self.pwm.stop())
+        self.stop_ok = self._motor_off()
         if self.stop_ok:
             self.motor_stops += 1
             self.db.add_event(self.batch_id, EV_STOP_CONFIRMED, elapsed,
@@ -704,6 +704,11 @@ class AutoControl:
         self._stop("mix_complete", dict(self.ref_detail, by="reference", hold_s=round(now - self.ref_ok_since, 1)))
         return True
 
+    def _motor_off(self) -> bool:
+        """실험 중 모터 끄기(자동 정지·멈추고 확인·PAUSE): 기록(stirctl)은 살려 두고 끔. 안 되면 마지막에만 기록 연결을 비움."""
+        soft = getattr(self.pwm, "stop_keep_reading", None)
+        return bool(soft() if soft is not None else self.pwm.stop())
+
     def _running_manual(self) -> bool:
         """RUNNING(작업자 판단) 본 실험: 맹물·기준이 아닌 fixed 모드."""
         return self.mode == "fixed" and not self.purpose and not self.s.get("fixed_auto_stop")
@@ -754,7 +759,7 @@ class AutoControl:
         elif ran < float(self.s["restir_seconds"]) and not over:
             return
         self.extra_on_s += ran
-        self.stop_ok = bool(self.pwm.stop())
+        self.stop_ok = self._motor_off()
         self.stopped_at = now
         if self.stop_ok:
             self.motor_stops += 1
@@ -1247,8 +1252,7 @@ class AutoControl:
     def pause(self) -> Dict[str, Any]:
         if not self.can_pause():
             return {"ok": False, "message": "RUNNING 모드에서 교반 중일 때만 일시정지할 수 있습니다."}
-        soft = getattr(self.pwm, "stop_keep_reading", None)   # PAUSE 는 실험이 이어지므로 읽기(stirctl)를 살려 둠
-        stopped = bool(soft() if soft is not None else self.pwm.stop())
+        stopped = self._motor_off()               # PAUSE 는 실험이 이어지므로 읽기(stirctl)를 살려 둠
         now = self._clock()
         self.paused = True
         self.paused_at = now
@@ -1805,7 +1809,7 @@ class AdamDoDriver:
 
     def stop_keep_reading(self) -> bool:
         """PAUSE 용: 읽기 연결(stirctl)은 끊지 않고 새 연결로 여러 번 끄기. 그래도 안 되면 마지막에만 끊음."""
-        for attempt in range(6):
+        for attempt in range(3):   # 최악에도 몇 초 안에 아래 강제 끄기로 넘어감
             if self._write_once(not self.on_value):
                 self._log("ADAM 코일 {} 끄기 (모터 OFF, 기록 유지)".format(self.coil))
                 return True
