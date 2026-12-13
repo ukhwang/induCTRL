@@ -1157,6 +1157,9 @@ button.small{{font-size:13px;padding:4px 10px;white-space:nowrap}} .runs th,.run
 {note}
 <h2>RUNNING(작업자 판단) vs RULE vs AI (재료별 가장 최근 1번씩)</h2>
 <div class="cards">{cards}</div>
+<h2>목표 탁도까지 남은 시간 학습</h2>
+<p>최근 200회 기록에서 같은 배합의 완료 실험을 읽습니다. 도달률 95~105%가 5초 유지될 때까지의 남은 초를 예측합니다. 학습 후 회차별 검증 오차를 표시합니다.</p>
+<form method="post" action="/api/eta/train"><input name="pin" type="password" placeholder="PIN (설정한 경우)"><button>PyTorch 잔여 시간 학습</button></form>
 <h2>모든 실험</h2>
 <p class="muted">이름 칸에 쓰고 <b>바꾸기</b>. CSV = 그 실험의 1초마다 센서 값(상부 탁도·전도도·온도·전력·모터·판정). <a href="/api/csv/summary">모든 실험 요약 CSV</a></p>
 <div class="pick-bar"><form id="pick-form" class="inline" method="post" action="/api/batch/delete-selected" onsubmit="return pickConfirm(event)"><button class="small danger" type="submit" id="pick-btn" disabled>선택 삭제 (0)</button></form>

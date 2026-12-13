@@ -32,6 +32,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from agent import Agent, PwmDriver, StirRunner, UploaderChild  # noqa: E402
+import eta
 import mlstop  # noqa: E402
 import results  # noqa: E402
 
@@ -801,6 +802,20 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
                 else:
                     ok, message = results.delete_batch(ctx.db_path, bid)
                 LOGGER.info("기록 %s: %s %s", "이름" if route.endswith("rename") else "삭제", bid, message)
+                self._results_page(message, ok)
+            elif route == "/api/eta/train" and ctx is not None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if not 0 <= length <= 1024:
+                    self.send_error(400)
+                    return
+                form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+                if queue.pin and form.get("pin", [""])[0] != queue.pin:
+                    self._results_page("PIN을 확인하세요.", False)
+                    return
+                try:
+                    ok, message = eta.train(ctx.db_path, ctx._recheck(), Path(ctx.model_path).with_name("eta.json"))
+                except Exception as error:
+                    ok, message = False, "잔여 시간 학습 실패: {}".format(error)
                 self._results_page(message, ok)
             elif route == "/api/ml/train" and ctx is not None:
                 if queue.pin and self.headers.get("x-exhibition-pin") != queue.pin:
