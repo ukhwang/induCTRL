@@ -554,15 +554,26 @@ class AutoControl:
 
     def _verify_step(self, now: float) -> None:
         within_time = (now - self.started) < float(self.s["max_run_seconds"])
+        restart_prob = None
         if self.mode == "ai" and self.model is not None:
             import mlstop
-            if now - self.phase_started < mlstop.CHECK_S:
+            age = now - self.phase_started
+            early = age < mlstop.CHECK_S
+            restart_model = self.model.get("restart_model")
+            if early and (age < 2 * mlstop.PAIR_S or not restart_model or not within_time
+                          or self.restirs >= self._max_restirs()):
                 return
             start = self.phase_started - self.started
             history = self.db.window_values(self.batch_id, self._recheck_channel(),
                                             now-self.phase_started+1, now=now)
-            result = mlstop.stopped_window(history, start, self._elapsed(), self.clear_v,
+            result = mlstop.stopped_window(history, start, now - self.started, self.clear_v,
                                            self.ref.get("turb_v"), self.s["ref_reach_pct"], self._verify_delta())
+            if early:
+                if result is None or result["passed"]:
+                    return
+                restart_prob = mlstop.predict(restart_model, mlstop.restart_features(result))
+                if not (mlstop.THRESHOLD <= restart_prob <= 1.0):
+                    return
             if result is None:
                 self.phase = "done"
                 self.recheck_failed = True
@@ -582,9 +593,11 @@ class AutoControl:
             failed = drift is not None and drift > self._verify_delta()
         if failed and \
                 self.restirs < self._max_restirs() and within_time:
+            restart_at = self._elapsed()
             applied = self.pwm.set_speed(self.start_pct(self.payload))
             self.restirs += 1
-            self.db.add_event(self.batch_id, EV_RESTIR, self._elapsed(), {
+            self.db.add_event(self.batch_id, EV_RESTIR, restart_at, {
+                "restart_prob": restart_prob,
                 "count": self.restirs, "ref": self.ref_value, "value": value, "drift": round(drift, 4),
                 "reach_rate": None if self.stop_reach is None else round(self.stop_reach, 1),
                 "seconds": float(self.s["restir_seconds"]), "ok": applied is not None})
@@ -637,6 +650,9 @@ class AutoControl:
 
     def _verify_delta(self) -> float:
         """멈춘 뒤 허용 변화(V). 기준값이 있으면 '기준 실험 때 변한 만큼 × 1.5' (무거운 가루는 원래 가라앉음)."""
+        if self.mode == "ai" and self.model is not None and self.ref:
+            import mlstop
+            return mlstop.drift_allow(self.ref.get("drift_v"), self.s["ref_drift_factor"], self.s["ref_drift_min_v"])
         if self.ref is not None and self.ref.get("drift_v") is not None:
             return max(float(self.ref["drift_v"]) * float(self.s["ref_drift_factor"]), float(self.s["ref_drift_min_v"]))
         return float(self.s["recheck_delta"])
@@ -1333,6 +1349,7 @@ class AutoControl:
         if self.resumes_left() <= 0:
             return {"ok": False, "message": "다시 시작은 최대 {}번입니다. STOP 으로 실험을 끝내 주세요.".format(
                 int(self.s.get("max_resumes", 5) or 0))}
+        requested_at = self._elapsed()
         applied = self.pwm.set_speed(self.start_pct(self.payload))
         if getattr(self.pwm, "enabled", False) and applied is None:
             self.pwm.stop()
@@ -1343,7 +1360,7 @@ class AutoControl:
         self.paused_at = None
         self.resumes += 1
         self.last_seq_change = now                # 멈춘 동안의 판정 기록 공백을 '센서 끊김'으로 보지 않음
-        self.db.add_event(self.batch_id, EV_RESUMED, now - self.started,
+        self.db.add_event(self.batch_id, EV_RESUMED, requested_at,
                           {"count": self.resumes, "resumes_left": self.resumes_left()})
         self._log("다시 시작 {}회째".format(self.resumes))
         return {"ok": True, "resumes_left": self.resumes_left()}

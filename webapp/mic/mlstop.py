@@ -1,14 +1,12 @@
-"""AI 모드: '지금 멈추면 30초 동안 기준만큼 안정적일까?'를 배우는 지도학습 (MIC 안에서, 추가 설치 없이).
+"""AI 모드: 정지 후 품질과 작업자의 재시작 판단을 별도로 학습.
 
 기준값(같은 물·가루 양, 실험 3회 이상 평균)이 있어야 씁니다. 없으면 AI 모드 = RULE 판정.
 
 학습 데이터 = 모터를 멈춘 순간 하나하나
     RUNNING 의 PAUSE, RULE/AI 의 자동 정지(다시 교반 뒤 정지 포함)마다 샘플 1개.
-    RUNNING 에서는 [가루 넣음] 뒤 PAUSE 를 30초 이상 해야 샘플이 됩니다.
-
-정답(라벨) = 합격/불합격 (RULE·AI·고정 시간의 정지 후 확인과 같은 기준)
-    합격 = 멈춘 순간(직전 3초 평균) 도달률 95~105 %
-           그리고 멈춘 뒤 30초 값의 최대 차이(drift) ≤ max(기준값 drift × 1.5, 0.02 V).
+    재시작이 있으면 정지 직후와 재시작 직전 각 2초 평균을 비교. 마지막 정지는 10초에 확인.
+    품질 합격 = 마지막 평균 도달률 95~105 % 및 평균 차이 ≤ max(기준 drift × 1.5, 0.02 V).
+    작업자의 재시작/대기는 별도 모델의 행동 라벨.
     (변화만 보면 가루가 바닥에 깔린 채 일찍 멈춰도 '합격'이 되므로 도달률을 같이 봅니다.)
 
 특징 = 멈추기 직전 10초, 3개만
@@ -27,8 +25,7 @@
 
 처음 보는 양(예: 0.3 g): 기준값이 없으면 같은 물 양의 양쪽 이웃 기준값(0.2 g·0.5 g)을 직선으로 이어서 씀(interpolate_reference).
     검증 = '가루 양 하나를 통째로 빼고 학습 → 그 양을 맞혀 보기' 정확도(양이 3가지 이상일 때).
-AI 모드는 1초마다 '지금 멈추면 합격할 확률'을 계산해 기준(기본 0.6)을 연속으로 넘으면 멈춥니다.
-최소 교반 시간(온도 보정, 30초 이상)은 안전장치로 꼭 지키고, 멈춘 뒤 30초 확인·다시 교반 횟수는 RULE 과 같습니다.
+AI 모드는 최소 교반 시간 이후 합격 확률이 기준을 연속으로 넘으면 정지 후 품질을 확인합니다.
 
 검증 = 실험 단위 k-겹(같은 실험이 학습·검증에 같이 안 들어감) 정확도. 발표에는 이 숫자를 씁니다.
 """
@@ -44,8 +41,9 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-MODEL_VERSION = 3        # 로지스틱(대체용)
-MLP_VERSION = 4          # PyTorch 신경망
+MODEL_VERSION = 5        # 로지스틱(대체용)
+MLP_VERSION = 6          # PyTorch 신경망
+PAIR_S = 2.0
 AUG_WEIGHT = 0.5        # 증강 샘플 학습 가중치(실측 = 1)
 AUG_MAX_RATIO = 3       # 증강 ≤ 실측 × 3
 JITTER_COPIES = 2
@@ -112,17 +110,21 @@ def _ro(db_path: str) -> sqlite3.Connection:
     return sqlite3.connect("file:{}?mode=ro".format(Path(db_path).as_posix()), uri=True, timeout=2)
 
 
-def _off_intervals(con: sqlite3.Connection, batch_id: str, end_s: float) -> List[Tuple[float, float]]:
-    """모터가 꺼져 있던 구간 [(멈춘 시각, 다시 켠 시각)]: PAUSE→다시 시작, 자동 정지→다시 교반. 끝까지면 end_s."""
-    out = []  # type: List[Tuple[float, float]]
+def _off_intervals(con, batch_id, end_s):
+    """Return stop time, end time and closing event (None for the final hold)."""
+    out = []
     start = None  # type: Optional[float]
     for kind, at, detail in con.execute(
             "SELECT event_type, elapsed_s, detail_json FROM events WHERE batch_id = ? AND event_type IN "
-            "('paused', 'resumed', 'stop_requested', 'restir_started') ORDER BY id", (batch_id,)):
+            "('paused', 'resumed', 'stop_requested', 'stop_unconfirmed', 'restir_started') ORDER BY id", (batch_id,)):
         at = float(at or 0)
-        if kind == "restir_started":
+        if kind == "stop_unconfirmed":
+            start = None
+            continue
+        if kind in ("paused", "resumed", "restir_started"):
             try:
-                if json.loads(detail or "{}").get("ok") is False:
+                event = json.loads(detail or "{}")
+                if event.get("ok") is False or event.get("motor_off") is False:
                     continue
             except (ValueError, AttributeError):
                 continue
@@ -136,10 +138,10 @@ def _off_intervals(con: sqlite3.Connection, batch_id: str, end_s: float) -> List
         if kind in ("paused", "stop_requested") and start is None:
             start = at
         elif kind in ("resumed", "restir_started") and start is not None:
-            out.append((start, max(start, at)))
+            out.append((start, max(start, at), kind))
             start = None
     if start is not None:
-        out.append((start, max(start, end_s)))
+        out.append((start, max(start, end_s), None))
     return out
 
 
@@ -207,26 +209,30 @@ def _find_ref(refs: Any, water_l: Any, solute_g: Any) -> Optional[Dict[str, Any]
 
 
 def stopped_window(points, start, end, clear_v, ref_v, reach_pct, allow):
-    """Score one uninterrupted stop, using measured seconds 0–2 and 8–10."""
-    if end - start < CHECK_S:
+    """Compare [start,start+2) to [end-2,end); never include the restart."""
+    if end - start < 2 * PAIR_S:
         return None
-    post = [(t-start, v) for t, v in points if start < t <= start+CHECK_S]
-    if not post or post[0][0] > 1.5 or post[-1][0] < 9.0:
+    post = [(t, v) for t, v in points if start <= t < end]
+    if not post or post[0][0]-start > 1.5 or end-post[-1][0] > 1.5:
         return None
     if any(not math.isfinite(v) for _, v in post) or any(
             not 0 < b[0]-a[0] <= 1.5 for a,b in zip(post,post[1:])):
         return None
-    early = [v for t,v in post if t <= 2]
-    late = [v for t,v in post if t > 8]
+    early = [v for t,v in post if t < start + PAIR_S]
+    late = [v for t,v in post if t >= end - PAIR_S]
     if not early or not late:
         return None
     first, last = sum(early)/len(early), sum(late)/len(late)
     rate = reach_rate(last, clear_v, ref_v)
-    if rate is None:
+    if rate is None or not math.isfinite(rate):
         return None
     drift = abs(last-first)
     return {"passed": abs(rate-100) <= reach_pct and drift <= allow,
             "first": first, "last": last, "drift": drift, "reach_rate": rate}
+
+
+def restart_features(result):
+    return [result["last"] - result["first"], result["drift"], result["reach_rate"] - 100.0]
 
 
 def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs: Any = None,
@@ -269,14 +275,18 @@ def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs:
     turb_ch = "turbidity_top" if any(r[0] == "turbidity_top" for r in rows) else "turbidity_bottom"
     turb = [(float(t or 0), float(v)) for ch, t, v in rows if ch == turb_ch]
     out = []
-    for idx, (a, b) in enumerate(offs):
+    for idx, (a, b, restart) in enumerate(offs):
         if powder and a <= powder_at:
             continue
-        result = stopped_window(turb, a, b, clear_v, ref["turb_v"], reach_pct, allow)
+        if not restart and b - a < CHECK_S:
+            continue
+        end = b if restart else a + CHECK_S
+        result = stopped_window(turb, a, end, clear_v, ref["turb_v"], reach_pct, allow)
         if result is None:
             continue
         drift = result["drift"]
-        win = [(t, v) for t, v in turb if a - WINDOW_S < t <= a]
+        on_start = max(powder_at, offs[idx-1][1] if idx else 0.)
+        win = [(t, v) for t, v in turb if max(on_start, a - WINDOW_S) <= t < a]
         f = features(win, float(clear_v), float(ref["turb_v"]))
         if f is None:
             continue
@@ -288,13 +298,25 @@ def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs:
                 continue
             start = max(powder_at, offs[idx-1][1] if idx else 0.)
             history = [(t,v) for t,v in turb if max(start, a-65) <= t <= a]
-            on_s = a - powder_at - sum(max(0., y-max(x,powder_at)) for x,y in offs[:idx])
+            on_s = a - powder_at - sum(max(0., y-max(x,powder_at)) for x,y,_ in offs[:idx])
             score, eligible = dispersion.evaluate(dispersion_config, summary.get("solute_g"),
                                                   summary.get("water_l"), history, a, on_s)
             if score is None:
                 continue
             reached = reached and eligible
+        actions = []
+        if summary.get("control_mode") == "fixed" and not summary.get("purpose"):
+            if restart == "resumed":
+                actions.append((restart_features(result), 1))
+                # One earlier wait per cycle, with no overlap with the restart window.
+                wait_end = min(a + CHECK_S, b - PAIR_S)
+                wait = stopped_window(turb, a, wait_end, clear_v, ref["turb_v"], reach_pct, allow)
+                if wait:
+                    actions.append((restart_features(wait), 0))
+            elif not restart and reached:
+                actions.append((restart_features(result), 0))
         out.append({"batch_id": batch_id, "at_s": round(a, 1), "features": f, "drift": round(drift, 4),
+                    "restart_s": b if restart else None, "actions": actions,
                     "allow": round(allow, 4), "reach_rate": None if rate is None else round(rate, 1),
                     "label": 1 if reached and drift <= allow else 0,
                     "mode": summary.get("control_mode"), "solute_g": _amount(summary.get("solute_g")),
@@ -544,11 +566,20 @@ def train(db_path: str, model_path: str, *, threshold: float = THRESHOLD, consec
             a_total += len(te)
     X, y, sw, n_aug = _train_set(samples, use_augment, seed)
     model = _fit_any(X, y, epochs, sw, engine, torch_mod)
+    actions = [action for sample in samples for action in sample.get("actions", [])]
+    resumes = sum(label for _, label in actions)
+    waits = len(actions) - resumes
+    if resumes and waits:
+        inputs, labels = zip(*actions)
+        restart_model = _fit_any(list(inputs), list(labels), epochs, None, engine, torch_mod)
+        restart_model.pop("state_dict", None)
+        model["restart_model"] = restart_model
     used = model.get("engine")
     info = {
         "version": MLP_VERSION if model.get("kind") == "mlp" else MODEL_VERSION,
         "features": list(FEATURES), "threshold": threshold, "consecutive": consecutive,
         "samples": len(samples), "runs": len(runs), "holds": holds, "drifts": len(samples) - holds,
+        "resumes": resumes, "waits": waits,
         "real_samples": len(samples), "aug_samples": n_aug, "train_samples": len(X),
         "augment": "jitter+mix" if use_augment else "none",
         "amounts": ["{:g}".format(g) for g in amounts],
@@ -591,6 +622,8 @@ def train(db_path: str, model_path: str, *, threshold: float = THRESHOLD, consec
         msg += " · " + info["fallback"]
     if info["advice"]:
         msg += " · " + info["advice"]
+    msg += " · 재시작 {}건 / 대기 {}건 ({})".format(resumes, waits,
+            "행동 모델 학습" if resumes and waits else "행동 모델 없음 · 10초 품질 확인")
     return dict(info, ok=True, message=msg)
 
 
@@ -619,7 +652,7 @@ def load(model_path: Optional[str]) -> Optional[Dict[str, Any]]:
 def public_info(model: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if not model:
         return None
-    keys = ("samples", "runs", "holds", "drifts", "cv", "cv_folds", "cv_accuracy", "cv_tested", "baseline_accuracy",
+    keys = ("samples", "runs", "holds", "drifts", "resumes", "waits", "cv", "cv_folds", "cv_accuracy", "cv_tested", "baseline_accuracy",
             "false_stops", "tested_fails", "advice", "check_s", "threshold", "consecutive", "engine", "trained_at",
             "engine_label", "torch_version", "fallback", "real_samples", "aug_samples", "train_samples", "augment",
             "amounts", "amount_cv_accuracy", "amount_cv", "model_file", "trained_on", "hidden")

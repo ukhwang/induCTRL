@@ -83,7 +83,24 @@ class SampleTests(unittest.TestCase):
     def test_restart_is_boundary_not_failure_label(self):
         path = make_db([("b", [(50, 59, 0), (70, 84, 0), (100, 118, .3)])])
         samples = mlstop.collect(path)
-        self.assertEqual([(s["at_s"], s["label"]) for s in samples], [(70, 1), (100, 0)])
+        self.assertEqual([(s["at_s"], s["label"]) for s in samples], [(50, 1), (70, 1), (100, 0)])
+
+    def test_late_restart_uses_only_pre_command_readings(self):
+        path = make_db([("b", [(50, 70, 0), (90, None, 0)])])
+        con = stir_db.connect(path)
+        con.execute("UPDATE readings SET value=1.6 WHERE elapsed_s IN (68,69)")
+        con.execute("UPDATE readings SET value=9 WHERE elapsed_s=70")
+        con.commit()
+        con.close()
+        sample, final = mlstop.collect(path)
+        self.assertEqual(sample["reach_rate"], 120)
+        self.assertEqual(sample["label"], 0)
+        self.assertEqual([label for _, label in sample["actions"]], [1, 0])
+        self.assertIsNone(final["restart_s"])
+        model_path = os.path.join(os.path.dirname(path), "restart.json")
+        result = mlstop.train(path, model_path, min_samples=2, engine="logistic")
+        self.assertEqual((result["resumes"], result["waits"]), (1, 2))
+        self.assertIn("restart_model", mlstop.load(model_path))
 
     def test_reached_but_drifting_is_fail(self):
         path = make_db([("b1", [(70, None, 0.3)])])                    # 도달률 100 %, 30초에 0.3 V 변함
@@ -92,7 +109,7 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(s["label"], 0)
 
     def test_short_stops_clear_water_and_no_reference_skipped(self):
-        path = make_db([("b1", [(15, 24, 0.8)])])                     # 멈춘 뒤 10초뿐 → 30초 확인 못 함
+        path = make_db([("b1", [(15, 18, 0.8)])])                     # 두 구간 겹침
         self.assertEqual(mlstop.collect(path), [])
         path = os.path.join(tempfile.mkdtemp(), "d.sqlite3")
         con = stir_db.connect(path)
@@ -240,6 +257,23 @@ def events(db, kind):
 
 
 class AiModeTests(unittest.TestCase):
+    def test_early_restart_requires_bad_quality_and_confident_action(self):
+        agent, clock, db, pwm, ctl = build_ai(model_file())
+        db.rng = 0.01
+        step(agent, clock, db, 32)
+        self.assertEqual(ctl.phase, "verify")
+        ctl.model["restart_model"] = dict(ctl.model, weights=[0, 0, 0], bias=4)
+        step(agent, clock, db, 4)
+        self.assertEqual(ctl.phase, "verify")
+        db.off, db.drift = True, 0.5
+        ctl.model["restart_model"]["bias"] = -4
+        step(agent, clock, db, 1)
+        self.assertEqual(ctl.phase, "verify")
+        ctl.model["restart_model"]["bias"] = 4
+        step(agent, clock, db, 1)
+        self.assertEqual(ctl.phase, "restir")
+        self.assertGreater(events(db, "restir_started")[0]["restart_prob"], 0.9)
+
     def test_confident_model_waits_for_recipe_target(self):
         agent, clock, db, pwm, ctl = build_ai(model_file())
         db.window_values = lambda *a, **kw: [(clock.t-i, 3.0) for i in (2, 1, 0)]

@@ -169,7 +169,7 @@ function init(root) {
     reference: '기준: 한 번 누르면 기계가 3번 반복 — 길게 교반(기본 180초) → 자동 PAUSE → 더 안 가라앉으면(20초 동안 0.02 V 아래, 최대 3분) 자동 STOP → 5초 뒤 다음. 끝나면 기준값·대기 시간 자동 저장. STOP 누르면 중단',
     timed: '고정 시간(비교용): START 뒤 @@T@@초 돌리고 멈춤 → 30초 확인해서 합격/불합격만 기록(다시 교반 없음)',
     rule: 'RULE: START 뒤 최소 시간(30~60초) + 도달률 95~105% + 10초 안정 → 자동 정지 → 30초 확인, 불합격이면 다시 교반',
-    ai: 'AI: |100−도달률|·흔들림·기울기로 "지금 멈추면 합격할 확률" 계산 → 기준을 연속으로 넘으면 멈추고 10초 확인(RULE 과 같은 다시 교반 횟수)',
+    ai: 'AI는 멈춘 뒤 첫 2초와 최근 2초를 비교합니다. 품질 미달이고 재시작 확률이 90% 이상이면 조기 재교반합니다. 최종 품질은 10초에 확인합니다.',
   };
   /** 버튼 글자: RUNNING = START · PAUSE · STOP, RULE/AI = 교반 시작 · 비상 정지. 실험 중이면 그 실험의 모드 기준. */
   function paintButtons() {
@@ -236,7 +236,7 @@ function init(root) {
       ? `PyTorch 모델${m.torch_version ? ` ${m.torch_version}` : ''} · MIC에서 학습`
       : `기본 로지스틱 모델 · MIC에서 학습${m.fallback ? ' (PyTorch 없음)' : ''}`;
     const n = m.real_samples != null
-      ? `샘플 ${m.train_samples ?? m.samples} (실측 ${m.real_samples} + 증강 ${m.aug_samples ?? 0})`
+      ? `샘플 ${m.train_samples ?? m.samples} (실측 ${m.real_samples} + 증강 ${m.aug_samples ?? 0}) · 재시작 ${m.resumes ?? 0}건 / 대기 ${m.waits ?? 0}건${m.resumes && m.waits ? '' : ' (행동 모델 없음)'}`
       : `샘플 ${m.samples}개`;
     const amt = m.amount_cv_accuracy == null ? '' : ` · 처음 보는 양 정확도 ${m.amount_cv_accuracy}%`;
     return `${head} · ${n} · 실험 ${m.runs}회 · 정확도 ${acc}${base}${fs}${amt} (실측만, 실험 1개씩 통째로 빼고 시험) · ${m.trained_at ?? ''}`;

@@ -119,7 +119,7 @@
             <p id="ai-model" class="sim-note">학습된 모델 없음 → 학습 전에는 RULE 방식으로 멈춰요.</p>
             <div class="ai-actions"><button id="ai-train" class="rule-toggle" type="button">AI 정지 모델 학습</button>
               <span id="ai-msg" class="sim-note" role="status"></span></div>
-            <p class="sim-note">멈출 때마다 샘플 1개: 정지 후 첫 2초와 8~10초 평균 탁도 차이가 허용폭 이내이고 마지막 평균 도달률이 95~105 %이면 '합격'. 이 실측 결과로 '지금 멈추면 합격할 확률'을 배워요. 학습 데이터는 실측에서만 늘리고(작은 흔들기·이웃 양 섞기), 정확도는 실측으로만 잽니다.</p>
+            <p class="sim-note">정지 직후 2초와 재시작 직전 2초의 평균 탁도를 비교합니다. 마지막 정지는 10초에 확인합니다. 평균 차이와 목표 도달률로 품질을 평가하고 RUNNING의 재시작·대기를 따로 학습합니다. 표시된 정확도는 정지 품질 예측에만 해당합니다.</p>
           </fieldset>
 
           <label class="sim-field">
