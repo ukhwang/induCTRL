@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 DEFAULT_CONTROL = {
+    "dispersion": None,
     "fixed_seconds": 120.0,     # fixed: 이 시간 동안 돌리고 정지(비교 기준)
     "clear_run_s": 30.0,        # 맹물 모드: 이만큼 돌리고 멈춘 뒤 맑은 물 값·흔들림을 자동 저장
     "settle_minutes": 0.0,      # 가라앉히기(W분): 실험이 끝나면 모터 끈 채 이 시간 동안 탁도를 지켜봄. 0 = 끔
@@ -776,6 +777,10 @@ class AutoControl:
         if over or not self.stop_ok:
             self.phase = "done"
             return
+        if self.s.get("dispersion") is not None and self.mode == "ai" and by_ml is None:
+            self.phase = "done"
+            self.stop_reason = "dispersion_unconfirmed"
+            return
         self._begin_verify()
 
     def _record_temp(self, seq: Optional[int]) -> None:
@@ -880,6 +885,9 @@ class AutoControl:
                                           "from": "powder" if self.powder_at is not None else "start"})
             elif now - self.last_seq_change >= float(self.s["stale_decision_s"]):
                 self._stop("sensor_stale", {"no_decision_s": round(now - self.last_seq_change, 1)})
+        elif self.mode == "ai" and self.s.get("dispersion") is not None and (
+                not self.model or self.model.get("dispersion_config") != self.s["dispersion"]):
+            self._stop("dispersion_model_required", {"message": "분산도 보정 설정으로 AI 재학습 필요"})
         elif self.mode == "ai" and self.model is not None and self._ml_step(elapsed):
             pass
         elif self.ref is not None and self.mode in ("rule", "ai") and not (self.mode == "ai" and self.model is not None) and \
@@ -1223,6 +1231,21 @@ class AutoControl:
         if add_reading is not None:
             add_reading(self.batch_id, self.last_seq or 0, elapsed, "ml_prob", round(self.ml_prob, 4), "")
         threshold, need = self._ml_limits()
+        dispersion_cfg = self.s.get("dispersion")
+        if dispersion_cfg is not None:
+            import dispersion
+            now = self._clock()
+            start = max(self.started, self.powder_at or self.started)
+            if self.phase == "restir":
+                start = max(start, self.phase_started)
+            history = self.db.window_values(self.batch_id, "turbidity_top", 65, now=now)
+            score, eligible = dispersion.evaluate(
+                dispersion_cfg, self.payload.get("solute_g"), self.payload.get("water_l"),
+                [(t,v) for t,v in history if t >= start-self.started], elapsed, on_s-self.powder_on_s)
+            self.ref_detail["dispersion_pct"] = score
+            if not eligible:
+                self.ml_streak = 0
+                return False
         reached = f[0] <= float(self.s["ref_reach_pct"])
         self.ml_streak = self.ml_streak + 1 if reached and self.ml_prob >= threshold else 0
         return self.ml_streak >= need

@@ -203,7 +203,7 @@ def _find_ref(refs: Any, water_l: Any, solute_g: Any) -> Optional[Dict[str, Any]
 def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs: Any = None,
                   clear_water_v: Optional[float] = None, check_s: float = CHECK_S,
                   factor: float = DRIFT_FACTOR, min_v: float = DRIFT_MIN_V,
-                  reach_pct: float = REACH_PCT) -> List[Dict[str, Any]]:
+                  reach_pct: float = REACH_PCT, dispersion_config=None) -> List[Dict[str, Any]]:
     """실험 하나 → 멈춘 순간마다 {features, label, at_s, drift}. 기준값·맹물 값이 없으면 []."""
     ref = summary.get("reference") if isinstance(summary.get("reference"), dict) else None
     saved = _find_ref(refs, summary.get("water_l"), summary.get("solute_g"))
@@ -240,7 +240,7 @@ def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs:
     turb_ch = "turbidity_top" if any(r[0] == "turbidity_top" for r in rows) else "turbidity_bottom"
     turb = [(float(t or 0), float(v)) for ch, t, v in rows if ch == turb_ch]
     out = []
-    for a, b in offs:
+    for idx, (a, b) in enumerate(offs):
         if powder and a <= powder_at:
             continue
         end = min(b, a + check_s)
@@ -256,6 +256,22 @@ def batch_samples(db_path: str, batch_id: str, summary: Dict[str, Any], *, refs:
             continue
         rate = reach_rate(base, float(clear_v), float(ref["turb_v"]))
         reached = rate is not None and abs(rate - 100.0) <= reach_pct
+        if dispersion_config is not None:
+            import dispersion
+            if turb_ch != "turbidity_top":
+                continue
+            post_times = [t for t,_ in turb if a < t <= end]
+            if post_times[-1] < a + check_s - POST_SLACK_S or any(
+                    y-x > 1.5 for x,y in zip([a]+post_times, post_times)):
+                continue
+            start = max(powder_at, offs[idx-1][1] if idx else 0.)
+            history = [(t,v) for t,v in turb if max(start, a-65) <= t <= a]
+            on_s = a - powder_at - sum(max(0., y-max(x,powder_at)) for x,y in offs[:idx])
+            score, eligible = dispersion.evaluate(dispersion_config, summary.get("solute_g"),
+                                                  summary.get("water_l"), history, a, on_s)
+            if score is None:
+                continue
+            reached = reached and eligible
         out.append({"batch_id": batch_id, "at_s": round(a, 1), "features": f, "drift": round(drift, 4),
                     "allow": round(allow, 4), "reach_rate": None if rate is None else round(rate, 1),
                     "label": 1 if reached and drift <= allow else 0,
@@ -523,7 +539,7 @@ def train(db_path: str, model_path: str, *, threshold: float = THRESHOLD, consec
         "advice": advice(len(samples), holds),
         "engine": used, "engine_label": _engine_label(used), "torch_version": model.get("torch_version"),
         "fallback": fallback if used != "pytorch" and engine != "logistic" else None,
-        "trained_on": "MIC",
+        "trained_on": "MIC", "dispersion_config": kw.get("dispersion_config"),
         "trained_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock())),
     }
     folder = os.path.dirname(os.path.abspath(model_path)) or "."

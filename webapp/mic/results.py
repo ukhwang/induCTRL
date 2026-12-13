@@ -23,6 +23,8 @@ MODE_TEXT = {"fixed": "RUNNING(작업자 판단)", "timed": "고정 시간(비�
 MATERIAL_TEXT = {"saltwater": "소금물", "caco3": "탄산칼슘", "caco3_top": "탄산칼슘(상부 탁도)",
                  "caco3_bottom": "탄산칼슘(하부 탁도)"}
 REASON_TEXT = {
+    "dispersion_model_required": "분산도 보정 설정으로 재학습 필요",
+    "dispersion_unconfirmed": "재교반 분산도 미확인",
     "mix_complete": "다 섞여서 자동 정지",
     "fixed_time": "정해진 시간 끝",
     "max_run_time": "최대 시간 안전 정지",

@@ -140,6 +140,7 @@
   },
   "_control_note": "MIC 에이전트 --auto-control 전용. ai: high_pct 로 boost_seconds 동안 → cruise_pct(Njs 근처) → 완료 판정에 정지. max_run_seconds 가 지나거나 판정 기록이 stale_decision_s 동안 멈추면 무조건 정지.",
   "control": {
+    "dispersion": null,
     "high_pct": 90,
     "cruise_pct": 50,
     "boost_seconds": 20,

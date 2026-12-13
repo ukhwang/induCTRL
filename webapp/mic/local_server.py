@@ -530,7 +530,7 @@ class ResultsContext:
             v = control.get(key, s.get(key))
             return float(v) if isinstance(v, (int, float)) else float(default)
         cw = control.get("clear_water_v", s.get("clear_water_v"))
-        return {"refs": control.get("references") or [],
+        return {"dispersion_config": control.get("dispersion"), "refs": control.get("references") or [],
                 "clear_water_v": float(cw) if isinstance(cw, (int, float)) else None,
                 "check_s": num("ref_check_s", mlstop.CHECK_S),
                 "factor": num("ref_drift_factor", mlstop.DRIFT_FACTOR),
