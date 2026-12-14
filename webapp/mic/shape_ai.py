@@ -22,14 +22,15 @@ from pathlib import Path
 VERSION = "shape-v1"
 WINDOW = 10.0        # 모양을 보는 구간(초)
 EDGE = 3.0           # 기울기 계산용 앞·뒤 평균 구간(초)
-HOLD = 5.0           # 조건이 이만큼 연속이어야 멈춤
+HOLD = 3.0           # 조건이 이만큼 연속이어야 멈춤(사람보다 빨리)
 MIN_STIR = 30.0      # 최소 교반(초)
 CHECK = 30.0         # 멈춘 뒤 확인(초)
 MIN_LEVEL = 0.05     # V. 이보다 낮으면 비율 계산 안 함
 # 멈춘 뒤 다시 교반: 탄산칼슘은 멈추면 원래 조금씩 가라앉음 → 작은 변화로 바로 켜면 멈춤·돌기를 반복함.
 RESTIR_WAIT = 5.0    # 멈춘 뒤 이 시간은 그냥 지켜봄(물살 잦아드는 시간)
-RESTIR_SUSTAIN = 3.0 # 넘은 상태가 이만큼 계속될 때만
-THRESHOLD = 0.8      # 신경망 '섞임 확률' 이 이 이상이 HOLD 초 계속되면 멈춤
+RESTIR_SUSTAIN = 5.0 # 넘은 상태가 이만큼 계속될 때만(잠깐 튀는 건 무시)
+THRESHOLD = 0.6      # 신경망 '섞임 확률' 이 이 이상이 HOLD 초 계속되면 멈춤
+RULE_ASSIST = 10.0   # 신경망이 망설여도 기준값(10초 변화·흔들림)이 이만큼 계속 '섞임'이면 멈춤
 MAX_RESTARTS = 5     # 멈췄다 다시 돌기 최대 횟수(설정 shape_max_restarts 로 바꿈)
 MATERIALS = ("caco3", "caco3_top")
 # 학습 기록이 없을 때 쓰는 기본 한계(비율)
@@ -92,7 +93,8 @@ def collect(db_path):
     - 기준 실험: 길게 섞은 뒤 자동 PAUSE 한 순간 = '확실히 섞임' 모양, 그 뒤 30초 = 섞인 뒤 자연스러운 가라앉음
     - RUNNING(작업자 판단): PAUSE 순간 = '섞였다' 모양, PAUSE→다시 START 사이 변화 = '다시 돌려야 할 만큼' 변화,
       다시 START→다음 PAUSE 시간 = 다시 돌리는 시간"""
-    out = {"stops": [], "drifts": [], "restarts": [], "restir_s": [], "runs": 0, "ref_runs": 0, "samples": []}
+    out = {"stops": [], "drifts": [], "restarts": [], "restir_s": [], "runs": 0, "ref_runs": 0, "samples": [],
+           "human_stop": []}
     uri = Path(db_path).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=3)) as db:
         for (bid,) in db.execute("SELECT batch_id FROM batches WHERE finished_at_utc IS NOT NULL ORDER BY batch_id"):
@@ -173,6 +175,8 @@ def collect(db_path):
                     used = True
             if used:
                 out["ref_runs" if purpose else "runs"] += 1
+            if used and not purpose and ends:
+                out["human_stop"].append(ends[0][1])          # 사람이 처음 멈춘 시각(START 부터)
     return out
 
 
@@ -186,7 +190,8 @@ def fit(data):
         lim["drift"] = max(FLOORS["drift"], _quantile(drifts, 0.8) * 1.5)
     # 다시 돌리는 기준: 작업자가 다시 START 한 때의 변화(중앙값). 합격 한계보다 확실히 커야 멈춤·돌기 떨림이 없음
     restarts = data.get("restarts", [])
-    lim["restart"] = max(lim["drift"] * 1.3, _quantile(restarts, 0.5)) if len(restarts) >= 3 \
+    # 크게 움직일 때만 다시 돌림(전력 아낌): 합격 한계의 2배 이상
+    lim["restart"] = max(lim["drift"] * 2.0, _quantile(restarts, 0.5)) if len(restarts) >= 3 \
         else lim["drift"] * DEFAULTS["restart_factor"]
     rs = data.get("restir_s", [])
     lim["restir_s"] = min(60.0, max(15.0, _quantile(rs, 0.5))) if len(rs) >= 3 else DEFAULTS["restir_s"]
@@ -197,7 +202,7 @@ def path_for(model_path):
     return Path(model_path).with_suffix(".shape.json")
 
 
-def train_classifier(samples):
+def train_classifier(samples, progress=None):
     """PyTorch 신경망(4→8→1)으로 '지금 멈춰도 될까(섞임 확률)' 학습. torch 가 없으면 로지스틱 회귀.
     정확도 = 실험 1개를 통째로 빼고 학습 → 그 실험으로 시험(반복)."""
     import mlstop
@@ -205,14 +210,21 @@ def train_classifier(samples):
     if sum(ys) < 3 or len(ys) - sum(ys) < 3:
         return None
     torch_mod, why = mlstop.torch_engine()
-    def fit_one(rows):
-        return mlstop._fit_any([x for _, x, _ in rows], [y for _, _, y in rows], 300, torch_mod=torch_mod)
-    model = fit_one(samples)
+    engine = "pytorch" if torch_mod is not None else "python"
+    def fit_one(rows, cb=None):
+        X, Y = [x for _, x, _ in rows], [y for _, _, y in rows]
+        if torch_mod is not None:
+            return torch_mod.fit(X, Y, epochs=300, progress=cb)
+        return mlstop.fit(X, Y, epochs=300, progress=cb)
+    report = progress or (lambda **kw: None)
+    report(stage="train", engine=engine, samples=len(ys), pos=sum(ys))
+    model = fit_one(samples, lambda ep, n, loss: report(stage="train", epoch=ep, epochs=n, loss=loss))
     pt = model.pop("state_dict", None)
     correct = tested = 0
     runs = sorted({b for b, _, _ in samples})
     if len(runs) >= 3:
-        for r in runs:
+        for i, r in enumerate(runs):
+            report(stage="test", fold=i + 1, folds=len(runs))
             train_rows = [s for s in samples if s[0] != r]
             test_rows = [s for s in samples if s[0] == r]
             if len({y for _, _, y in train_rows}) < 2:
@@ -227,14 +239,22 @@ def train_classifier(samples):
             "accuracy": None if not tested else round(100.0 * correct / tested, 1)}
 
 
-def train(db_path, model_path):
+def train(db_path, model_path, progress=None):
+    report = progress or (lambda **kw: None)
+    report(stage="collect")
     data = collect(db_path)
+    report(stage="collected", runs=data["runs"], ref_runs=data["ref_runs"], samples=len(data["samples"]),
+           pos=sum(y for _, _, y in data["samples"]))
     lim = fit(data)
     lim.pop("restart_factor", None)
-    clf = train_classifier(data["samples"])
+    # '아직' 샘플은 실제로 탁도가 변하던 순간만 씀. 오래 꼼꼼히 돌린 실험은 앞 60% 도 이미 잔잔해서
+    # 그대로 쓰면 신경망이 '잔잔함 = 섞임' 을 못 배우고 확률이 안 올라감.
+    data["samples"] = [r for r in data["samples"] if r[2] == 1 or not rule_mixed_x(r[1], lim)]
+    clf = train_classifier(data["samples"], progress)
     model = {"version": VERSION, "trained_at": datetime.now(timezone.utc).isoformat(),
              "stops": len(data["stops"]), "drifts": len(data["drifts"]), "restarts": len(data["restarts"]),
              "runs": data["runs"], "ref_runs": data["ref_runs"], "limits": lim,
+             "human_stop_s": round(_quantile(data["human_stop"], 0.5), 1) if data["human_stop"] else None,
              "learned": len(data["stops"]) >= 3,
              "clf": None if clf is None else clf["model"],
              "clf_info": None if clf is None else {k: clf[k] for k in ("engine", "samples", "pos", "accuracy", "torch_note")}}
@@ -259,8 +279,11 @@ def train(db_path, model_path):
             "—" if clf["accuracy"] is None else "{}%".format(clf["accuracy"]))
     else:
         msg += " · 신경망: 샘플 부족(섞임·아직 각 3개 이상 필요) → 기준값으로 판단"
+    if model["human_stop_s"]:
+        msg += " · 사람이 처음 멈춘 시간(중앙값) {:.0f}초".format(model["human_stop_s"])
     if not model["learned"]:
         msg += " (멈춘 순간 3개 미만 → 기본값)"
+    report(stage="done", accuracy=None if clf is None else clf["accuracy"], message=msg)
     return {"ok": True, "message": msg, "model": model}
 
 
@@ -294,6 +317,15 @@ def classifier(model_path):
 def prob(clf, f, pvar):
     import mlstop
     return None if clf is None or f is None else mlstop.predict(clf, to_x(f, pvar))
+
+
+def rule_mixed_x(x, lim):
+    slope, spread = math.exp(x[0]) - 1e-4, math.exp(x[1]) - 1e-4
+    return slope <= lim["slope"] and spread <= lim["spread"]
+
+
+def rule_mixed(f, lim):
+    return f is not None and f["slope"] <= lim["slope"] and f["spread"] <= lim["spread"]
 
 
 def mixed(f, lim, clf=None, pvar=None):

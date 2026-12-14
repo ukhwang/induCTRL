@@ -52,6 +52,7 @@ STATIC = {
     "/chart.js": ("chart.js", "text/javascript; charset=utf-8"),
     "/sim.js": ("sim.js", "text/javascript; charset=utf-8"),
     "/live.js": ("live.js", "text/javascript; charset=utf-8"),
+    "/aiviz.js": ("aiviz.js", "text/javascript; charset=utf-8"),
     "/sensors.js": ("sensors.js", "text/javascript; charset=utf-8"),
     "/engine.js": ("engine.js", "text/javascript; charset=utf-8"),
     "/ui.js": ("ui.js", "text/javascript; charset=utf-8"),
@@ -598,8 +599,16 @@ class ResultsContext:
             maximum = None
         import shape_ai
         return {"model": cycle_ai.load(self.model_path), "shape": shape_ai.load(self.model_path),
-                "training": self.ml_training,
+                "training": self.ml_training, "progress": getattr(self, "train_progress", None),
                 "last": self.cycle_last, "max_restirs": maximum}
+
+    def _train_report(self, **kw):
+        """학습 과정 → 화면(손실 곡선·단계). 학습 스레드에서 부름."""
+        p = dict(getattr(self, "train_progress", None) or {"losses": []})
+        if "loss" in kw:
+            p["losses"] = (p.get("losses") or [])[-200:] + [[kw["epoch"], round(kw["loss"], 5)]]
+        p.update({k: v for k, v in kw.items() if k != "loss"})
+        self.train_progress = p
 
     def ml_train(self, cycles=False) -> bool:
         """학습을 뒤에서 시작. 이미 학습 중이면 False."""
@@ -608,11 +617,13 @@ class ResultsContext:
                 return False
             self.ml_training = True
 
+        self.train_progress = {"stage": "start", "losses": [], "started": time.time()}
+
         def work() -> None:
             try:
                 if cycles:
                     import shape_ai
-                    result = shape_ai.train(self.db_path, self.model_path)
+                    result = shape_ai.train(self.db_path, self.model_path, progress=self._train_report)
                     try:
                         cycle_ai.train(self.db_path, self.model_path)   # 예전 회차 기준도 같이 갱신(참고용)
                     except Exception as error:

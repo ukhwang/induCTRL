@@ -459,6 +459,7 @@ class AutoControl:
             self.shape = {"limits": lim, "learned": bool(model and model.get("learned")),
                           "clf": (model or {}).get("clf"), "clf_info": (model or {}).get("clf_info"), "p": None,
                           "runs": (model or {}).get("runs", 0), "hold_since": None, "f": None,
+                          "human_stop_s": (model or {}).get("human_stop_s"),
                           "a": None, "drift": None, "quality": None,
                           "message": "섞이는 중 (최소 {:.0f}초)".format(shape_ai.MIN_STIR)}
             self.db.add_event(batch_id, "shape_started", 0.0, {"limits": lim, "learned": self.shape["learned"]})
@@ -951,6 +952,7 @@ class AutoControl:
                 "drift": sh.get("drift"), "quality": sh.get("quality"), "off": self.stop_sent and self.phase != "restir",
                 "min_stir_s": sh.get("min_stir_s"), "temp_c": sh.get("temp_c"), "power_var": sh.get("power_var"),
                 "restirs": self.restirs, "restir": self.phase == "restir",
+                "human_stop_s": sh.get("human_stop_s"), "first_stop_s": self.candidate_at,
                 "p": None if sh.get("p") is None else round(sh["p"], 3), "clf_info": sh.get("clf_info")}
 
     def _shape_step(self, now):
@@ -998,10 +1000,21 @@ class AutoControl:
                         sh["min_stir_s"], "" if sh["temp_c"] is None else ", 물 {:.1f} °C".format(sh["temp_c"]))
                     return None
             sh["p"] = shape_ai.prob(sh["clf"], f, pinfo.get("var"))
-            if not force and (not shape_ai.mixed(f, sh["limits"], sh["clf"], pinfo.get("var")) or not power_ok):
+            # 규칙 보조: 신경망이 망설여도 기준값으로 잔잔한 상태가 RULE_ASSIST 초 계속되면 섞였다고 봄
+            if shape_ai.rule_mixed(f, sh["limits"]):
+                sh["rule_since"] = sh.get("rule_since") or now
+            else:
+                sh["rule_since"] = None
+            assist = sh["clf"] is not None and sh["rule_since"] is not None \
+                and now - sh["rule_since"] >= shape_ai.RULE_ASSIST
+            ok_now = shape_ai.mixed(f, sh["limits"], sh["clf"], pinfo.get("var")) or assist
+            if not force and (not ok_now or not power_ok):
                 sh["hold_since"] = None
                 sh["message"] = "아직 탁도가 변하는 중" if power_ok else "모터 전력이 아직 출렁임"
                 return None
+            if assist and not shape_ai.mixed(f, sh["limits"], sh["clf"], pinfo.get("var")):
+                sh["hold_since"] = now - shape_ai.HOLD                        # 이미 20초 잔잔 → 바로 멈춤
+                sh["assisted"] = True
             if sh["hold_since"] is None:
                 sh["hold_since"] = now
             sh["message"] = "섞인 모양 확인 중 {:.0f}/{:.0f}초".format(now - sh["hold_since"], shape_ai.HOLD)
@@ -1017,9 +1030,14 @@ class AutoControl:
             self.motor_stops += int(self.stop_ok)
             recent = [v for t, v in pts if t >= now - 2.0]
             sh["a"] = sum(recent) / len(recent) if recent else self.last_on_value
-            sh["drift"], sh["hold_since"] = None, None
+            sh["drift"], sh["hold_since"], sh["rule_since"] = None, None, None
             self.phase = "verify"
-            sh["message"] = "섞였다고 판단 → 멈추고 {:.0f}초 지켜보는 중".format(shape_ai.CHECK)
+            hs = sh.get("human_stop_s")
+            faster = "" if self.phase == "restir" or not hs else " · 사람 평균 {:.0f}초보다 {:.0f}초 {}".format(
+                hs, abs(hs - self.candidate_at), "빠름" if self.candidate_at <= hs else "느림")
+            sh["message"] = "{} → 멈추고 {:.0f}초 지켜보는 중{}".format(
+                "규칙 보조로 섞였다고 판단(10초 잔잔)" if sh.pop("assisted", False) else "섞였다고 판단", shape_ai.CHECK,
+                faster)
             self.db.add_event(self.batch_id, EV_STOP_REQUESTED, now - self.started, self.shape_view())
             self.db.add_event(self.batch_id, EV_STOP_CONFIRMED if self.stop_ok else EV_STOP_UNCONFIRMED,
                               self._elapsed(), self.shape_view())

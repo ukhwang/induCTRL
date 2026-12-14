@@ -422,7 +422,7 @@ def _standardize(X: List[List[float]]) -> Tuple[List[float], List[float], List[L
 
 
 def fit(X: List[List[float]], y: List[int], epochs: int = 400, lr: float = 0.3, l2: float = 1e-3,
-        sample_weight: Optional[Sequence[float]] = None) -> Dict[str, Any]:
+        sample_weight: Optional[Sequence[float]] = None, progress: Any = None) -> Dict[str, Any]:
     """표준 라이브러리 로지스틱 회귀(양/음 균형 가중치)."""
     mean, std, Z = _standardize(X)
     n, d = len(Z), len(Z[0])
@@ -433,18 +433,23 @@ def fit(X: List[List[float]], y: List[int], epochs: int = 400, lr: float = 0.3, 
     sw = list(sample_weight) if sample_weight is not None else [1.0] * n
     w = [0.0] * d
     b = 0.0
-    for _ in range(epochs):
+    for ep in range(epochs):
         gw = [0.0] * d
         gb = 0.0
+        loss = 0.0
         for zi, yi, si in zip(Z, y, sw):
             p = _sigmoid(b + sum(wj * xj for wj, xj in zip(w, zi)))
-            g = (p - yi) * (w_pos if yi else w_neg) * si
+            cw = (w_pos if yi else w_neg) * si
+            loss -= cw * (math.log(max(p, 1e-9)) if yi else math.log(max(1 - p, 1e-9)))
+            g = (p - yi) * cw
             gb += g
             for j in range(d):
                 gw[j] += g * zi[j]
         b -= lr * gb / n
         for j in range(d):
             w[j] -= lr * (gw[j] / n + l2 * w[j])
+        if progress is not None and (ep % 10 == 0 or ep == epochs - 1):
+            progress(ep + 1, epochs, loss / n)
     return {"mean": mean, "std": std, "weights": w, "bias": b, "engine": "python"}
 
 

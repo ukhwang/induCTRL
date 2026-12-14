@@ -281,10 +281,11 @@ function init(root) {
       if (!useCycles()) return;
       cycleData = data;
       paintCycles();
+      if (window.AIViz?.isOpen()) window.AIViz.update(data.progress ?? { stage: "done", message: data.last?.message }, Boolean(data.training));
       ai.train.disabled = Boolean(data.training);
       ai.train.textContent = data.training ? '학습 중…' : '모양 학습';
       ai.msg.textContent = data.training ? '이전 실험까지 다시 계산 중…' : (data.last?.message ?? '');
-      if (data.training) aiTimer = setTimeout(loadAi, 1200);
+      if (data.training) aiTimer = setTimeout(loadAi, window.AIViz?.isOpen() ? 400 : 1200);
     } catch {
       cycleData = null;
       ai.samples.textContent = '회차 학습 상태를 읽지 못했습니다.';
@@ -358,6 +359,7 @@ function init(root) {
   ai.train?.addEventListener('click', async () => {
     ai.train.disabled = true;
     ai.msg.textContent = '학습 시작…';
+    if (useCycles()) window.AIViz?.open();
     const pin = document.getElementById('live-pin')?.value ?? '';
     try {
       const response = await fetch(useCycles() ? '/api/ml/cycles/train' : '/api/ml/train', {
@@ -377,7 +379,7 @@ function init(root) {
     } catch {
       ai.msg.textContent = '학습 요청 실패';
     }
-    setTimeout(loadAi, 800);
+    setTimeout(loadAi, window.AIViz?.isOpen() ? 300 : 800);
   });
   ruleToggle?.addEventListener('click', () => {
     ruleOpen = !ruleOpen;
@@ -616,7 +618,15 @@ function init(root) {
   }
 
   /* ── 상태 반영 ─────────────────────────────────────────────────────── */
+  function paintLiveProb() {
+    const box = root.querySelector('#ai-live');
+    if (!box) return;
+    const show = readForm().control_mode === 'ai' && useCycles();
+    box.hidden = !show;
+    if (show) window.AIViz?.drawLive(root.querySelector('#ai-live-chart'), 0.8);
+  }
   function paint() {
+    paintLiveProb();
     const status = state.status;
     const mic = status?.mic ?? null;
     const online = mic?.online === true;
@@ -652,6 +662,7 @@ function init(root) {
       kind = 'pending';
     } else if (active?.status === 'RUNNING' && mic?.shape) {
       const c = mic.shape;
+      window.AIViz?.pushLive(active.id ?? mic.batch_id ?? 'run', c);
       stateText = c.off ? 'AI: 멈추고 지켜보는 중 (전력 0)' : c.restir ? `AI: 탁도가 움직여 다시 교반 (${c.restirs}회)` : 'AI 교반 중';
       detail = `${c.message ?? ''}` + (c.slope == null ? '' : ` · 10초 변화 ${(c.slope * 100).toFixed(1)}% · 흔들림 ${(c.spread * 100).toFixed(1)}%`)
         + (c.p == null ? '' : ` · 섞임 확률 ${Math.round(c.p * 100)}%`)

@@ -31,7 +31,7 @@ def _net(d: int, hidden: int) -> nn.Module:
 
 
 def fit(X: List[List[float]], y: List[int], epochs: int = 400, hidden: int = HIDDEN, lr: float = 0.05,
-        weight_decay: float = 1e-3, sample_weight: Any = None) -> Dict[str, Any]:
+        weight_decay: float = 1e-3, sample_weight: Any = None, progress: Any = None) -> Dict[str, Any]:
     """X, y → {kind: mlp, mean, std, w1, b1, w2, b2, engine: pytorch, torch_version, state_dict}.
     sample_weight: 샘플마다 가중치(증강 샘플은 실측보다 작게)."""
     torch.manual_seed(SEED)
@@ -51,11 +51,13 @@ def fit(X: List[List[float]], y: List[int], epochs: int = 400, hidden: int = HID
     opt = torch.optim.Adam(net.parameters(), lr=lr, weight_decay=weight_decay)
     loss_fn = nn.BCEWithLogitsLoss(weight=W)
     loss = None
-    for _ in range(int(epochs)):
+    for ep in range(int(epochs)):
         opt.zero_grad()
         loss = loss_fn(net(Z), Y)
         loss.backward()
         opt.step()
+        if progress is not None and (ep % 10 == 0 or ep == int(epochs) - 1):
+            progress(ep + 1, int(epochs), float(loss.item()))   # 화면에 학습 과정(손실 곡선) 보여주기
     l1, l2 = net[0], net[2]
     return {"kind": "mlp", "mean": mean, "std": std,
             "w1": [[float(v) for v in row] for row in l1.weight.detach().tolist()],
