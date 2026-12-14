@@ -293,6 +293,14 @@ function init(root) {
   function paintAi() {
     if (!ai.panel) return;
     const show = readForm().control_mode === 'ai';
+    const noAmount = show && useCycles();   // 탄산칼슘 AI: 물·가루 입력칸 숨김
+    for (const id of ['live-amount', 'live-amount-chips']) {
+      const node = root.querySelector(`#${id}`);
+      if (node) node.hidden = noAmount;
+    }
+    const unknown = root.querySelector('#live-amount-unknown');
+    if (unknown) unknown.hidden = !noAmount;
+    if (noAmount && el.ref) el.ref.textContent = '';
     ai.panel.hidden = !show;
     const cycles = useCycles();
     if (cycles) ai.train.textContent = '모양 학습';
@@ -566,6 +574,7 @@ function init(root) {
     const body = action === 'START' ? { action, ...readForm() } : { action };
     if (body.control_mode === 'ai' && useCycles()) {
       body.control_mode = 'ai_shape';   // 가루 양과 무관하게 '섞인 모양'이면 멈춤
+      Object.assign(body, { amount_unknown: true, water_l: 1, solute_g: 0 });   // 양 입력 없음 → 센서만
     }
     const quiet = { PAUSE: '일시정지 신호를 보내는 중입니다…', RESUME: '다시 시작 신호를 보내는 중입니다…',
       POWDER: '가루 넣음을 기록하는 중입니다…' };

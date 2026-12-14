@@ -234,9 +234,14 @@ def _auto_names(runs: List[Dict[str, Any]]) -> None:
             SHORT_MODE.get(r.get("control_mode") or "", "")
         if not mode or not r.get("has_summary"):
             continue
-        key = (mode, _num_text(r.get("water_l")), _num_text(r.get("solute_g")))
-        counts[key] = counts.get(key, 0) + 1
-        r["auto_name"] = "{} {}L {}g_{}".format(key[0], key[1], key[2], counts[key])
+        if r.get("water_l") is None and r.get("solute_g") is None:      # AI: 양 모름
+            key = (mode, "양 모름", "")
+            counts[key] = counts.get(key, 0) + 1
+            r["auto_name"] = "{} 양 모름_{}".format(mode, counts[key])
+        else:
+            key = (mode, _num_text(r.get("water_l")), _num_text(r.get("solute_g")))
+            counts[key] = counts.get(key, 0) + 1
+            r["auto_name"] = "{} {}L {}g_{}".format(key[0], key[1], key[2], counts[key])
         if not r.get("label"):
             r["label"] = r["auto_name"]
 

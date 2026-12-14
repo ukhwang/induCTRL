@@ -158,3 +158,22 @@ class Control(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnknownAmount(Control):
+    def test_ai_without_amount_records_unknown(self):
+        payload = normalize_command({"action": "START", "material": "caco3", "water_l": 1, "solute_g": 0,
+                                     "control_mode": "ai_shape", "amount_unknown": True})["payload"]
+        self.assertTrue(payload["amount_unknown"])
+        self.assertIsNone(start_block_reason(payload, {}))
+        self.ctrl.begin("b", payload)
+        self.t0 = self.clock.t
+        self.run_trace(lambda s: 1.0 + max(0.0, 1 - s / 40.0), 200)
+        summary = self.ctrl.summary()
+        self.assertIsNone(summary["water_l"])
+        self.assertIsNone(summary["solute_g"])
+        self.assertTrue(summary["amount_unknown"])
+        import results
+        runs = [{"control_mode": "ai", "has_summary": True, "water_l": None, "solute_g": None}]
+        results._auto_names(runs)
+        self.assertEqual(runs[0]["auto_name"], "AI 양 모름_1")
