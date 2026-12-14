@@ -197,7 +197,7 @@ def path_for(model_path):
     return Path(model_path).with_suffix(".shape.json")
 
 
-def train_classifier(samples):
+def train_classifier(samples, progress=None):
     """PyTorch 신경망(4→8→1)으로 '지금 멈춰도 될까(섞임 확률)' 학습. torch 가 없으면 로지스틱 회귀.
     정확도 = 실험 1개를 통째로 빼고 학습 → 그 실험으로 시험(반복)."""
     import mlstop
@@ -205,14 +205,21 @@ def train_classifier(samples):
     if sum(ys) < 3 or len(ys) - sum(ys) < 3:
         return None
     torch_mod, why = mlstop.torch_engine()
-    def fit_one(rows):
-        return mlstop._fit_any([x for _, x, _ in rows], [y for _, _, y in rows], 300, torch_mod=torch_mod)
-    model = fit_one(samples)
+    engine = "pytorch" if torch_mod is not None else "python"
+    def fit_one(rows, cb=None):
+        X, Y = [x for _, x, _ in rows], [y for _, _, y in rows]
+        if torch_mod is not None:
+            return torch_mod.fit(X, Y, epochs=300, progress=cb)
+        return mlstop.fit(X, Y, epochs=300, progress=cb)
+    report = progress or (lambda **kw: None)
+    report(stage="train", engine=engine, samples=len(ys), pos=sum(ys))
+    model = fit_one(samples, lambda ep, n, loss: report(stage="train", epoch=ep, epochs=n, loss=loss))
     pt = model.pop("state_dict", None)
     correct = tested = 0
     runs = sorted({b for b, _, _ in samples})
     if len(runs) >= 3:
-        for r in runs:
+        for i, r in enumerate(runs):
+            report(stage="test", fold=i + 1, folds=len(runs))
             train_rows = [s for s in samples if s[0] != r]
             test_rows = [s for s in samples if s[0] == r]
             if len({y for _, _, y in train_rows}) < 2:
@@ -227,11 +234,15 @@ def train_classifier(samples):
             "accuracy": None if not tested else round(100.0 * correct / tested, 1)}
 
 
-def train(db_path, model_path):
+def train(db_path, model_path, progress=None):
+    report = progress or (lambda **kw: None)
+    report(stage="collect")
     data = collect(db_path)
+    report(stage="collected", runs=data["runs"], ref_runs=data["ref_runs"], samples=len(data["samples"]),
+           pos=sum(y for _, _, y in data["samples"]))
     lim = fit(data)
     lim.pop("restart_factor", None)
-    clf = train_classifier(data["samples"])
+    clf = train_classifier(data["samples"], progress)
     model = {"version": VERSION, "trained_at": datetime.now(timezone.utc).isoformat(),
              "stops": len(data["stops"]), "drifts": len(data["drifts"]), "restarts": len(data["restarts"]),
              "runs": data["runs"], "ref_runs": data["ref_runs"], "limits": lim,
@@ -261,6 +272,7 @@ def train(db_path, model_path):
         msg += " · 신경망: 샘플 부족(섞임·아직 각 3개 이상 필요) → 기준값으로 판단"
     if not model["learned"]:
         msg += " (멈춘 순간 3개 미만 → 기본값)"
+    report(stage="done", accuracy=None if clf is None else clf["accuracy"], message=msg)
     return {"ok": True, "message": msg, "model": model}
 
 

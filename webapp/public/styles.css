@@ -551,3 +551,72 @@ tr:last-child td { border: 0; }
 .solute-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0 8px; }
 .solute-chips button { font: inherit; font-size: 0.85rem; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line, #ccc); background: transparent; color: inherit; cursor: pointer; }
 .solute-chips button:hover { border-color: var(--green, #2a7); }
+
+/* ── AI 학습 창 · 실시간 섞임 확률 (aiviz.js) ─────────────────────────── */
+.aiv-live { margin: 4px 0 2px; display: grid; gap: 4px; }
+.aiv-live[hidden] { display: none; }
+.aiv-live figcaption { font-size: 13px; font-weight: 600; }
+.aiv-live figcaption small { font-weight: 400; color: var(--muted); margin-left: 6px; }
+.aiv-live canvas { width: 100%; height: 120px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+
+.aiv-backdrop { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 16px;
+  background: rgba(30, 40, 36, 0); backdrop-filter: blur(0); transition: background .26s ease, backdrop-filter .26s ease; }
+.aiv-backdrop.is-open { background: rgba(30, 40, 36, .42); backdrop-filter: blur(3px); }
+.aiv-card { width: min(760px, 100%); max-height: calc(100vh - 32px); overflow: auto; background: var(--panel);
+  border-radius: 18px; box-shadow: 0 24px 60px rgba(20, 30, 25, .25); padding: 18px 20px 20px;
+  transform: translateY(18px) scale(.97); opacity: 0; transition: transform .38s var(--ease), opacity .26s ease; }
+.aiv-backdrop.is-open .aiv-card { transform: none; opacity: 1; }
+.aiv-head { display: flex; align-items: center; gap: 10px; }
+.aiv-head h2 { margin: 0; font-size: 19px; }
+.aiv-engine { margin-left: auto; font-size: 12px; padding: 4px 10px; border-radius: 999px; background: var(--soft-orange); color: var(--orange); font-weight: 600; }
+.aiv-x { border: 0; background: transparent; font-size: 18px; color: var(--muted); padding: 4px 6px; }
+.aiv-pulse { width: 10px; height: 10px; border-radius: 50%; background: var(--green); }
+.is-training .aiv-pulse { animation: aiv-pulse 1.1s ease-in-out infinite; background: var(--orange); }
+@keyframes aiv-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(184, 75, 35, .5); } 50% { box-shadow: 0 0 0 8px rgba(184, 75, 35, 0); } }
+
+.aiv-steps { list-style: none; margin: 14px 0; padding: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.aiv-steps li { display: flex; gap: 8px; align-items: flex-start; padding: 8px; border-radius: 12px; border: 1px solid var(--line);
+  color: var(--muted); transition: border-color .3s ease, background .3s ease, color .3s ease; }
+.aiv-steps b { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 12px;
+  background: var(--line); color: var(--ink); transition: background .3s ease, color .3s ease, transform .3s var(--ease); }
+.aiv-steps strong { display: block; font-size: 13px; }
+.aiv-steps small { display: block; font-size: 11px; line-height: 1.35; margin-top: 2px; }
+.aiv-steps li.is-active { border-color: var(--orange); background: var(--soft-orange); color: var(--ink); }
+.aiv-steps li.is-active b { background: var(--orange); color: #fff; animation: aiv-bob 1s var(--ease) infinite alternate; }
+.aiv-steps li.is-done { color: var(--ink); }
+.aiv-steps li.is-done b { background: var(--green); color: #fff; }
+@keyframes aiv-bob { to { transform: translateY(-2px) scale(1.08); } }
+
+.aiv-body { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
+.aiv-net { width: 100%; height: auto; }
+.aiv-edge { stroke: var(--line); stroke-width: 1; }
+.is-training .aiv-edge { stroke: var(--green); stroke-opacity: .35; stroke-dasharray: 4 10; animation: aiv-flow 1.2s linear infinite; animation-delay: var(--d); }
+@keyframes aiv-flow { to { stroke-dashoffset: -28; } }
+.aiv-node { fill: var(--panel); stroke: var(--green); stroke-width: 2; }
+.aiv-l2 { fill: var(--soft-orange); stroke: var(--orange); }
+.is-training .aiv-node { animation: aiv-glow 1.4s ease-in-out infinite; animation-delay: var(--d); }
+@keyframes aiv-glow { 50% { fill: #dce9e2; } }
+.aiv-lbl { font-size: 11px; fill: var(--muted); }
+
+.aiv-bars { display: grid; gap: 6px; margin-top: 8px; font-size: 12px; }
+.aiv-bars div { display: grid; grid-template-columns: 64px 1fr 44px; align-items: center; gap: 8px; }
+.aiv-bar { display: block; height: 9px; border-radius: 999px; background: var(--line); overflow: hidden; }
+.aiv-bar em { display: block; height: 100%; border-radius: inherit; background: var(--green); transition: width .9s var(--ease); }
+.aiv-neg em { background: #9aa59d; }
+.aiv-fold .aiv-bar em { background: var(--orange); }
+.aiv-loss { width: 100%; height: 150px; border: 1px solid var(--line); border-radius: 12px; }
+.aiv-fold { display: grid; gap: 6px; margin-top: 10px; font-size: 12px; color: var(--muted); }
+.aiv-result { margin-top: 14px; padding: 14px; border-radius: 14px; background: linear-gradient(135deg, #eaf2ee, #fbf3ec);
+  animation: aiv-pop .5s var(--ease) both; }
+.aiv-result span { font-size: 13px; color: var(--muted); }
+.aiv-acc { display: block; font-size: 40px; line-height: 1.1; color: var(--green); font-variant-numeric: tabular-nums; }
+.aiv-msg { margin: 6px 0 0; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+@keyframes aiv-pop { from { opacity: 0; transform: translateY(8px) scale(.96); } }
+@media (max-width: 640px) {
+  .aiv-steps { grid-template-columns: 1fr 1fr; }
+  .aiv-body { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .aiv-backdrop, .aiv-card, .aiv-bar em { transition: none; }
+  .is-training .aiv-edge, .is-training .aiv-node, .aiv-steps li.is-active b, .is-training .aiv-pulse, .aiv-result { animation: none; }
+}
