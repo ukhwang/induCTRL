@@ -23,7 +23,7 @@ MODE_TEXT = {"fixed": "RUNNING(작업자 판단)", "timed": "고정 시간(비�
 MATERIAL_TEXT = {"saltwater": "소금물", "caco3": "탄산칼슘", "caco3_top": "탄산칼슘(상부 탁도)",
                  "caco3_bottom": "탄산칼슘(하부 탁도)"}
 REASON_TEXT = {
-    "cycle_matched": "마지막 회차 탁도 유지 (품질 미확인)",
+    "cycle_matched": "마지막 회차 탁도 일치 → 30초 확인",
     "cycle_unconfirmed": "정지 후 탁도 범위 이탈",
     "cycle_limit": "회차 제한 도달 (목표 미확인)",
     "cycle_interrupted": "회차 중단 (목표 미확인)",
@@ -339,7 +339,7 @@ def compare(runs: List[Dict[str, Any]], exclude: Any = ()) -> List[Dict[str, Any
             item["pass"][m] = {"ok": sum(1 for r in same if r["quality"] == "ok"), "total": len(same)}
         for m in ("rule", "ai"):
             r = pick[m]
-            if base and r and (r.get("ai") or {}).get("policy") == "cycle_ai":
+            if base and r and (r.get("ai") or {}).get("policy") == "cycle_ai" and r.get("quality") is None:
                 item["vs"][m] = {"time_saved_pct": None, "energy_saved_pct": None, "quality_unknown": True}
             elif base and r and r.get("quality") == "fail":
                 item["vs"][m] = {"time_saved_pct": None, "energy_saved_pct": None, "quality_fail": True}
@@ -366,6 +366,7 @@ EVENT_TEXT = {"batch_started": "교반 시작", "candidate": "다 섞임 판정"
               "stop_confirmed": "모터 꺼짐 확인", "stop_unconfirmed": "모터 꺼짐 확인 안 됨!",
               "recheck_started": "멈추고 확인 시작", "restir_started": "다시 교반",
               "cycle_started": "회차 제어 시작", "cycle_finished": "회차 제어 종료",
+              "cycle_checked": "정지 후 30초 합격 확인",
               "recheck_ok": "확인 끝: 다 섞임 유지", "no_material": "섞을 재료 없음(맑은 물)",
               "run_finished": "기록 끝", "fusion_hold": "퓨전 보류", "fusion_ready": "퓨전 조건 충족",
               "fusion_timeout": "퓨전 우회 정지", "turbidity_saturated": "탁도 포화(전력으로 확인)",
@@ -1070,7 +1071,7 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
                                             else _fmt(r["wh_per_100g"], 3) + " Wh"))
             vs = item["vs"].get(m)
             srow.append("<td>{}</td>".format("기준" if m == "fixed" and r else
-                                            ("—" if not vs else "회차 제어 · 품질 미확인" if vs.get("quality_unknown")
+                                            ("—" if not vs else "회차 제어 · 기준값 없어 품질 미확인" if vs.get("quality_unknown")
                                              else "품질 미달(다 섞임 확인 실패) — 절약으로 안 셈"
                                              if vs.get("quality_fail") else "시간 {} · 에너지 {}".format(
                                                 _pct(vs["time_saved_pct"]), _pct(vs["energy_saved_pct"])))))
