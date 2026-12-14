@@ -124,10 +124,19 @@ class Control(unittest.TestCase):
             return 1.0 + (0.02 * (sec - last) if off and last is not None else 0.0)
         done = self.run_trace(trace, 400)
         self.assertEqual(done["reason"], "shape_mixed")
-        self.assertEqual(self.ctrl.restirs, 2)                 # 기본 max_restirs = 2
-        self.assertEqual(len(self.pwm.speeds), 2)              # 가라앉으면 다시 켬
+        self.assertEqual(self.ctrl.restirs, 1)                 # 다시 교반은 한 번만 → 멈춤·돌기 반복 없음
+        self.assertEqual(len(self.pwm.speeds), 1)
+        self.assertLessEqual(self.ctrl.motor_stops, 2)
         self.assertEqual(self.ctrl.summary()["quality"], "fail")
         self.assertGreater(self.ctrl.summary()["restir_extra_s"], 0)
+
+    def test_small_natural_settling_does_not_restart(self):
+        self.start()
+        # 멈춘 뒤 6% 정도 천천히 변함(허용 5% 넘지만 2배 10% 는 안 넘음) → 다시 안 켜고 30초 뒤 판정
+        done = self.run_trace(lambda s: 1.0 if s < 45 else 1.0 + min(0.06, 0.003 * (s - 45)), 300)
+        self.assertEqual(done["reason"], "shape_mixed")
+        self.assertEqual(self.ctrl.restirs, 0)
+        self.assertEqual(self.pwm.speeds, [])
 
     def test_restir_then_stays_mixed_passes(self):
         self.start()
