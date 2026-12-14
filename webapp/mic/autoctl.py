@@ -85,6 +85,7 @@ DEFAULT_CONTROL = {
     "ai_max_restirs": None,     # 비우면 max_restirs 와 같음(RULE·AI 공평 비교)
     "ai_recheck_seconds": 5.0,  # AI: 멈춘 뒤 확인 시간(학습 정답과 같은 창). 탄산칼슘은 원래 천천히 가라앉으니 짧게        # AI 모드 다시 교반 최대 횟수(RULE 은 max_restirs)
     "ai_min_restir_seconds": 10.0,   # AI 다시 교반 최소 시간(그 뒤엔 모델이 멈출 때를 정함)
+    "shape_max_restarts": 5,    # AI(모양): 멈췄다 다시 돌기 최대 횟수(전력 아끼며 반복, 무한 반복 방지)
     "ai_restir_max_seconds": 60.0,   # AI 다시 교반 최대 시간(모델이 계속 '아직' 이어도 여기서 멈추고 확인)
     # ── 센서 퓨전 게이트 (SENSOR_FUSION_SPEC.md 6.1). 센서가 없으면 각 게이트는 '통과'(기존 판정 그대로) ──
     "min_stir_seconds": 30.0,           # decision.min_stir_seconds 사본(control_settings 가 채움). 직접 넣지 말 것
@@ -977,10 +978,10 @@ class AutoControl:
             power_ok = pscore is None or pscore > 0.0
             if self.phase == "restir":
                 age = now - self.phase_started
-                floor = max(float(self.s["ai_min_restir_seconds"]), shape_ai.WINDOW, shape_ai.RESTIR_MIN)
+                floor = max(float(self.s["ai_min_restir_seconds"]), shape_ai.WINDOW, sh["limits"]["restir_s"])
                 if age < floor:
-                    sh["message"] = "가라앉아서 다시 교반 {}/{}회 · {:.0f}초".format(
-                        self.restirs, self._max_restirs(), age)
+                    sh["message"] = "탁도가 움직여서 다시 교반 {}회 · {:.0f}/{:.0f}초".format(
+                        self.restirs, age, floor)
                     return None
                 if age >= float(self.s["ai_restir_max_seconds"]):
                     f, power_ok = {"slope": 0.0, "spread": 0.0}, True      # 최대 시간 → 멈추고 다시 확인
@@ -1027,7 +1028,7 @@ class AutoControl:
         b = sum(recent) / len(recent) if recent else None
         if a is not None and b is not None and a >= shape_ai.MIN_LEVEL:
             sh["drift"] = round(abs(b - a) / a, 4)
-        big = sh["drift"] is not None and sh["drift"] > sh["limits"]["drift"] * shape_ai.RESTIR_FACTOR
+        big = sh["drift"] is not None and sh["drift"] >= sh["limits"]["restart"]   # 배운 "다시 START" 변화
         age = now - self.stopped_at
         if not big or age < shape_ai.RESTIR_WAIT:
             sh["over_since"] = None
@@ -1035,10 +1036,11 @@ class AutoControl:
             sh["over_since"] = now
         over = big and sh.get("over_since") is not None and now - sh["over_since"] >= shape_ai.RESTIR_SUSTAIN
         sh["message"] = "멈춘 뒤 지켜보는 중 {:.0f}/{:.0f}초{}".format(
-            age, shape_ai.CHECK, "" if sh["drift"] is None else " · 변화 {:.1f}% (허용 {:.1f}%)".format(
-                sh["drift"] * 100, sh["limits"]["drift"] * 100))
-        if over and self.restirs < min(self._max_restirs(), shape_ai.MAX_RESTIRS) and \
-                now + shape_ai.RESTIR_MIN < self.started + float(self.s["max_run_seconds"]):
+            age, shape_ai.CHECK, "" if sh["drift"] is None else " · 변화 {:.1f}% (다시 돌림 {:.1f}%)".format(
+                sh["drift"] * 100, sh["limits"]["restart"] * 100))
+        cap = int(self.s.get("shape_max_restarts", shape_ai.MAX_RESTARTS))
+        if over and self.restirs < cap and \
+                now + sh["limits"]["restir_s"] < self.started + float(self.s["max_run_seconds"]):
             if True:
                 applied = self.pwm.set_speed(self.start_pct(self.payload))
                 if applied is None or applied <= 0:

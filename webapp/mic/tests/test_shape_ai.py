@@ -59,7 +59,40 @@ class Train(unittest.TestCase):
             self.assertTrue(m["learned"])
 
     def test_no_data_uses_defaults(self):
-        self.assertEqual(sa.fit([], []), sa.DEFAULTS)
+        lim = sa.fit({})
+        self.assertEqual((lim["slope"], lim["spread"], lim["drift"]), (0.02, 0.04, 0.05))
+        self.assertAlmostEqual(lim["restart"], 0.10)
+        self.assertEqual(lim["restir_s"], 30.0)
+
+    def test_learns_restart_from_operator_and_counts_reference_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "d.sqlite3")
+            db = stir_db.connect(path)
+            for i in range(3):
+                bid = "p{}".format(i)
+                db.execute("INSERT INTO batches VALUES (?,?,?,?,?,?,?,?,?,?)",
+                           (bid, "caco3_top", "observe", "launch", None, "t", "done", "{}", "h", "CANCELLED"))
+                for kind, t in (("paused", 50), ("resumed", 70), ("paused", 95)):
+                    db.execute("INSERT INTO events(batch_id,event_type,at_utc,monotonic_s,elapsed_s,detail_json) "
+                               "VALUES (?,?,?,?,?,?)", (bid, kind, "t", t, t, "{}"))
+                db.execute("INSERT INTO events(batch_id,event_type,at_utc,monotonic_s,elapsed_s,detail_json) "
+                           "VALUES (?,?,?,?,?,?)", (bid, "run_summary", "t", 130, 130,
+                                                    json.dumps({"control_mode": "fixed", "material": "caco3_top"})))
+                for t in range(130):
+                    v = 1.0 + (0.012 * (t - 50) if 50 <= t < 70 else 0.0)   # 멈추면 20초에 24% 올라감
+                    db.execute("INSERT INTO readings(batch_id,seq,channel,collected_at_utc,monotonic_s,elapsed_s,value,status)"
+                               " VALUES (?,?,?,?,?,?,?,?)", (bid, t, "turbidity_top", "t", t, t, v, "OK"))
+            add_running(db, "ref", 1.0)
+            db.execute("UPDATE events SET detail_json=? WHERE batch_id='ref' AND event_type='run_summary'",
+                       (json.dumps({"control_mode": "fixed", "material": "caco3_top", "purpose": "reference"}),))
+            db.commit()
+            db.close()
+            out = sa.train(path, str(Path(tmp) / "ml_model.json"))
+            m = sa.load(str(Path(tmp) / "ml_model.json"))
+            self.assertEqual((m["runs"], m["ref_runs"], m["restarts"]), (3, 1, 3))
+            self.assertAlmostEqual(m["limits"]["restart"], 0.215, places=2)
+            self.assertEqual(m["limits"]["restir_s"], 25.0)
+            self.assertIn("기준 실험 1회", out["message"])
 
 
 class Control(unittest.TestCase):
@@ -124,9 +157,9 @@ class Control(unittest.TestCase):
             return 1.0 + (0.02 * (sec - last) if off and last is not None else 0.0)
         done = self.run_trace(trace, 400)
         self.assertEqual(done["reason"], "shape_mixed")
-        self.assertEqual(self.ctrl.restirs, 1)                 # 다시 교반은 한 번만 → 멈춤·돌기 반복 없음
-        self.assertEqual(len(self.pwm.speeds), 1)
-        self.assertLessEqual(self.ctrl.motor_stops, 2)
+        self.assertEqual(self.ctrl.restirs, 5)                 # 멈췄다 돌기 반복, 최대 5번
+        self.assertEqual(len(self.pwm.speeds), 5)
+        self.assertEqual(self.ctrl.motor_stops, 6)
         self.assertEqual(self.ctrl.summary()["quality"], "fail")
         self.assertGreater(self.ctrl.summary()["restir_extra_s"], 0)
 

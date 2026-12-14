@@ -233,13 +233,15 @@ function init(root) {
   function paintCycles() {
     // 양 모르는 AI: 작업자가 RUNNING 에서 멈춘 순간의 탁도 '모양'을 배워서 멈춤(가루 양 입력과 무관)
     const sh = cycleData?.shape;
-    const lim = sh?.limits ?? { slope: 0.02, spread: 0.04, drift: 0.05 };
+    const lim = sh?.limits ?? { slope: 0.02, spread: 0.04, drift: 0.05, restart: 0.10, restir_s: 30 };
     const pct = (x) => `${(x * 100).toFixed(1)}%`;
     const details = root.querySelector('#cycle-details');
     if (details) details.hidden = true;
-    ai.samples.textContent = sh?.learned ? `RUNNING ${sh.runs}회 · 멈춘 순간 ${sh.stops}개에서 배움` : '아직 배운 기록 없음 → 기본값 사용';
-    ai.need.textContent = '가루·물 양은 몰라도 돼요(입력값은 기록용). 탁도가 더 이상 안 변하고 잔잔해지고, 모터 전력도 고르면 멈춥니다. 물이 차가우면 최소 교반 시간이 늘어나요.';
-    ai.model.textContent = `멈춤: 10초 동안 변화 ≤ ${pct(lim.slope)} · 흔들림 ≤ ${pct(lim.spread)} 가 5초 계속 (최소 30초 교반) → 멈추고 30초 확인: 변화 ≤ ${pct(lim.drift)} 이면 합격`
+    ai.samples.textContent = sh?.learned
+      ? `기준 실험 ${sh.ref_runs ?? 0}회 + RUNNING ${sh.runs}회에서 배움 (멈춘 순간 ${sh.stops}개 · 다시 START ${sh.restarts ?? 0}개)`
+      : '아직 배운 기록 없음 → 기본값 사용';
+    ai.need.textContent = '가루·물 양은 몰라도 돼요. 섞이면 멈추고, 탁도가 움직이면 다시 돌려요(멈췄다 돌았다 → 전력 절약).';
+    ai.model.textContent = `멈춤: 10초 변화 ≤ ${pct(lim.slope)} · 흔들림 ≤ ${pct(lim.spread)} 5초 계속 → 다시 돌림: 멈춘 뒤 변화 ≥ ${pct(lim.restart ?? lim.drift * 2)} 가 3초 계속이면 ${Math.round(lim.restir_s ?? 30)}초 이상 교반 (최대 5번) → 끝: 30초 동안 안 움직이고 변화 ≤ ${pct(lim.drift)} 이면 합격`
       + (sh?.trained_at ? ` · ${new Date(sh.trained_at).toLocaleString('ko-KR')}` : '');
   }
   function paintCyclesOld() {
@@ -649,7 +651,7 @@ function init(root) {
       kind = 'pending';
     } else if (active?.status === 'RUNNING' && mic?.shape) {
       const c = mic.shape;
-      stateText = c.off ? 'AI: 멈추고 지켜보는 중' : c.restir ? `AI: 가라앉아서 다시 교반 (${c.restirs}회)` : 'AI 교반 중';
+      stateText = c.off ? 'AI: 멈추고 지켜보는 중 (전력 0)' : c.restir ? `AI: 탁도가 움직여 다시 교반 (${c.restirs}회)` : 'AI 교반 중';
       detail = `${c.message ?? ''}` + (c.slope == null ? '' : ` · 10초 변화 ${(c.slope * 100).toFixed(1)}% · 흔들림 ${(c.spread * 100).toFixed(1)}%`)
         + (c.power_var == null ? '' : ` · 전력 출렁임 ${(c.power_var * 100).toFixed(0)}%`)
         + (c.temp_c == null ? '' : ` · 물 ${c.temp_c.toFixed(1)} °C`);
