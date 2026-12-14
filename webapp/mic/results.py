@@ -23,6 +23,7 @@ MODE_TEXT = {"fixed": "RUNNING(작업자 판단)", "timed": "고정 시간(비�
 MATERIAL_TEXT = {"saltwater": "소금물", "caco3": "탄산칼슘", "caco3_top": "탄산칼슘(상부 탁도)",
                  "caco3_bottom": "탄산칼슘(하부 탁도)"}
 REASON_TEXT = {
+    "shape_mixed": "AI: 섞인 모양 → 멈추고 30초 확인",
     "cycle_matched": "마지막 회차 탁도 일치 → 30초 확인",
     "cycle_unconfirmed": "정지 후 탁도 범위 이탈",
     "cycle_limit": "회차 제한 도달 (목표 미확인)",
@@ -365,6 +366,7 @@ STATE_TEXT = {"WAITING_START": "시작 대기", "BLOCKED": "판정 불가(설정
 EVENT_TEXT = {"batch_started": "교반 시작", "candidate": "다 섞임 판정", "stop_requested": "모터 끔",
               "stop_confirmed": "모터 꺼짐 확인", "stop_unconfirmed": "모터 꺼짐 확인 안 됨!",
               "recheck_started": "멈추고 확인 시작", "restir_started": "다시 교반",
+              "shape_started": "AI(모양) 시작", "shape_checked": "멈춘 뒤 30초 확인", "shape_finished": "AI(모양) 끝",
               "cycle_started": "회차 제어 시작", "cycle_finished": "회차 제어 종료",
               "cycle_checked": "정지 후 30초 합격 확인",
               "recheck_ok": "확인 끝: 다 섞임 유지", "no_material": "섞을 재료 없음(맑은 물)",

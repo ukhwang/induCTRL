@@ -355,6 +355,7 @@ class AutoControl:
     def reset(self) -> None:
         self.batch_id = None  # type: Optional[str]
         self.cycle = None
+        self.shape = None  # type: Optional[Dict[str, Any]]   # 양 모르는 AI(모양): 한계·상태
         self.cycle_quality = None  # type: Optional[str]   # 회차 AI: 정지 후 30초 확인 결과(ok/fail)
         self.stop_pending = lambda: False
         self.purpose = ""
@@ -450,6 +451,16 @@ class AutoControl:
         self.last_seq_change = self.started
         self.stale_warned = False
         self.last_keepalive = self.started
+        if self.mode == "ai" and payload.get("shape_ai"):
+            import shape_ai
+            lim = shape_ai.limits(self.model_path)
+            model = shape_ai.load(self.model_path)
+            self.shape = {"limits": lim, "learned": bool(model and model.get("learned")),
+                          "runs": (model or {}).get("runs", 0), "hold_since": None, "f": None,
+                          "a": None, "drift": None, "quality": None,
+                          "message": "섞이는 중 (최소 {:.0f}초)".format(shape_ai.MIN_STIR)}
+            self.db.add_event(batch_id, "shape_started", 0.0, {"limits": lim, "learned": self.shape["learned"]})
+            return
         if self.mode == "ai" and payload.get("cycle_ai"):
             import cycle_ai
             profile = cycle_plan or cycle_ai.plan(self.model_path, payload, self.s)
@@ -652,6 +663,8 @@ class AutoControl:
 
     def _quality(self) -> Optional[str]:
         """에너지 비교에 쓸 수 있나: ok = 다 섞임 확인됨(다시 교반 포함), fail = 품질 미달, None = 해당 없음."""
+        if self.shape is not None:
+            return self.shape["quality"] or "fail"
         if self.cycle is not None:
             # 회차 일치 자체는 품질이 아님 → 정지 후 30초 확인(RULE 과 같은 합격 기준)을 통과해야 ok
             if self.ref is None:
@@ -907,6 +920,89 @@ class AutoControl:
         if self.stop_ok:
             self.cycle.stopped(self.phase_started)
 
+    def _shape_finish(self, reason):
+        if not self.stop_sent:
+            now = self._clock()
+            self.stop_sent, self.stopped_at = True, now
+            if self.first_stop_at is None:
+                self.first_stop_at = now
+            self.stop_ok = self._motor_off()
+            self.motor_stops += int(self.stop_ok)
+        self.stop_reason = reason if self.stop_ok else "motor_error"
+        self.phase = "done"
+        self.db.add_event(self.batch_id, "shape_finished", self._elapsed(), self.shape_view())
+        return {"auto_stop": True, "reason": self.stop_reason, "stop_ok": self.stop_ok}
+
+    def shape_view(self):
+        sh = self.shape or {}
+        f = sh.get("f") or {}
+        return {"policy": "shape_ai", "message": sh.get("message"), "limits": sh.get("limits"),
+                "learned": sh.get("learned"), "runs": sh.get("runs"),
+                "slope": None if f.get("slope") is None else round(f["slope"], 4),
+                "spread": None if f.get("spread") is None else round(f["spread"], 4),
+                "drift": sh.get("drift"), "quality": sh.get("quality"), "off": self.stop_sent}
+
+    def _shape_step(self, now):
+        """양 모르는 AI: 상부 탁도 '모양'(자기 값 대비 기울기·흔들림)이 작업자가 멈춘 때처럼 되면 정지."""
+        import shape_ai
+        sh = self.shape
+        if self.phase == "done":
+            return {"auto_stop": True, "reason": self.stop_reason, "stop_ok": self.stop_ok}
+        if now - self.last_seq_change >= float(self.s["stale_decision_s"]):
+            return self._shape_finish("sensor_stale")
+        reader = getattr(self.db, "cycle_points", None)
+        pts = [(t, v) for t, v in (reader(self.batch_id, now - shape_ai.WINDOW - 1, now + 0.001) if reader else [])
+               if v is not None]
+        if not self.stop_sent:
+            if now >= self.started + float(self.s["max_run_seconds"]):
+                return self._shape_finish("max_run_time")
+            self._keep_motor_on(now)
+            if pts:
+                self.last_on_value = pts[-1][1]
+            f = shape_ai.features(pts, now)
+            sh["f"] = f
+            if now - self.started < shape_ai.MIN_STIR:
+                return None
+            if not shape_ai.mixed(f, sh["limits"]):
+                sh["hold_since"] = None
+                sh["message"] = "아직 탁도가 변하는 중"
+                return None
+            if sh["hold_since"] is None:
+                sh["hold_since"] = now
+            sh["message"] = "섞인 모양 확인 중 {:.0f}/{:.0f}초".format(now - sh["hold_since"], shape_ai.HOLD)
+            if now - sh["hold_since"] < shape_ai.HOLD:
+                return None
+            self.candidate_at = now - self.started
+            self.stop_sent, self.stopped_at, self.first_stop_at = True, now, now
+            self.stop_ok = self._motor_off()
+            self.motor_stops += int(self.stop_ok)
+            recent = [v for t, v in pts if t >= now - 2.0]
+            sh["a"] = sum(recent) / len(recent) if recent else self.last_on_value
+            self.phase = "verify"
+            sh["message"] = "섞였다고 판단 → 멈추고 {:.0f}초 확인 중".format(shape_ai.CHECK)
+            self.db.add_event(self.batch_id, EV_STOP_REQUESTED, now - self.started, self.shape_view())
+            self.db.add_event(self.batch_id, EV_STOP_CONFIRMED if self.stop_ok else EV_STOP_UNCONFIRMED,
+                              self._elapsed(), self.shape_view())
+            if not self.stop_ok:
+                return self._shape_finish("motor_error")
+            return None
+        if now - self.stopped_at < shape_ai.CHECK:
+            return None
+        recent = [v for t, v in pts if t >= now - 2.0]
+        b = sum(recent) / len(recent) if recent else None
+        a = sh["a"]
+        if a is None or b is None or a < shape_ai.MIN_LEVEL:
+            sh["quality"], sh["message"] = "fail", "확인 실패(센서 값 없음)"
+        else:
+            sh["drift"] = round(abs(b - a) / a, 4)
+            ok = sh["drift"] <= sh["limits"]["drift"]
+            sh["quality"] = "ok" if ok else "fail"
+            sh["message"] = "합격: 멈춘 뒤 {:.1f}% 변화".format(sh["drift"] * 100) if ok \
+                else "불합격: 멈춘 뒤 {:.1f}% 변화 (허용 {:.1f}%)".format(sh["drift"] * 100, sh["limits"]["drift"] * 100)
+        self.recheck_failed = sh["quality"] != "ok"
+        self.db.add_event(self.batch_id, "shape_checked", self._elapsed(), self.shape_view())
+        return self._shape_finish("shape_mixed")
+
     def _cycle_post_begin(self):
         """마지막 회차 일치 → 모터는 이미 꺼짐. RULE 과 같은 합격 확인(도달률 + 정지 후 30초 변화) 시작."""
         c = self.cycle
@@ -1021,6 +1117,8 @@ class AutoControl:
                                 or self.mode == "settle") else 1.0, "")
         if self.cycle is not None:
             return self._cycle_step(now)
+        if self.shape is not None:
+            return self._shape_step(now)
         if self.mode == "settle":
             return self._settle_step(now)
         self._keep_motor_on(now)
@@ -1160,7 +1258,7 @@ class AutoControl:
             "purpose": self.purpose or None,
             "settled_at_s": None if self.settled_at is None else round(self.settled_at, 1),
             "stop_reach": None if self.stop_reach is None else round(self.stop_reach, 1),
-            "ai": self.cycle_summary() if self.cycle is not None else None if self.mode != "ai" else {
+            "ai": self.shape_view() if self.shape is not None else self.cycle_summary() if self.cycle is not None else None if self.mode != "ai" else {
                 "model": self.model is not None, "stopped_by_ml": self.ml_stopped,
                 "last_prob": None if self.ml_prob is None else round(self.ml_prob, 3),
                 "restir_stops_by_ml": self.ml_restir_stops, "max_restirs": self._max_restirs(),

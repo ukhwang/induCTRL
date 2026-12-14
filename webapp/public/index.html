@@ -114,7 +114,7 @@
 
           <fieldset id="ai-panel" class="rule-panel ai-panel" hidden>
             <legend>AI 지도학습 · MIC</legend>
-            <p id="cycle-info" class="sim-note" hidden>같은 배합의 RUNNING 원본 전체에서 회차별 정지 직후 2초와 재시작 직전 2초를 다시 학습합니다. 전압 허용폭은 최대 ±8%입니다. 학습 후 교반을 시작하면 모터가 자동으로 재시작할 수 있습니다.</p>
+            <p id="cycle-info" class="sim-note" hidden>RUNNING 에서 내가 PAUSE 를 누른 순간(= 섞였다고 본 순간)의 상부 탁도 모양(10초 변화·흔들림, 그 실험 값 대비 %)을 배웁니다. 그래서 가루를 몇 g 넣었는지 몰라도, 탁도가 그 모양이 되면 AI가 멈춥니다.</p>
             <p class="sim-note" data-legacy-ai>물·가루 양을 입력하세요. 같은 물 양에서 측정한 두 가루 양 사이면 기준 탁도를 보간합니다. MIC는 새 탁도 측정마다 도달률과 학습 확률을 확인하고, 정지 후 안정성을 다시 검사합니다.</p>
             <p class="ai-count"><b id="ai-samples">—</b> <span id="ai-need" class="sim-note"></span></p>
             <p id="ai-model" class="sim-note">학습된 모델 없음 → 학습 전에는 RULE 방식으로 멈춰요.</p>
