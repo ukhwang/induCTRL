@@ -110,12 +110,31 @@ class Control(unittest.TestCase):
         self.assertEqual(done["reason"], "max_run_time")
         self.assertEqual(self.ctrl.summary()["quality"], "fail")
 
-    def test_settles_after_stop_is_fail(self):
+    def test_settles_after_stop_restirs_then_fails_at_limit(self):
         self.start()
-        done = self.run_trace(lambda s: 1.0 if s < 45 else 1.0 + 0.01 * (s - 45), 200)
+        stop_at = []
+        def trace(sec):
+            # 모터가 꺼져 있으면 가라앉아서 계속 올라감, 켜져 있으면 1.0 근처
+            off = self.ctrl.stop_sent and self.ctrl.phase != "restir"
+            if off and (not stop_at or stop_at[-1] is None):
+                stop_at.append(sec)
+            if not off and stop_at and stop_at[-1] is not None:
+                stop_at.append(None)
+            last = next((x for x in reversed(stop_at) if x is not None), None)
+            return 1.0 + (0.02 * (sec - last) if off and last is not None else 0.0)
+        done = self.run_trace(trace, 400)
         self.assertEqual(done["reason"], "shape_mixed")
+        self.assertEqual(self.ctrl.restirs, 2)                 # 기본 max_restirs = 2
+        self.assertEqual(len(self.pwm.speeds), 2)              # 가라앉으면 다시 켬
         self.assertEqual(self.ctrl.summary()["quality"], "fail")
-        self.assertEqual(self.pwm.speeds, [])     # 확인 중 다시 켜지 않음
+        self.assertGreater(self.ctrl.summary()["restir_extra_s"], 0)
+
+    def test_restir_then_stays_mixed_passes(self):
+        self.start()
+        done = self.run_trace(lambda s: 1.0 if s < 45 else (1.2 if s < 52 else 1.0), 300)
+        self.assertEqual(done["reason"], "shape_mixed")
+        self.assertEqual(self.ctrl.restirs, 1)
+        self.assertEqual(self.ctrl.summary()["quality"], "ok")
 
     def test_cold_water_waits_longer(self):
         self.ctrl._latest_temp = lambda: (15.0, "test")          # 25 °C 보다 10도 낮음 → +15초
