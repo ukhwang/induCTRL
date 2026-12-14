@@ -355,6 +355,7 @@ class AutoControl:
     def reset(self) -> None:
         self.batch_id = None  # type: Optional[str]
         self.cycle = None
+        self.cycle_quality = None  # type: Optional[str]   # 회차 AI: 정지 후 30초 확인 결과(ok/fail)
         self.stop_pending = lambda: False
         self.purpose = ""
         self.settle_near_since = None  # type: Optional[float]
@@ -454,6 +455,14 @@ class AutoControl:
             profile = cycle_plan or cycle_ai.plan(self.model_path, payload, self.s)
             self.cycle = cycle_ai.Policy(profile, self.started)
             self.db.add_event(batch_id, "cycle_started", 0.0, self.cycle.view())
+            # 합격 판정(도달률 95~105% + 정지 후 30초 변화)은 RULE 과 같은 기준값으로 따로 확인
+            cw = self.s.get("clear_water_v")
+            if isinstance(cw, (int, float)):
+                self.clear_v, self.clear_source = float(cw), "saved"
+            self.ref = find_reference(self.s.get("references"), payload.get("water_l"), payload.get("solute_g"))
+            if self.ref is None:
+                self.db.add_event(batch_id, EV_REF_MISSING, 0.0, {"water_l": payload.get("water_l"),
+                                                                  "solute_g": payload.get("solute_g")})
             return
         if self.mode == "ai":
             try:
@@ -644,7 +653,10 @@ class AutoControl:
     def _quality(self) -> Optional[str]:
         """에너지 비교에 쓸 수 있나: ok = 다 섞임 확인됨(다시 교반 포함), fail = 품질 미달, None = 해당 없음."""
         if self.cycle is not None:
-            return None  # 작업자 회차 일치는 독립적으로 확인된 혼합 품질이 아님
+            # 회차 일치 자체는 품질이 아님 → 정지 후 30초 확인(RULE 과 같은 합격 기준)을 통과해야 ok
+            if self.ref is None:
+                return None
+            return self.cycle_quality or "fail"
         reason = self.stop_reason or "manual_or_exit"
         if reason == "no_material" or self.purpose == "clear" or self.mode == "settle":
             return None
@@ -895,7 +907,40 @@ class AutoControl:
         if self.stop_ok:
             self.cycle.stopped(self.phase_started)
 
+    def _cycle_post_begin(self):
+        """마지막 회차 일치 → 모터는 이미 꺼짐. RULE 과 같은 합격 확인(도달률 + 정지 후 30초 변화) 시작."""
+        c = self.cycle
+        self.phase = "cycle_post"
+        c.message = "정지 후 {:.0f}초 합격 확인 중".format(float(self.s["ref_check_s"]))
+        self.stop_reach_ok, self.stop_reach = self._reach_ok(self.last_on_value)
+        self.ref_value = c.a
+        self.db.add_event(self.batch_id, EV_RECHECK, self._elapsed(), {
+            "seconds": float(self.s["ref_check_s"]), "delta": self._verify_delta(),
+            "reach_rate": None if self.stop_reach is None else round(self.stop_reach, 1),
+            "reach_ok": self.stop_reach_ok, "restirs": self.restirs, "policy": "cycle_ai"})
+
+    def _cycle_post_step(self, now):
+        if now - self.last_seq_change >= float(self.s["stale_decision_s"]):
+            self.cycle_quality = "fail"
+            return self._cycle_finish("sensor_stale")
+        if now - (self.stopped_at or now) < float(self.s["ref_check_s"]):
+            return None
+        value = self.db.latest_value(self.batch_id, "turbidity_top")
+        drift = None if value is None or self.ref_value is None else abs(value - self.ref_value)
+        passed = (drift is not None and drift <= self._verify_delta() and self.stop_reach_ok is not False)
+        self.recheck_failed = not passed
+        self.cycle_quality = "ok" if passed else "fail"
+        self.db.add_event(self.batch_id, "cycle_checked", self._elapsed(), {
+            "drift": None if drift is None else round(drift, 4), "delta": self._verify_delta(),
+            "value": value, "ref": self.ref_value, "restirs": self.restirs, "passed": passed,
+            "reach_rate": None if self.stop_reach is None else round(self.stop_reach, 1), "policy": "cycle_ai"})
+        self._log("회차 AI 확인 끝: {}".format("합격" if passed else "불합격"))
+        return self._cycle_finish("cycle_matched")
+
     def _cycle_finish(self, reason):
+        if reason == "cycle_matched" and self.phase != "cycle_post" and self.stop_ok and self.ref is not None:
+            self._cycle_post_begin()
+            return None
         if self.phase in ("run", "restir"):
             self._cycle_off(reason)
         self.stop_reason = reason if self.stop_ok else "cycle_motor_error"
@@ -908,6 +953,8 @@ class AutoControl:
         c = self.cycle
         if self.phase == "done":
             return {"auto_stop": True, "reason": self.stop_reason, "stop_ok": self.stop_ok}
+        if self.phase == "cycle_post":
+            return self._cycle_post_step(now)
         deadline = self.started + float(self.s["max_run_seconds"])
         if now >= deadline:
             return self._cycle_finish("max_run_time")
@@ -1067,7 +1114,7 @@ class AutoControl:
         c = self.cycle
         return dict(c.view(), policy="cycle_ai", model=True, engine=c.profile["engine"],
                     trained_at=c.profile["trained_at"], runs=c.profile["runs"],
-                    matched=self.stop_reason == "cycle_matched")
+                    matched=self.stop_reason == "cycle_matched", quality=self.cycle_quality)
 
     def summary(self) -> Dict[str, Any]:
         first = self.first_stop_at if self.first_stop_at is not None else self.stopped_at

@@ -230,3 +230,56 @@ class Motor(Fixture):
         self.feed(3, 2.01)
         self.assertEqual(self.result()["stop_reason"], "max_run_time")
         self.assertEqual(self.pwm.speeds, [60])
+
+
+class Graded(Motor):
+    """회차 일치 뒤에도 RULE 과 같은 합격 확인(도달률 95~105% + 정지 후 30초 변화)."""
+
+    def setUp(self):
+        super().setUp()
+        self.ctrl.ref = {"water_l": 1.0, "solute_g": 0.5, "turb_v": 1.97, "drift_v": 0.01}
+        self.ctrl.clear_v = 4.0
+        self.store.latest_value = lambda bid, ch, n=3: self.values[-1][1] if self.values else None
+
+    def finish_cycles(self):
+        self.store.candidate = {"verified": True}
+        self.feed(10, 2.4)
+        self.feed(4, 2)
+        self.feed(6, 2)
+        self.feed(4, 2.01)
+        self.feed(12, 1.97)
+        self.feed(6, 1.97)
+
+    def test_matched_then_steady_counts_as_pass(self):
+        self.finish_cycles()
+        self.assertEqual(self.ctrl.phase, "cycle_post")
+        self.assertTrue(self.runner.alive())
+        self.feed(30, 1.975)
+        result = self.result()
+        self.assertEqual(result["stop_reason"], "cycle_matched")
+        self.assertEqual(result["quality"], "ok")
+        self.assertEqual(result["ai"]["quality"], "ok")
+        self.assertEqual(self.pwm.speeds, [60, 60])   # 확인 중 모터를 다시 켜지 않음
+
+    def test_matched_but_settles_fast_is_fail(self):
+        self.finish_cycles()
+        self.feed(30, 2.3)
+        self.assertEqual(self.result()["quality"], "fail")
+        self.assertFalse(self.result()["ai"]["matched"] is None)
+
+    def test_cycle_limit_is_fail_when_reference_exists(self):
+        self.feed(6, 2)
+        self.feed(4, 2.01)
+        self.feed(61, 2.1)
+        self.assertEqual(self.result()["quality"], "fail")
+
+    # 기준값이 있으면 회차 일치 직후 바로 끝나지 않고 30초 확인으로 이어진다(위 합격 테스트가 대신함).
+    test_stop_restart_final_with_fresh_windows = test_matched_then_steady_counts_as_pass
+
+    def test_begin_loads_reference_and_clear_value(self):
+        s = control_settings({})
+        s.update(clear_water_v=4.0, references=[{"water_l": 1.0, "solute_g": 0.5, "turb_v": 1.97, "drift_v": 0.01}])
+        ctrl = AutoControl(pwm=Pwm(), db=FakeDb(), settings=s, clock=Clock(), model_path=self.model)
+        ctrl.begin("b2", dict(PAYLOAD))
+        self.assertIsNotNone(ctrl.cycle)
+        self.assertEqual((ctrl.clear_v, ctrl.ref["turb_v"]), (4.0, 1.97))

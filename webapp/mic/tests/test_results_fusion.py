@@ -120,3 +120,21 @@ class StaticFilesTests(unittest.TestCase):
             names |= set(re.findall(r"from '\./([\w.-]+\.js)'", js.read_text(encoding="utf-8")))
         missing = sorted(n for n in names if "/" + n not in STATIC)
         self.assertEqual(missing, [])
+
+
+class CycleAiSavingsTests(unittest.TestCase):
+    def cycle(self, quality):
+        r = run("a", "ai", 60, 0.1, 1.0, 0.5)
+        r.update(stop_reason="cycle_matched", quality=quality, ai={"policy": "cycle_ai"})
+        return r
+
+    def test_passed_cycle_ai_counts_savings(self):
+        item = results.compare([self.cycle("ok"), run("f", "fixed", 120, 0.2, 1.0, 0.5)])[0]
+        self.assertEqual(item["vs"]["ai"]["time_saved_pct"], 50.0)
+        self.assertEqual(item["energy_saved_pct"], 50.0)
+
+    def test_failed_or_unchecked_cycle_ai_has_no_savings(self):
+        item = results.compare([self.cycle("fail"), run("f", "fixed", 120, 0.2, 1.0, 0.5)])[0]
+        self.assertTrue(item["vs"]["ai"]["quality_fail"])
+        item = results.compare([self.cycle(None), run("f", "fixed", 120, 0.2, 1.0, 0.5)])[0]
+        self.assertTrue(item["vs"]["ai"]["quality_unknown"])
