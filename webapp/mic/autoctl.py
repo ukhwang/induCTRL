@@ -940,7 +940,8 @@ class AutoControl:
                 "learned": sh.get("learned"), "runs": sh.get("runs"),
                 "slope": None if f.get("slope") is None else round(f["slope"], 4),
                 "spread": None if f.get("spread") is None else round(f["spread"], 4),
-                "drift": sh.get("drift"), "quality": sh.get("quality"), "off": self.stop_sent}
+                "drift": sh.get("drift"), "quality": sh.get("quality"), "off": self.stop_sent,
+                "min_stir_s": sh.get("min_stir_s"), "temp_c": sh.get("temp_c"), "power_var": sh.get("power_var")}
 
     def _shape_step(self, now):
         """양 모르는 AI: 상부 탁도 '모양'(자기 값 대비 기울기·흔들림)이 작업자가 멈춘 때처럼 되면 정지."""
@@ -961,11 +962,20 @@ class AutoControl:
                 self.last_on_value = pts[-1][1]
             f = shape_ai.features(pts, now)
             sh["f"] = f
-            if now - self.started < shape_ai.MIN_STIR:
+            # 물 온도: 차가우면 물이 끈적해 가루가 늦게 퍼짐 → 최소 교반 시간을 늘림(25 °C 기준, 최대 +30초)
+            min_stir, tinfo = self._effective_min_stir()
+            sh["min_stir_s"], sh["temp_c"] = max(shape_ai.MIN_STIR, min_stir), tinfo.get("temp_c")
+            # 전력: 모터 부하가 아직 출렁이면(가루가 덩어리로 부딪힘) 기다림. 전력 측정이 없으면 이 조건은 통과
+            pscore, pinfo = self._power_stats(now)
+            sh["power_var"] = pinfo.get("var")
+            power_ok = pscore is None or pscore > 0.0
+            if now - self.started < sh["min_stir_s"]:
+                sh["message"] = "섞이는 중 (최소 {:.0f}초{})".format(
+                    sh["min_stir_s"], "" if sh["temp_c"] is None else ", 물 {:.1f} °C".format(sh["temp_c"]))
                 return None
-            if not shape_ai.mixed(f, sh["limits"]):
+            if not shape_ai.mixed(f, sh["limits"]) or not power_ok:
                 sh["hold_since"] = None
-                sh["message"] = "아직 탁도가 변하는 중"
+                sh["message"] = "아직 탁도가 변하는 중" if power_ok else "모터 전력이 아직 출렁임"
                 return None
             if sh["hold_since"] is None:
                 sh["hold_since"] = now

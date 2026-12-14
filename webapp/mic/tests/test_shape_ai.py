@@ -105,6 +105,20 @@ class Control(unittest.TestCase):
         self.assertEqual(self.ctrl.summary()["quality"], "fail")
         self.assertEqual(self.pwm.speeds, [])     # 확인 중 다시 켜지 않음
 
+    def test_cold_water_waits_longer(self):
+        self.ctrl._latest_temp = lambda: (15.0, "test")          # 25 °C 보다 10도 낮음 → +15초
+        self.start()
+        self.run_trace(lambda s: 1.0, 40)
+        self.assertFalse(self.ctrl.stop_sent)
+        self.assertEqual(self.ctrl.shape["min_stir_s"], 45.0)
+
+    def test_unsteady_power_blocks_stop(self):
+        self.ctrl._power_stats = lambda now: (0.0, {"var": 0.3})
+        self.start()
+        self.run_trace(lambda s: 1.0, 80)
+        self.assertFalse(self.ctrl.stop_sent)
+        self.assertIn("전력", self.ctrl.shape["message"])
+
     def test_min_stir(self):
         self.start()
         self.run_trace(lambda s: 1.0, 25)

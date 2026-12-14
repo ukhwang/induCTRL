@@ -238,7 +238,7 @@ function init(root) {
     const details = root.querySelector('#cycle-details');
     if (details) details.hidden = true;
     ai.samples.textContent = sh?.learned ? `RUNNING ${sh.runs}회 · 멈춘 순간 ${sh.stops}개에서 배움` : '아직 배운 기록 없음 → 기본값 사용';
-    ai.need.textContent = '가루 양을 몰라도 돼요. 탁도가 더 이상 안 변하고 잔잔해지면 멈춥니다.';
+    ai.need.textContent = '가루·물 양은 몰라도 돼요(입력값은 기록용). 탁도가 더 이상 안 변하고 잔잔해지고, 모터 전력도 고르면 멈춥니다. 물이 차가우면 최소 교반 시간이 늘어나요.';
     ai.model.textContent = `멈춤: 10초 동안 변화 ≤ ${pct(lim.slope)} · 흔들림 ≤ ${pct(lim.spread)} 가 5초 계속 (최소 30초 교반) → 멈추고 30초 확인: 변화 ≤ ${pct(lim.drift)} 이면 합격`
       + (sh?.trained_at ? ` · ${new Date(sh.trained_at).toLocaleString('ko-KR')}` : '');
   }
@@ -641,7 +641,9 @@ function init(root) {
     } else if (active?.status === 'RUNNING' && mic?.shape) {
       const c = mic.shape;
       stateText = c.off ? 'AI: 섞였다고 판단 · 확인 중' : 'AI 교반 중';
-      detail = `${c.message ?? ''}` + (c.slope == null ? '' : ` · 10초 변화 ${(c.slope * 100).toFixed(1)}% · 흔들림 ${(c.spread * 100).toFixed(1)}%`);
+      detail = `${c.message ?? ''}` + (c.slope == null ? '' : ` · 10초 변화 ${(c.slope * 100).toFixed(1)}% · 흔들림 ${(c.spread * 100).toFixed(1)}%`)
+        + (c.power_var == null ? '' : ` · 전력 출렁임 ${(c.power_var * 100).toFixed(0)}%`)
+        + (c.temp_c == null ? '' : ` · 물 ${c.temp_c.toFixed(1)} °C`);
       kind = c.off ? 'pending' : 'running';
     } else if (active?.status === 'RUNNING' && mic?.cycle) {
       const c = mic.cycle;
