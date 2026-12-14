@@ -29,6 +29,7 @@ MIN_LEVEL = 0.05     # V. 이보다 낮으면 비율 계산 안 함
 # 멈춘 뒤 다시 교반: 탄산칼슘은 멈추면 원래 조금씩 가라앉음 → 작은 변화로 바로 켜면 멈춤·돌기를 반복함.
 RESTIR_WAIT = 5.0    # 멈춘 뒤 이 시간은 그냥 지켜봄(물살 잦아드는 시간)
 RESTIR_SUSTAIN = 3.0 # 넘은 상태가 이만큼 계속될 때만
+THRESHOLD = 0.8      # 신경망 '섞임 확률' 이 이 이상이 HOLD 초 계속되면 멈춤
 MAX_RESTARTS = 5     # 멈췄다 다시 돌기 최대 횟수(설정 shape_max_restarts 로 바꿈)
 MATERIALS = ("caco3", "caco3_top")
 # 학습 기록이 없을 때 쓰는 기본 한계(비율)
@@ -53,6 +54,25 @@ def features(points, now):
             "spread": (max(values) - min(values)) / level, "level": level}
 
 
+def power_var(power, now):
+    """최근 10초 모터 전력 (최대−최소)/평균. 전력 기록이 없으면 None."""
+    win = [v for t, v in power if now - WINDOW <= t <= now]
+    if len(win) < 3:
+        return None
+    return (max(win) - min(win)) / max(sum(win) / len(win), 0.5)
+
+
+def to_x(f, pvar):
+    """신경망 입력 4개: log(탁도 10초 변화 %), log(흔들림 %), 전력 출렁임, 전력 있음(0/1)."""
+    return [math.log(f["slope"] + 1e-4), math.log(f["spread"] + 1e-4),
+            0.0 if pvar is None else min(float(pvar), 2.0), 0.0 if pvar is None else 1.0]
+
+
+def sample_x(pts, power, t):
+    f = features(pts, t)
+    return None if f is None else to_x(f, power_var(power, t))
+
+
 def _quantile(values, q):
     xs = sorted(values)
     if not xs:
@@ -72,7 +92,7 @@ def collect(db_path):
     - 기준 실험: 길게 섞은 뒤 자동 PAUSE 한 순간 = '확실히 섞임' 모양, 그 뒤 30초 = 섞인 뒤 자연스러운 가라앉음
     - RUNNING(작업자 판단): PAUSE 순간 = '섞였다' 모양, PAUSE→다시 START 사이 변화 = '다시 돌려야 할 만큼' 변화,
       다시 START→다음 PAUSE 시간 = 다시 돌리는 시간"""
-    out = {"stops": [], "drifts": [], "restarts": [], "restir_s": [], "runs": 0, "ref_runs": 0}
+    out = {"stops": [], "drifts": [], "restarts": [], "restir_s": [], "runs": 0, "ref_runs": 0, "samples": []}
     uri = Path(db_path).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=3)) as db:
         for (bid,) in db.execute("SELECT batch_id FROM batches WHERE finished_at_utc IS NOT NULL ORDER BY batch_id"):
@@ -94,6 +114,31 @@ def collect(db_path):
             if not pts:
                 continue
             end = float(ev[-1][1] or pts[-1][0])
+            power = [(float(t), float(v)) for t, v in db.execute(
+                "SELECT elapsed_s, value FROM readings WHERE batch_id=? AND channel='power_w' "
+                "AND status='OK' AND value IS NOT NULL ORDER BY elapsed_s, id", (bid,))]
+            # 지도학습 샘플: 교반 구간마다 끝(작업자가 멈춘 순간) = 섞임(1), 앞쪽 60% = 아직(0)
+            seg_start = 0.0
+            marks = [(k, float(t)) for k, t, _ in ev[:-1] if t is not None]
+            ends = []
+            for k, t in marks:
+                if k == "paused":
+                    ends.append((seg_start, t))
+                elif k == "resumed":
+                    seg_start = t
+            if not purpose and (not marks or marks[-1][0] == "resumed"):
+                ends.append((seg_start, end))
+            for a0, b0 in ends:
+                for t_pos in (b0, b0 - 2.0):
+                    x = sample_x(pts, power, t_pos)
+                    if x is not None:
+                        out["samples"].append((bid, x, 1))
+                t = a0 + 12.0
+                while t <= a0 + 0.6 * (b0 - a0) and t <= b0 - 12.0:
+                    x = sample_x(pts, power, t)
+                    if x is not None:
+                        out["samples"].append((bid, x, 0))
+                    t += 4.0
             used = False
             for i, (kind, t, _) in enumerate(ev[:-1]):
                 if kind != "paused" or t is None:
@@ -152,22 +197,68 @@ def path_for(model_path):
     return Path(model_path).with_suffix(".shape.json")
 
 
+def train_classifier(samples):
+    """PyTorch 신경망(4→8→1)으로 '지금 멈춰도 될까(섞임 확률)' 학습. torch 가 없으면 로지스틱 회귀.
+    정확도 = 실험 1개를 통째로 빼고 학습 → 그 실험으로 시험(반복)."""
+    import mlstop
+    ys = [y for _, _, y in samples]
+    if sum(ys) < 3 or len(ys) - sum(ys) < 3:
+        return None
+    torch_mod, why = mlstop.torch_engine()
+    def fit_one(rows):
+        return mlstop._fit_any([x for _, x, _ in rows], [y for _, _, y in rows], 300, torch_mod=torch_mod)
+    model = fit_one(samples)
+    pt = model.pop("state_dict", None)
+    correct = tested = 0
+    runs = sorted({b for b, _, _ in samples})
+    if len(runs) >= 3:
+        for r in runs:
+            train_rows = [s for s in samples if s[0] != r]
+            test_rows = [s for s in samples if s[0] == r]
+            if len({y for _, _, y in train_rows}) < 2:
+                continue
+            m = fit_one(train_rows)
+            m.pop("state_dict", None)
+            for _, x, y in test_rows:
+                correct += int((mlstop.predict(m, x) >= THRESHOLD) == bool(y))
+                tested += 1
+    return {"model": model, "pt": pt, "engine": model.get("engine", "python"),
+            "torch_note": why, "samples": len(ys), "pos": sum(ys),
+            "accuracy": None if not tested else round(100.0 * correct / tested, 1)}
+
+
 def train(db_path, model_path):
     data = collect(db_path)
     lim = fit(data)
     lim.pop("restart_factor", None)
+    clf = train_classifier(data["samples"])
     model = {"version": VERSION, "trained_at": datetime.now(timezone.utc).isoformat(),
              "stops": len(data["stops"]), "drifts": len(data["drifts"]), "restarts": len(data["restarts"]),
              "runs": data["runs"], "ref_runs": data["ref_runs"], "limits": lim,
-             "learned": len(data["stops"]) >= 3}
+             "learned": len(data["stops"]) >= 3,
+             "clf": None if clf is None else clf["model"],
+             "clf_info": None if clf is None else {k: clf[k] for k in ("engine", "samples", "pos", "accuracy", "torch_note")}}
     dest = path_for(model_path)
     with tempfile.NamedTemporaryFile(dir=str(dest.parent), mode="w", encoding="utf-8", delete=False) as tmp:
         json.dump(model, tmp, ensure_ascii=False)
     os.replace(tmp.name, dest)
+    if clf is not None and clf.get("pt") is not None:
+        try:
+            import torch
+            torch.save({"state_dict": clf["pt"], "features": ["log_slope", "log_spread", "power_var", "has_power"],
+                        "mean": clf["model"]["mean"], "std": clf["model"]["std"]}, str(dest.with_suffix(".pt")))
+        except Exception:
+            pass
     msg = ("학습: 기준 실험 {}회 + RUNNING {}회 · 멈춘 순간 {}개 · 다시 START {}개 → 멈춤(10초 변화 ≤ {:.1f}%, 흔들림 ≤ {:.1f}%) · "
            "다시 돌림(변화 ≥ {:.1f}%, {:.0f}초) · 합격(멈춘 뒤 변화 ≤ {:.1f}%)").format(
         data["ref_runs"], data["runs"], len(data["stops"]), len(data["restarts"]), lim["slope"] * 100,
         lim["spread"] * 100, lim["restart"] * 100, lim["restir_s"], lim["drift"] * 100)
+    if clf is not None:
+        msg += " · {} 학습: 샘플 {}개(섞임 {}) · 처음 보는 실험 정확도 {}".format(
+            "PyTorch 신경망" if clf["engine"] == "pytorch" else "로지스틱 회귀(PyTorch 없음)", clf["samples"], clf["pos"],
+            "—" if clf["accuracy"] is None else "{}%".format(clf["accuracy"]))
+    else:
+        msg += " · 신경망: 샘플 부족(섞임·아직 각 3개 이상 필요) → 기준값으로 판단"
     if not model["learned"]:
         msg += " (멈춘 순간 3개 미만 → 기본값)"
     return {"ok": True, "message": msg, "model": model}
@@ -195,5 +286,20 @@ def limits(model_path):
     return lim
 
 
-def mixed(f, lim):
-    return f is not None and f["slope"] <= lim["slope"] and f["spread"] <= lim["spread"]
+def classifier(model_path):
+    m = load(model_path)
+    return None if not m else m.get("clf")
+
+
+def prob(clf, f, pvar):
+    import mlstop
+    return None if clf is None or f is None else mlstop.predict(clf, to_x(f, pvar))
+
+
+def mixed(f, lim, clf=None, pvar=None):
+    """신경망이 있으면 '섞임 확률 ≥ THRESHOLD', 없으면 배운 기준값(10초 변화·흔들림)."""
+    if f is None:
+        return False
+    if clf is not None:
+        return prob(clf, f, pvar) >= THRESHOLD
+    return f["slope"] <= lim["slope"] and f["spread"] <= lim["spread"]

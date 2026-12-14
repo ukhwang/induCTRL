@@ -457,6 +457,7 @@ class AutoControl:
             lim = shape_ai.limits(self.model_path)
             model = shape_ai.load(self.model_path)
             self.shape = {"limits": lim, "learned": bool(model and model.get("learned")),
+                          "clf": (model or {}).get("clf"), "clf_info": (model or {}).get("clf_info"), "p": None,
                           "runs": (model or {}).get("runs", 0), "hold_since": None, "f": None,
                           "a": None, "drift": None, "quality": None,
                           "message": "섞이는 중 (최소 {:.0f}초)".format(shape_ai.MIN_STIR)}
@@ -949,7 +950,8 @@ class AutoControl:
                 "spread": None if f.get("spread") is None else round(f["spread"], 4),
                 "drift": sh.get("drift"), "quality": sh.get("quality"), "off": self.stop_sent and self.phase != "restir",
                 "min_stir_s": sh.get("min_stir_s"), "temp_c": sh.get("temp_c"), "power_var": sh.get("power_var"),
-                "restirs": self.restirs, "restir": self.phase == "restir"}
+                "restirs": self.restirs, "restir": self.phase == "restir",
+                "p": None if sh.get("p") is None else round(sh["p"], 3), "clf_info": sh.get("clf_info")}
 
     def _shape_step(self, now):
         """양 모르는 AI: 상부 탁도 '모양'(자기 값 대비 기울기·흔들림)이 작업자가 멈춘 때처럼 되면 정지.
@@ -976,6 +978,7 @@ class AutoControl:
             pscore, pinfo = self._power_stats(now)
             sh["power_var"] = pinfo.get("var")
             power_ok = pscore is None or pscore > 0.0
+            force = False
             if self.phase == "restir":
                 age = now - self.phase_started
                 floor = max(float(self.s["ai_min_restir_seconds"]), shape_ai.WINDOW, sh["limits"]["restir_s"])
@@ -984,7 +987,7 @@ class AutoControl:
                         self.restirs, age, floor)
                     return None
                 if age >= float(self.s["ai_restir_max_seconds"]):
-                    f, power_ok = {"slope": 0.0, "spread": 0.0}, True      # 최대 시간 → 멈추고 다시 확인
+                    force = True                                              # 최대 시간 → 멈추고 다시 확인
                     sh["hold_since"] = now - shape_ai.HOLD
             else:
                 # 물 온도: 차가우면 물이 끈적해 가루가 늦게 퍼짐 → 최소 교반 시간을 늘림(25 °C 기준, 최대 +30초)
@@ -994,7 +997,8 @@ class AutoControl:
                     sh["message"] = "섞이는 중 (최소 {:.0f}초{})".format(
                         sh["min_stir_s"], "" if sh["temp_c"] is None else ", 물 {:.1f} °C".format(sh["temp_c"]))
                     return None
-            if not shape_ai.mixed(f, sh["limits"]) or not power_ok:
+            sh["p"] = shape_ai.prob(sh["clf"], f, pinfo.get("var"))
+            if not force and (not shape_ai.mixed(f, sh["limits"], sh["clf"], pinfo.get("var")) or not power_ok):
                 sh["hold_since"] = None
                 sh["message"] = "아직 탁도가 변하는 중" if power_ok else "모터 전력이 아직 출렁임"
                 return None

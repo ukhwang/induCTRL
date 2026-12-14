@@ -242,6 +242,7 @@ function init(root) {
       : '아직 배운 기록 없음 → 기본값 사용';
     ai.need.textContent = '가루·물 양은 몰라도 돼요. 섞이면 멈추고, 탁도가 움직이면 다시 돌려요(멈췄다 돌았다 → 전력 절약).';
     ai.model.textContent = `멈춤: 10초 변화 ≤ ${pct(lim.slope)} · 흔들림 ≤ ${pct(lim.spread)} 5초 계속 → 다시 돌림: 멈춘 뒤 변화 ≥ ${pct(lim.restart ?? lim.drift * 2)} 가 3초 계속이면 ${Math.round(lim.restir_s ?? 30)}초 이상 교반 (최대 5번) → 끝: 30초 동안 안 움직이고 변화 ≤ ${pct(lim.drift)} 이면 합격`
+      + (sh?.clf_info ? ` · ${sh.clf_info.engine === 'pytorch' ? 'PyTorch 신경망' : '로지스틱 회귀'}이 멈춤 판단(섞임 확률 ≥ 80%) · 샘플 ${sh.clf_info.samples}개 · 처음 보는 실험 정확도 ${sh.clf_info.accuracy ?? '—'}%` : ' · 신경망 없음(샘플 부족) → 위 기준값으로 멈춤')
       + (sh?.trained_at ? ` · ${new Date(sh.trained_at).toLocaleString('ko-KR')}` : '');
   }
   function paintCyclesOld() {
@@ -653,6 +654,7 @@ function init(root) {
       const c = mic.shape;
       stateText = c.off ? 'AI: 멈추고 지켜보는 중 (전력 0)' : c.restir ? `AI: 탁도가 움직여 다시 교반 (${c.restirs}회)` : 'AI 교반 중';
       detail = `${c.message ?? ''}` + (c.slope == null ? '' : ` · 10초 변화 ${(c.slope * 100).toFixed(1)}% · 흔들림 ${(c.spread * 100).toFixed(1)}%`)
+        + (c.p == null ? '' : ` · 섞임 확률 ${Math.round(c.p * 100)}%`)
         + (c.power_var == null ? '' : ` · 전력 출렁임 ${(c.power_var * 100).toFixed(0)}%`)
         + (c.temp_c == null ? '' : ` · 물 ${c.temp_c.toFixed(1)} °C`);
       kind = c.off ? 'pending' : 'running';

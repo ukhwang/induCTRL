@@ -219,3 +219,28 @@ class UnknownAmount(Control):
         runs = [{"control_mode": "ai", "has_summary": True, "water_l": None, "solute_g": None}]
         results._auto_names(runs)
         self.assertEqual(runs[0]["auto_name"], "AI 양 모름_1")
+
+
+class Classifier(unittest.TestCase):
+    def test_learns_mixed_probability_and_controls_with_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "d.sqlite3")
+            db = stir_db.connect(path)
+            for i, lvl in enumerate((1.0, 0.6, 1.4, 0.9)):
+                add_running(db, "r{}".format(i), lvl, pause_at=70, end=110)
+            db.close()
+            mp = str(Path(tmp) / "ml_model.json")
+            out = sa.train(path, mp)
+            m = sa.load(mp)
+            self.assertIsNotNone(m["clf"])
+            self.assertGreaterEqual(m["clf_info"]["pos"], 4)
+            self.assertIsNotNone(m["clf_info"]["accuracy"])
+            self.assertIn("정확도", out["message"])
+            flat = sa.features([(t, 1.0 + (0.002 if t % 2 else 0)) for t in range(60)], 59)
+            moving = sa.features([(t, 2.0 - 0.02 * t) for t in range(60)], 59)
+            self.assertGreater(sa.prob(m["clf"], flat, None), sa.prob(m["clf"], moving, None))
+            self.assertTrue(sa.mixed(flat, sa.limits(mp), m["clf"], None))
+            self.assertFalse(sa.mixed(moving, sa.limits(mp), m["clf"], None))
+
+    def test_too_few_samples_no_classifier(self):
+        self.assertIsNone(sa.train_classifier([("a", [0, 0, 0, 0], 1)]))
