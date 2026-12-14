@@ -23,6 +23,12 @@ MODE_TEXT = {"fixed": "RUNNING(작업자 판단)", "timed": "고정 시간(비�
 MATERIAL_TEXT = {"saltwater": "소금물", "caco3": "탄산칼슘", "caco3_top": "탄산칼슘(상부 탁도)",
                  "caco3_bottom": "탄산칼슘(하부 탁도)"}
 REASON_TEXT = {
+    "cycle_matched": "마지막 회차 탁도 유지 (품질 미확인)",
+    "cycle_unconfirmed": "정지 후 탁도 범위 이탈",
+    "cycle_limit": "회차 제한 도달 (목표 미확인)",
+    "cycle_interrupted": "회차 중단 (목표 미확인)",
+    "cycle_motor_error": "모터 제어 응답 오류",
+    "cycle_pause": "회차 정지",
     "dispersion_model_required": "분산도 보정 설정으로 재학습 필요",
     "dispersion_unconfirmed": "재교반 분산도 미확인",
     "mix_complete": "다 섞여서 자동 정지",
@@ -333,7 +339,9 @@ def compare(runs: List[Dict[str, Any]], exclude: Any = ()) -> List[Dict[str, Any
             item["pass"][m] = {"ok": sum(1 for r in same if r["quality"] == "ok"), "total": len(same)}
         for m in ("rule", "ai"):
             r = pick[m]
-            if base and r and r.get("quality") == "fail":
+            if base and r and (r.get("ai") or {}).get("policy") == "cycle_ai":
+                item["vs"][m] = {"time_saved_pct": None, "energy_saved_pct": None, "quality_unknown": True}
+            elif base and r and r.get("quality") == "fail":
                 item["vs"][m] = {"time_saved_pct": None, "energy_saved_pct": None, "quality_fail": True}
             elif base and r:
                 t = round(100.0 * (base["on_s"] - r["on_s"]) / base["on_s"], 1)
@@ -341,7 +349,7 @@ def compare(runs: List[Dict[str, Any]], exclude: Any = ()) -> List[Dict[str, Any
                 if base.get("energy_wh"):
                     en = round(100.0 * (base["energy_wh"] - (r.get("energy_wh") or 0)) / base["energy_wh"], 1)
                 item["vs"][m] = {"time_saved_pct": t, "energy_saved_pct": en}
-        ok_vs = {m: v for m, v in item["vs"].items() if not v.get("quality_fail")}
+        ok_vs = {m: v for m, v in item["vs"].items() if not v.get("quality_fail") and not v.get("quality_unknown")}
         first = ok_vs.get("rule") or ok_vs.get("ai")
         if first:
             item["time_saved_pct"], item["energy_saved_pct"] = first["time_saved_pct"], first["energy_saved_pct"]
@@ -356,7 +364,8 @@ STATE_TEXT = {"WAITING_START": "시작 대기", "BLOCKED": "판정 불가(설정
               "MET_AFTER_CANDIDATE": "다 섞임 유지"}
 EVENT_TEXT = {"batch_started": "교반 시작", "candidate": "다 섞임 판정", "stop_requested": "모터 끔",
               "stop_confirmed": "모터 꺼짐 확인", "stop_unconfirmed": "모터 꺼짐 확인 안 됨!",
-              "recheck_started": "멈추고 확인 시작", "restir_started": "덜 섞임 → 다시 교반",
+              "recheck_started": "멈추고 확인 시작", "restir_started": "다시 교반",
+              "cycle_started": "회차 제어 시작", "cycle_finished": "회차 제어 종료",
               "recheck_ok": "확인 끝: 다 섞임 유지", "no_material": "섞을 재료 없음(맑은 물)",
               "run_finished": "기록 끝", "fusion_hold": "퓨전 보류", "fusion_ready": "퓨전 조건 충족",
               "fusion_timeout": "퓨전 우회 정지", "turbidity_saturated": "탁도 포화(전력으로 확인)",
@@ -1061,7 +1070,8 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
                                             else _fmt(r["wh_per_100g"], 3) + " Wh"))
             vs = item["vs"].get(m)
             srow.append("<td>{}</td>".format("기준" if m == "fixed" and r else
-                                            ("—" if not vs else "품질 미달(다 섞임 확인 실패) — 절약으로 안 셈"
+                                            ("—" if not vs else "회차 제어 · 품질 미확인" if vs.get("quality_unknown")
+                                             else "품질 미달(다 섞임 확인 실패) — 절약으로 안 셈"
                                              if vs.get("quality_fail") else "시간 {} · 에너지 {}".format(
                                                 _pct(vs["time_saved_pct"]), _pct(vs["energy_saved_pct"])))))
         body = ("<table><tr><th></th>{}</tr><tr><td>교반 시간</td>{}</tr><tr><td>에너지</td>{}</tr>"
@@ -1078,7 +1088,7 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
             for m, name in (("rule", "RULE"), ("ai", "AI")):
                 r = item[m]
                 if r and (item.get("amount_match") or {}).get(m) is False:
-                    parts.append("{} {} L · {} g".format(name, _fmt(r.get("water_l"), 2), _fmt(r.get("solute_g"), 0)))
+                    parts.append("{} {} L · {} g".format(name, _fmt(r.get("water_l"), 2), _fmt(r.get("solute_g"), 2)))
             sub += "<p class='warn'>넣은 양이 다름 — {} (참고용 비교)</p>".format(e(" · ".join(parts)))
         body = sub + _fair_html(item.get("fair")) + body
         if not item["fixed"]:
@@ -1099,7 +1109,7 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
                 created=e(_local_time(r["created_at"])),
                 mat=e(MATERIAL_TEXT.get(r["material"], r["material"] or "")),
                 mode=e(PURPOSE_TEXT.get(r.get("purpose") or "") or MODE_TEXT.get(r["control_mode"] or "", "—")),
-                amount="{} L · {} g".format(_fmt(r.get("water_l"), 2), _fmt(r.get("solute_g"), 0)),
+                amount="{} L · {} g".format(_fmt(r.get("water_l"), 2), _fmt(r.get("solute_g"), 2)),
                 turb=_turb_cell(r),
                 label=e(r["label"]), on=_fmt(r["on_s"]), dec=_fmt(r["decided_at_s"]),
                 rs=_stops_text(r),

@@ -521,7 +521,23 @@ class Agent:
         if finished is not None:
             self._finish_active(finished)
         elif self.control is not None and self.control.active and self.active_command is not None:
-            done = self.control.step()
+            cycle = getattr(self.control, "cycle", None)
+            if cycle and self.control.stop_pending():
+                done = None
+            elif cycle:
+                try:
+                    done = self.control.step()
+                except Exception as exc:
+                    # 기록이나 센서 경로에서 예외가 나도 다음 주기에 다시 켜지 않는다.
+                    self._log("회차 제어 중단 {}".format(exc))
+                    self.control.stop_reason = "cycle_interrupted"
+                    self.control.stop_ok = False
+                    self.control.stop_sent = True
+                    self.control.phase = "done"
+                    self.control.stop_ok = bool(self.pwm.stop())
+                    done = {"auto_stop": True, "reason": "cycle_interrupted", "stop_ok": self.control.stop_ok}
+            else:
+                done = self.control.step()
             if done is not None:
                 outcome = self.runner.stop()
                 self._finish_active({"code": (outcome.get("exit") or {}).get("code"), "signal": "SIGINT",
@@ -541,7 +557,7 @@ class Agent:
                 self._handle_powder(command)
             else:
                 self.queue.finish(command["id"], "FAILED", "알 수 없는 명령입니다: {}".format(command["action"]))
-        self.heartbeat()
+        self.heartbeat(force=bool(getattr(self.control, "cycle", None)))
         return {"claimed": handled, "state": self.state}
 
     def _settling(self) -> bool:
@@ -630,6 +646,17 @@ class Agent:
         if material not in ("saltwater", "caco3", "caco3_bottom", "caco3_top"):
             self.queue.finish(command["id"], "FAILED", "재료 값이 올바르지 않습니다.")
             return
+        profile = None
+        if payload.get("cycle_ai"):
+            import cycle_ai
+            try:
+                if self.control is None or payload.get("control_mode") != "ai":
+                    raise ValueError("회차 제어를 사용할 수 없습니다.")
+                settings = self.control.settings_loader() if self.control.settings_loader else self.control.s
+                profile = cycle_ai.plan(self.control.model_path, payload, settings)
+            except Exception as exc:
+                self.queue.finish(command["id"], "FAILED", "회차 학습 확인 필요 · {}".format(exc))
+                return
         self.active_command = command
         self.state = "starting"
         if payload.get("purpose") == "clear":
@@ -658,7 +685,12 @@ class Agent:
             return
         self.batch_id = started["batch_id"]
         if self.control is not None:
-            self.control.begin(self.batch_id, payload)
+            if profile is None:
+                self.control.begin(self.batch_id, payload)
+            else:
+                self.control.begin(self.batch_id, payload, cycle_plan=profile)
+                pending = getattr(self.queue, "stop_pending", lambda: False)
+                self.control.stop_pending = lambda: self._stopping or pending()
         self.state = "running"
         self._log("교반 시작: 명령 {} · 배치 {}".format(command["id"], self.batch_id))
         self.heartbeat(force=True)
@@ -721,6 +753,8 @@ class Agent:
         self.batch_id = None
         auto = exit_info.get("auto")
         if self.control is not None and self.control.active:
+            if getattr(self.control, "cycle", None) and not auto:
+                self.control.stop_reason = "cycle_interrupted"
             if not self.control.stop_sent:
                 self.control.stopped_at = self.control._clock()   # 웹 정지·종료 시각 = 꺼진 시각
             try:
@@ -786,6 +820,7 @@ class Agent:
                 batch_id=self.batch_id,
                 command_id=self.active_command["id"] if self.active_command else None,
                 detail={"last_error": self.last_error, "runner": self.runner.last_exit,
+                        "cycle": self.control.cycle.view() if getattr(self.control, "cycle", None) else None,
                         "pause": self._pause_info(), "powder": self._powder_info(),
                         "settle": self.control.settle_info() if self.control is not None else None,
                         "ref_auto": self._ref_info()},

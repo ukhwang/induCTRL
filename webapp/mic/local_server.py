@@ -32,6 +32,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from agent import Agent, PwmDriver, StirRunner, UploaderChild  # noqa: E402
+import cycle_ai
 import eta
 import mlstop  # noqa: E402
 import results  # noqa: E402
@@ -106,6 +107,9 @@ def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
         return None
     material = data.get("material")
     control = data.get("control_mode", data.get("controlMode", "rule"))
+    cycles = control == "ai_cycles"
+    if cycles:
+        control = "ai"
     purpose = None
     if control in ("clear", "reference"):      # 맹물 · 기준 탭 = RUNNING 과 같은 조작 + 목적 표시
         purpose, control = control, "fixed"
@@ -124,6 +128,10 @@ def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
     label = str(data.get("label") or "").strip()[:40]
     payload = {"material": material, "water_l": water, "solute_g": solute,
                "control_mode": control, "target_rpm_pct": int(round(rpm))}
+    if cycles:
+        if material != "caco3_top" or solute <= 0:
+            return None
+        payload["cycle_ai"] = True
     if label:
         payload["label"] = label
     if purpose:
@@ -147,6 +155,10 @@ class LocalQueue:
         self._mic_seen = None  # type: Optional[float]
 
     # --- 에이전트 쪽 (NeonQueue 와 같은 이름) ---
+    def stop_pending(self):
+        with self._lock:
+            return any(c["action"] == "STOP" and c["status"] == "PENDING" for c in self.commands)
+
     def claim(self) -> Optional[Dict[str, Any]]:
         with self._lock:
             pending = [c for c in self.commands if c["status"] == "PENDING"]
@@ -178,6 +190,7 @@ class LocalQueue:
                 "last_seen_at": now_iso(),
                 "detail": fields.get("detail") or {},
                 "pause": (fields.get("detail") or {}).get("pause"),
+                "cycle": (fields.get("detail") or {}).get("cycle"),
                 "powder": (fields.get("detail") or {}).get("powder"),
                 "settle": (fields.get("detail") or {}).get("settle"),
                 "ref_auto": (fields.get("detail") or {}).get("ref_auto"),
@@ -516,6 +529,7 @@ class ResultsContext:
         self._ml_lock = threading.Lock()
         self.ml_training = False
         self.ml_last = None  # type: Optional[Dict[str, Any]]
+        self.cycle_last = None
 
     def _recheck(self) -> Dict[str, Any]:
         """AI 학습 라벨 = RULE 의 정지 후 확인과 같은 기준(기준값 drift × 배수, 30초)."""
@@ -569,7 +583,16 @@ class ResultsContext:
         out.update(training=self.ml_training, last=self.ml_last)
         return out
 
-    def ml_train(self) -> bool:
+    def cycle_status(self):
+        try:
+            with open(self.config_path, encoding="utf-8") as fh:
+                maximum = cycle_ai.limit(json.load(fh).get("control") or {})
+        except (OSError, ValueError, TypeError, AttributeError):
+            maximum = None
+        return {"model": cycle_ai.load(self.model_path), "training": self.ml_training,
+                "last": self.cycle_last, "max_restirs": maximum}
+
+    def ml_train(self, cycles=False) -> bool:
         """학습을 뒤에서 시작. 이미 학습 중이면 False."""
         with self._ml_lock:
             if self.ml_training:
@@ -578,12 +601,18 @@ class ResultsContext:
 
         def work() -> None:
             try:
-                result = mlstop.train(self.db_path, self.model_path, **self._ml_stop_rule(), **self._ml_options(),
-                                      **self._recheck())
+                if cycles:
+                    result = cycle_ai.train(self.db_path, self.model_path)
+                else:
+                    result = mlstop.train(self.db_path, self.model_path, **self._ml_stop_rule(),
+                                          **self._ml_options(), **self._recheck())
             except Exception as error:
                 result = {"ok": False, "reason": "error", "message": "학습 실패: {}".format(error)}
             LOGGER.info("AI 학습: %s", result.get("message"))
-            self.ml_last = result
+            if cycles:
+                self.cycle_last = result
+            else:
+                self.ml_last = result
             self.ml_training = False
 
         threading.Thread(target=work, name="ml-train", daemon=True).start()
@@ -682,6 +711,8 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
                 page = results.render_reference_page(results.list_runs(ctx.db_path), ctx.settings(),
                                                      (q.get("msg") or [""])[0][:300], (q.get("ok") or ["1"])[0] == "1")
                 self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
+            elif route == "/api/ml/cycles" and ctx is not None:
+                self._json(200, ctx.cycle_status())
             elif route == "/api/ml" and ctx is not None:
                 self._json(200, ctx.ml_status())
             elif route == "/api/sim/status":
@@ -817,11 +848,11 @@ def make_handler(queue: LocalQueue, store: LocalStore, ctx: Optional[ResultsCont
                 except Exception as error:
                     ok, message = False, "잔여 시간 학습 실패: {}".format(error)
                 self._results_page(message, ok)
-            elif route == "/api/ml/train" and ctx is not None:
+            elif route in ("/api/ml/train", "/api/ml/cycles/train") and ctx is not None:
                 if queue.pin and self.headers.get("x-exhibition-pin") != queue.pin:
                     self._json(403, {"ok": False, "message": "PIN 이 필요합니다."})
                     return
-                started = ctx.ml_train()
+                started = ctx.ml_train(cycles=True) if route == "/api/ml/cycles/train" else ctx.ml_train()
                 self._json(202 if started else 409, {"ok": started, "message": "학습을 시작했습니다." if started
                                                      else "이미 학습 중입니다."})
             elif route in ("/api/sim/start", "/api/sim/stop"):
@@ -957,6 +988,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     queue = LocalQueue(source=args.source, pin=args.pin)
 
     def guard(payload: Dict[str, Any]) -> Optional[str]:
+        if payload.get("cycle_ai"):
+            if ctx.ml_training or (ctx.cycle_last is not None and not ctx.cycle_last.get("ok")):
+                return "회차 학습을 완료한 뒤 교반을 시작해 주세요."
+            try:
+                cycle_ai.plan(model_path, payload, load_settings())
+            except Exception as exc:
+                return "회차 학습 확인 필요 · {}".format(exc)
+            return None
+        if (payload.get("control_mode") == "fixed" and not payload.get("purpose")
+                and payload.get("material") == "caco3_top" and payload.get("solute_g")):
+            return None  # RUNNING 교사 데이터를 기준 실험 없이도 수집할 수 있다.
         try:
             with open(config, encoding="utf-8") as fh:
                 control = json.load(fh).get("control") or {}
@@ -1006,9 +1048,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         Path(args.upload_state).parent.mkdir(parents=True, exist_ok=True)
         uploader = UploaderChild(python=sys.executable, script=HERE / "upload.py", db=db,
                                  state=Path(args.upload_state))
-
-    server = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(queue, store, ResultsContext(db, config, str(stirctl_dir), demo=args.demo,
-                                                                                       model_path=model_path)))
+    ctx = ResultsContext(db, config, str(stirctl_dir), demo=args.demo, model_path=model_path)
+    server = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(queue, store, ctx))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, name="web", daemon=True).start()
     LOGGER.info("웹 화면: http://localhost:%d   (실험 결과: http://localhost:%d/results)", args.port, args.port)

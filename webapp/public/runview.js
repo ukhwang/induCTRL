@@ -27,6 +27,12 @@ const DONE_TEXT = {
 };
 const REASON = {
   mix_complete: '다 섞여서 자동 정지', fixed_time: '정해진 시간 끝', max_run_time: '최대 시간 안전 정지',
+  cycle_matched: '마지막 회차 탁도 유지 (품질 미확인)',
+  cycle_unconfirmed: '정지 후 탁도 범위 이탈',
+  cycle_limit: '회차 제한 도달 (목표 미확인)',
+  cycle_interrupted: '회차 중단 (목표 미확인)',
+  cycle_motor_error: '모터 제어 응답 오류',
+  cycle_pause: '회차 정지',
   sensor_stale: '센서 끊김 안전 정지', manual_or_exit: '정지 버튼 (작업자)', no_material: '섞을 재료 없음(맑은 물)',
   restir_limit: '다시 교반 횟수 다 씀', reference_settled: '가라앉음 → 자동 STOP(기준)',
   reference_settle_timeout: '가라앉기 시간 초과 → STOP', clear_done: '맹물 30초 끝', settle_done: '대기 시간 끝',
@@ -115,7 +121,7 @@ function energyExplain({ wh, onS, avgW, soluteG, estimated, ratedW } = {}) {
     : `<p class="explain-formula">평균 ${fmt(avgW, 2)} W × ${fmt(onS, 1)}초 ÷ 3600 ≈ ${fmt(Number.isFinite(avgW) && Number.isFinite(onS) ? avgW * onS / 3600 : NaN, 3)} Wh
         <small>(실제 값 ${fmt(wh, 3)} Wh 는 1초마다 측정한 전력을 모두 더한 값)</small></p>`;
   const line2 = has && per !== null
-    ? `<p class="explain-formula">${fmt(wh, 3)} Wh × 100 ÷ ${fmt(soluteG, 0)} g = ${per.toFixed(3)} Wh / 100 g</p>` : '';
+    ? `<p class="explain-formula">${fmt(wh, 3)} Wh × 100 ÷ ${fmt(soluteG, 2)} g = ${per.toFixed(3)} Wh / 100 g</p>` : '';
   return `<details class="explain">
     <summary>에너지 효율은 어떻게 계산하나요?</summary>
     <div class="explain-body">
@@ -352,7 +358,9 @@ function init() {
         <div><dt>재료 · 양</dt><dd>${esc(MATERIAL[run.material] ?? run.material)} · ${esc(amount)}</dd></div>
         <div><dt>모드</dt><dd>${esc(MODE[sm?.control_mode] ?? '—')}</dd></div>
         <div><dt>모터 켜진 시간</dt><dd>${clock(onS)}</dd></div>
-        <div><dt>다 섞임 판정</dt><dd>${cand && Number.isFinite(cand.elapsed_s) ? clock(cand.elapsed_s) : '판정 없음'}</dd></div>
+        ${sm?.ai?.policy === 'cycle_ai'
+          ? `<div><dt>회차 제어</dt><dd>${sm.ai.matched ? '마지막 탁도 범위 유지' : '목표 미확인'}</dd></div>`
+          : `<div><dt>다 섞임 판정</dt><dd>${cand && Number.isFinite(cand.elapsed_s) ? clock(cand.elapsed_s) : '판정 없음'}</dd></div>`}
         <div><dt>멈춘 이유</dt><dd>${esc(reason)}</dd></div>
         <div><dt>안정 지수 (끝)</dt><dd>${mi?.value != null ? `${fmt(mi.value, 0)} %` : '—'}</dd></div>
         <div><dt>총 사용 전력량</dt><dd>${fmt(wh, 3)} Wh${est}</dd></div>
@@ -409,6 +417,7 @@ function init() {
       if (m === 'fixed') return item.fixed ? '기준' : '—';
       const v = item.vs?.[m];
       if (!v) return '—';
+      if (v.quality_unknown) return '회차 제어 · 품질 미확인';
       if (v.quality_fail) return '<span class="rv-warn">품질 미달</span>';
       const word = (x) => (x === null || x === undefined ? '—' : `${Math.abs(x).toFixed(1)}% ${x >= 0 ? '↓' : '↑'}`);
       return `시간 ${word(v.time_saved_pct)} · 전력 ${word(v.energy_saved_pct)}`;

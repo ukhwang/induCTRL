@@ -281,6 +281,13 @@ class BatchDb:
             return []
         return [(float(r[0] or 0), float(r[1])) for r in rows]
 
+    def cycle_points(self, batch_id, since, now):
+        with closing(self._connect()) as con:
+            return con.execute(
+                "SELECT monotonic_s, CASE WHEN status='OK' THEN value END FROM readings "
+                "WHERE batch_id=? AND channel='turbidity_top' AND monotonic_s>=? AND monotonic_s<? "
+                "ORDER BY monotonic_s, id", (batch_id, since, now)).fetchall()
+
     def latest_value(self, batch_id: str, channel: str, n: int = 3) -> Optional[float]:
         """채널의 최근 n개 정상 값 평균(잡음 줄이기). 없으면 None."""
         try:
@@ -347,6 +354,8 @@ class AutoControl:
 
     def reset(self) -> None:
         self.batch_id = None  # type: Optional[str]
+        self.cycle = None
+        self.stop_pending = lambda: False
         self.purpose = ""
         self.settle_near_since = None  # type: Optional[float]
         self.settled_at = None  # type: Optional[float]
@@ -417,11 +426,11 @@ class AutoControl:
 
     # 시작 세기: ai 는 빠르게, 나머지는 웹에서 고른 값
     def start_pct(self, payload: Dict[str, Any]) -> Any:
-        if payload.get("control_mode") == "ai":
+        if payload.get("control_mode") == "ai" and not payload.get("cycle_ai"):
             return self.s["high_pct"]
         return payload.get("target_rpm_pct", 60)
 
-    def begin(self, batch_id: str, payload: Dict[str, Any]) -> None:
+    def begin(self, batch_id: str, payload: Dict[str, Any], cycle_plan=None) -> None:
         self.reset()
         self.batch_id = batch_id
         self.mode = payload.get("control_mode", "rule")
@@ -440,6 +449,12 @@ class AutoControl:
         self.last_seq_change = self.started
         self.stale_warned = False
         self.last_keepalive = self.started
+        if self.mode == "ai" and payload.get("cycle_ai"):
+            import cycle_ai
+            profile = cycle_plan or cycle_ai.plan(self.model_path, payload, self.s)
+            self.cycle = cycle_ai.Policy(profile, self.started)
+            self.db.add_event(batch_id, "cycle_started", 0.0, self.cycle.view())
+            return
         if self.mode == "ai":
             try:
                 import mlstop
@@ -628,6 +643,8 @@ class AutoControl:
 
     def _quality(self) -> Optional[str]:
         """에너지 비교에 쓸 수 있나: ok = 다 섞임 확인됨(다시 교반 포함), fail = 품질 미달, None = 해당 없음."""
+        if self.cycle is not None:
+            return None  # 작업자 회차 일치는 독립적으로 확인된 혼합 품질이 아님
         reason = self.stop_reason or "manual_or_exit"
         if reason == "no_material" or self.purpose == "clear" or self.mode == "settle":
             return None
@@ -858,6 +875,80 @@ class AutoControl:
             while self._power_win and self._power_win[0][0] < horizon:
                 self._power_win.popleft()
 
+    def _cycle_off(self, reason):
+        now = self._clock()
+        if self.phase == "restir":
+            self.extra_on_s += now - self.phase_started
+        if self.first_stop_at is None:
+            self.first_stop_at = now
+        self.stop_sent = True
+        self.stopped_at = now
+        self.last_on_value = self.cycle.recent
+        self.stop_ok = self._motor_off()
+        self.phase_started = self._clock()
+        self.phase = "verify"
+        self.motor_stops += int(self.stop_ok)
+        detail = dict(self.cycle.view(), reason=reason)
+        self.db.add_event(self.batch_id, EV_STOP_REQUESTED, now - self.started, detail)
+        self.db.add_event(self.batch_id, EV_STOP_CONFIRMED if self.stop_ok else EV_STOP_UNCONFIRMED,
+                          self._elapsed(), detail)
+        if self.stop_ok:
+            self.cycle.stopped(self.phase_started)
+
+    def _cycle_finish(self, reason):
+        if self.phase in ("run", "restir"):
+            self._cycle_off(reason)
+        self.stop_reason = reason if self.stop_ok else "cycle_motor_error"
+        self.phase = "done"
+        self.db.add_event(self.batch_id, "cycle_finished", self._elapsed(),
+                          dict(self.cycle.view(), reason=self.stop_reason))
+        return {"auto_stop": True, "reason": self.stop_reason, "stop_ok": self.stop_ok}
+
+    def _cycle_step(self, now):
+        c = self.cycle
+        if self.phase == "done":
+            return {"auto_stop": True, "reason": self.stop_reason, "stop_ok": self.stop_ok}
+        deadline = self.started + float(self.s["max_run_seconds"])
+        if now >= deadline:
+            return self._cycle_finish("max_run_time")
+        if now - self.last_seq_change >= float(self.s["stale_decision_s"]):
+            return self._cycle_finish("sensor_stale")
+        points = self.db.cycle_points(self.batch_id, max(c.since, now - 5.0), now)
+        if any(v is None or self._is_saturated(v) for _, v in points):
+            return self._cycle_finish("sensor_stale")
+        action = c.decide(points, now, self.s)
+        if self._clock() >= deadline:
+            return self._cycle_finish("max_run_time")
+        if action == "pause":
+            self._cycle_off("cycle_pause")
+            if not self.stop_ok:
+                return self._cycle_finish("cycle_motor_error")
+        elif action == "resume":
+            if not self.stop_ok or self.restirs >= self._max_restirs() or not c.off:
+                return self._cycle_finish("cycle_limit")
+            if self.stop_pending() or self._clock() - c.last_valid > 1.5 or now - self.last_seq_change > 1.5:
+                return self._cycle_finish("cycle_interrupted")
+            if self._clock() + float(self.s["ai_min_restir_seconds"]) >= deadline:
+                return self._cycle_finish("cycle_limit")
+            requested = self._elapsed()
+            self.stop_ok = False
+            applied = self.pwm.set_speed(self.start_pct(self.payload))
+            if applied is None or applied <= 0:
+                self.stop_ok = self._motor_off()
+                return self._cycle_finish("cycle_motor_error")
+            self.restirs += 1
+            self.phase_started = self.last_keepalive = self._clock()
+            self.phase = "restir"
+            self.db.add_event(self.batch_id, EV_RESTIR, requested, dict(c.view(), count=self.restirs))
+            c.resumed(self.phase_started)
+            if self.stop_pending() or self.phase_started >= deadline:
+                return self._cycle_finish("cycle_interrupted")
+        elif action:
+            return self._cycle_finish(action)
+        elif not c.off and now - c.last_valid <= 1.5 and not self.stop_pending():
+            self._keep_motor_on(now)
+        return None
+
     def step(self) -> Optional[Dict[str, Any]]:
         """배치를 끝낼 때가 되면 결과 dict 를, 아니면 None 을 돌려줍니다."""
         if not self.active:
@@ -873,7 +964,7 @@ class AutoControl:
                 self.db.add_event(self.batch_id, EV_SENSOR_BACK, now - self.started, {})
         self._record_temp(seq)
         self._record_power(seq)
-        if not self.stop_sent:
+        if not self.stop_sent and self.cycle is None:
             self._update_baseline(now - self.started)
         # 모터 칸(웹 센서 테스트): RPM 센서가 없어 MIC 가 보낸 켜기/끄기 상태를 기록합니다.
         add_reading = getattr(self.db, "add_reading", None)
@@ -881,6 +972,8 @@ class AutoControl:
             add_reading(self.batch_id, seq or 0, now - self.started, "motor_on",
                         0.0 if ((self.stop_sent and self.phase != "restir") or self.paused
                                 or self.mode == "settle") else 1.0, "")
+        if self.cycle is not None:
+            return self._cycle_step(now)
         if self.mode == "settle":
             return self._settle_step(now)
         self._keep_motor_on(now)
@@ -970,6 +1063,12 @@ class AutoControl:
             self._log("감속 {}% → {}%".format(self.s["high_pct"], self.s["cruise_pct"]))
         return None
 
+    def cycle_summary(self):
+        c = self.cycle
+        return dict(c.view(), policy="cycle_ai", model=True, engine=c.profile["engine"],
+                    trained_at=c.profile["trained_at"], runs=c.profile["runs"],
+                    matched=self.stop_reason == "cycle_matched")
+
     def summary(self) -> Dict[str, Any]:
         first = self.first_stop_at if self.first_stop_at is not None else self.stopped_at
         end = first if first is not None else self._clock()
@@ -1014,7 +1113,7 @@ class AutoControl:
             "purpose": self.purpose or None,
             "settled_at_s": None if self.settled_at is None else round(self.settled_at, 1),
             "stop_reach": None if self.stop_reach is None else round(self.stop_reach, 1),
-            "ai": None if self.mode != "ai" else {
+            "ai": self.cycle_summary() if self.cycle is not None else None if self.mode != "ai" else {
                 "model": self.model is not None, "stopped_by_ml": self.ml_stopped,
                 "last_prob": None if self.ml_prob is None else round(self.ml_prob, 3),
                 "restir_stops_by_ml": self.ml_restir_stops, "max_restirs": self._max_restirs(),
@@ -1482,7 +1581,7 @@ class AutoControl:
                 "settled_at_s": None if self.settled_at is None else round(self.settled_at, 1)}
 
     def final_status(self) -> Optional[str]:
-        if not self.stop_sent:
+        if not self.stop_sent or (self.cycle is not None and self.stop_reason == "cycle_interrupted"):
             return None
         return FS_AUTO_STOP_CONFIRMED if self.stop_ok else FS_STOP_UNCONFIRMED
 

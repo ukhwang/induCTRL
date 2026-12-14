@@ -160,6 +160,7 @@ function init(root) {
     button.setAttribute('aria-pressed', 'true');
     paintSegments();
     paintModeText();
+    paintRef();
   });
   // RUNNING(작업자 판단): 팀원이 보고 다 섞였다고 판단할 때 '교반 정지'를 누릅니다(그 시간이 기준값).
   let refCache = null;   // /api/results 의 settings(기준값·고정 시간)
@@ -194,6 +195,7 @@ function init(root) {
     paintButtons();
     const help = document.getElementById('live-mode-help');
     if (help) help.textContent = (MODE_HELP[mode] ?? '').replace('@@T@@', String(refCache?.timed_seconds ?? 600));
+    if (help && mode === 'ai' && useCycles()) help.textContent = 'AI는 같은 회차의 탁도와 변화율로 정지·재시작합니다. 최종 구간을 유지하면 종료합니다.';
     paintRule();
   }
 
@@ -220,10 +222,73 @@ function init(root) {
     train: root.querySelector('#ai-train'), msg: root.querySelector('#ai-msg'),
   };
   let aiTimer = null;
+  const useCycles = () => state.mode === 'mic_local' && readForm().material === 'caco3';
+  let cycleData = null;
+  function cycleProfile() {
+    const f = readForm();
+    if (cycleData?.last?.ok === false) return null;
+    return cycleData?.model?.profiles?.find((p) =>
+      p.water_l === Number(f.water_l.toFixed(3)) && p.solute_g === Number(f.solute_g.toFixed(2)));
+  }
+  function paintCycles() {
+    const p = cycleProfile();
+    const model = cycleData?.model;
+    const max = cycleData?.max_restirs;
+    const details = root.querySelector('#cycle-details');
+    const list = root.querySelector('#cycle-bands');
+    if (details) details.hidden = !p;
+    ai.samples.textContent = p ? `이 배합 실측 ${p.runs}회 · ${p.pairs}쌍` : '이 배합의 회차 기준 없음';
+    ai.need.textContent = model ? `전체 RUNNING ${model.manual}회 검토 · ${model.engine} 중앙값 회귀` : '';
+    if (!p || max == null) {
+      ai.model.textContent = max == null ? 'MIC 설정과 연결을 확인해 주세요.'
+        : '회차 학습을 눌러 주세요. 기록이 부족하면 같은 배합으로 RUNNING에서 PAUSE → START를 기록하고 마지막 PAUSE 후 STOP을 누르세요.';
+      return;
+    }
+    const selected = [...p.stages.slice(0, -1).slice(0, max), p.stages[p.stages.length - 1]];
+    ai.model.textContent = `정지 순서 ${selected.map((s) => s.index).join(' → ')}회차 · 자동 재시작 최대 ${selected.length - 1}회 · ${new Date(model.trained_at).toLocaleString('ko-KR')}`
+      + (selected.length < p.stages.length ? ' · 설정 상한에 따라 중간 회차 일부를 건너뜁니다.' : '')
+      + (p.stages.some((s) => s.n < 3) ? ' · 실측이 3건 미만인 회차가 있습니다.' : '');
+    const v = ([x, tol]) => `${x.toFixed(4)} ± ${tol.toFixed(4)} V`;
+    list?.replaceChildren(...p.stages.map((s) => {
+      const row = document.createElement('li');
+      row.textContent = `정지 ${v(s.a)}` + (s.b
+        ? ` · 재시작 ${v(s.b)} · 변화율 ${(100*s.delta[0]).toFixed(2)}% ± ${(100*s.delta[1]).toFixed(2)}%p`
+        : ' · 최종 확인') + ` · ${s.n}건` + (selected.includes(s) ? '' : ' (건너뜀)');
+      return row;
+    }));
+  }
+  async function loadCycles() {
+    clearTimeout(aiTimer);
+    try {
+      const r = await fetch('/api/ml/cycles', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+      if (!r.ok) throw new Error(String(r.status));
+      const data = await r.json();
+      if (!useCycles()) return;
+      cycleData = data;
+      paintCycles();
+      ai.train.disabled = Boolean(data.training);
+      ai.train.textContent = data.training ? '학습 중…' : '회차 학습';
+      ai.msg.textContent = data.training ? '이전 실험까지 다시 계산 중…' : (data.last?.message ?? '');
+      if (data.training) aiTimer = setTimeout(loadAi, 1200);
+    } catch {
+      cycleData = null;
+      ai.samples.textContent = '회차 학습 상태를 읽지 못했습니다.';
+      ai.model.textContent = '업데이트 후 MIC 서버를 다시 시작해 주세요.';
+      ai.train.disabled = true;
+    }
+    paint();
+  }
   function paintAi() {
     if (!ai.panel) return;
     const show = readForm().control_mode === 'ai';
     ai.panel.hidden = !show;
+    const cycles = useCycles();
+    if (cycles) ai.train.textContent = '회차 학습';
+    ai.panel.querySelectorAll('[data-legacy-ai]').forEach((node) => { node.hidden = cycles; });
+    const info = root.querySelector('#cycle-info');
+    if (info) info.hidden = !cycles;
+    const details = root.querySelector('#cycle-details');
+    if (details) details.hidden = !cycles || !cycleProfile();
     if (show) loadAi();
   }
   function aiModelText(m, torchInfo) {
@@ -243,10 +308,12 @@ function init(root) {
   }
   async function loadAi() {
     if (!ai.panel) return;
+    if (useCycles()) return loadCycles();
     try {
       const response = await fetch('/api/ml', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
       if (!response.ok) throw new Error(String(response.status));
       const data = await response.json();
+      if (useCycles()) return;
       ai.samples.textContent = `멈춤 샘플 ${data.samples}/${data.min_samples}개`;
       ai.need.textContent = data.enough ? `(실험 ${data.runs}회 · 합격 ${data.holds} / 불합격 ${data.samples - data.holds})`
         : '데이터 부족 — 기준값 만든 양으로 RUNNING: PAUSE 10초 이상씩 여러 번(일찍도, 늦게도)';
@@ -270,12 +337,20 @@ function init(root) {
     ai.msg.textContent = '학습 시작…';
     const pin = document.getElementById('live-pin')?.value ?? '';
     try {
-      const response = await fetch('/api/ml/train', {
+      const response = await fetch(useCycles() ? '/api/ml/cycles/train' : '/api/ml/train', {
         method: 'POST', headers: { 'content-type': 'application/json', ...(pin ? { 'x-exhibition-pin': pin } : {}) },
         body: '{}', signal: AbortSignal.timeout(8000),
       });
       const data = await response.json().catch(() => ({}));
       ai.msg.textContent = data.message ?? '';
+      if (!response.ok && response.status !== 409) {
+        ai.train.disabled = false;
+        return;
+      }
+      if (useCycles()) {
+        cycleData = { ...cycleData, training: true };
+        paint();
+      }
     } catch {
       ai.msg.textContent = '학습 요청 실패';
     }
@@ -446,6 +521,11 @@ function init(root) {
   function paintRef() {
     if (!el.ref) return;
     const f = readForm();
+    if (useCycles() && ['ai', 'fixed'].includes(f.control_mode)) {
+      el.ref.textContent = '';
+      if (f.control_mode === 'ai' && cycleData) paintCycles();
+      return;
+    }
     if (!refCache || !(f.solute_g > 0)) { el.ref.textContent = ''; return; }
     const key = (w, g) => `${Number(w).toFixed(3)}|${Number(g).toFixed(2)}`;
     const ref = (refCache.references ?? []).find((r) => key(r.water_l, r.solute_g) === key(f.water_l, f.solute_g))
@@ -461,13 +541,24 @@ function init(root) {
       : (['clear', 'reference'].includes(f.control_mode) ? '이 양의 기준값 없음 → 지금 [기준]으로 만들면 돼요'
         : '이 양의 기준값이 없어서 <b>시작할 수 없어요</b> → 먼저 [기준] · <a href="/reference">기준값 보기</a>');
   }
-  el.form.addEventListener('input', paintRef);
+  el.form.addEventListener('input', (event) => {
+    if (event.target.name === 'lmaterial') paintModeText();
+    paintRef();
+    if (readForm().control_mode === 'ai') paint();
+  });
   loadRefs();
 
   /* ── 명령 전송 ─────────────────────────────────────────────────────── */
   async function send(action) {
     if (state.busy || state.mode === 'sim_only') return;
     const body = action === 'START' ? { action, ...readForm() } : { action };
+    if (body.control_mode === 'ai' && useCycles()) {
+      if (!cycleProfile() || cycleData.training || cycleData.max_restirs == null) {
+        setNote('먼저 이 배합의 회차 학습을 확인해 주세요.', 'warn');
+        return;
+      }
+      body.control_mode = 'ai_cycles';
+    }
     const quiet = { PAUSE: '일시정지 신호를 보내는 중입니다…', RESUME: '다시 시작 신호를 보내는 중입니다…',
       POWDER: '가루 넣음을 기록하는 중입니다…' };
     if (state.pinRequired) {
@@ -539,6 +630,11 @@ function init(root) {
       stateText = '시작 전달 중';
       detail = 'MIC 가 시작 명령을 받아 모터를 올리는 중입니다.';
       kind = 'pending';
+    } else if (active?.status === 'RUNNING' && mic?.cycle) {
+      const c = mic.cycle;
+      stateText = c.off ? '자동 정지 중 · 재시작 가능' : '회차 교반 중';
+      detail = `${c.index}회차 · ${c.message}` + (c.recent == null ? '' : ` · 최근 ${c.recent.toFixed(4)} V`);
+      kind = c.off ? 'pending' : 'running';
     } else if (active?.status === 'RUNNING' && mic?.pause?.paused) {
       stateText = '일시정지';
       detail = `모터 꺼짐 · 다시 시작 ${mic.pause.resumes_left ?? 0}번 남음 · 지금 STOP 을 누르면 여기가 실험 끝`;
@@ -582,6 +678,7 @@ function init(root) {
       // 위쪽 제목도 상태에 맞게(START 뒤에 '버튼을 누르면…' 이 남지 않게)
       const title = folded ? 'MIC가 연결되면 실제 교반을 시작할 수 있습니다'
         : mic?.settle ? (mic.settle.near || !(mic.settle.left_s > 0) ? '준비 완료 · 다음 실험 가능' : '가라앉는 중 (모터 꺼짐)')
+        : kind === 'pending' && mic?.cycle?.off ? '모터 정지 중 · 자동 재시작 가능'
         : kind === 'running' ? '교반 진행 중…' : kind === 'pending' && mic?.pause?.paused ? '일시정지 중'
           : kind === 'pending' ? '교반 시작 중…' : kind === 'stop' ? '정지 처리 중…' : liveTitle;
       if (el.title.textContent !== title) el.title.textContent = title;
@@ -591,7 +688,8 @@ function init(root) {
     if (running !== state.wasRunning) { state.wasRunning = running; paintModeText(); if (!running) setTimeout(loadRefs, 3000); }
     el.start.disabled = buttons.paused
       ? state.busy || !online || !((buttons.pause?.resumes_left ?? 0) > 0)
-      : state.busy || !online || running || !mic;
+      : state.busy || !online || running || !mic
+        || (readForm().control_mode === 'ai' && useCycles() && (!cycleProfile() || cycleData.training || cycleData.max_restirs == null));
     if (el.pause) el.pause.disabled = state.busy || !online || !running || buttons.paused || !buttons.fixed;
     if (el.powder) {
       paintSettle(mic?.settle ?? null, mic?.ref_auto ?? null);
