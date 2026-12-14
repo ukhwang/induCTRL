@@ -231,6 +231,18 @@ function init(root) {
       p.water_l === Number(f.water_l.toFixed(3)) && p.solute_g === Number(f.solute_g.toFixed(2)));
   }
   function paintCycles() {
+    // 양 모르는 AI: 작업자가 RUNNING 에서 멈춘 순간의 탁도 '모양'을 배워서 멈춤(가루 양 입력과 무관)
+    const sh = cycleData?.shape;
+    const lim = sh?.limits ?? { slope: 0.02, spread: 0.04, drift: 0.05 };
+    const pct = (x) => `${(x * 100).toFixed(1)}%`;
+    const details = root.querySelector('#cycle-details');
+    if (details) details.hidden = true;
+    ai.samples.textContent = sh?.learned ? `RUNNING ${sh.runs}회 · 멈춘 순간 ${sh.stops}개에서 배움` : '아직 배운 기록 없음 → 기본값 사용';
+    ai.need.textContent = '가루·물 양은 몰라도 돼요(입력값은 기록용). 탁도가 더 이상 안 변하고 잔잔해지고, 모터 전력도 고르면 멈춥니다. 물이 차가우면 최소 교반 시간이 늘어나요.';
+    ai.model.textContent = `멈춤: 10초 동안 변화 ≤ ${pct(lim.slope)} · 흔들림 ≤ ${pct(lim.spread)} 가 5초 계속 (최소 30초 교반) → 멈추고 30초 확인: 변화 ≤ ${pct(lim.drift)} 이면 합격`
+      + (sh?.trained_at ? ` · ${new Date(sh.trained_at).toLocaleString('ko-KR')}` : '');
+  }
+  function paintCyclesOld() {
     const p = cycleProfile();
     const model = cycleData?.model;
     const max = cycleData?.max_restirs;
@@ -267,7 +279,7 @@ function init(root) {
       cycleData = data;
       paintCycles();
       ai.train.disabled = Boolean(data.training);
-      ai.train.textContent = data.training ? '학습 중…' : '회차 학습';
+      ai.train.textContent = data.training ? '학습 중…' : '모양 학습';
       ai.msg.textContent = data.training ? '이전 실험까지 다시 계산 중…' : (data.last?.message ?? '');
       if (data.training) aiTimer = setTimeout(loadAi, 1200);
     } catch {
@@ -283,12 +295,12 @@ function init(root) {
     const show = readForm().control_mode === 'ai';
     ai.panel.hidden = !show;
     const cycles = useCycles();
-    if (cycles) ai.train.textContent = '회차 학습';
+    if (cycles) ai.train.textContent = '모양 학습';
     ai.panel.querySelectorAll('[data-legacy-ai]').forEach((node) => { node.hidden = cycles; });
     const info = root.querySelector('#cycle-info');
     if (info) info.hidden = !cycles;
     const details = root.querySelector('#cycle-details');
-    if (details) details.hidden = !cycles || !cycleProfile();
+    if (details) details.hidden = true;
     if (show) loadAi();
   }
   function aiModelText(m, torchInfo) {
@@ -553,11 +565,7 @@ function init(root) {
     if (state.busy || state.mode === 'sim_only') return;
     const body = action === 'START' ? { action, ...readForm() } : { action };
     if (body.control_mode === 'ai' && useCycles()) {
-      if (!cycleProfile() || cycleData.training || cycleData.max_restirs == null) {
-        setNote('먼저 이 배합의 회차 학습을 확인해 주세요.', 'warn');
-        return;
-      }
-      body.control_mode = 'ai_cycles';
+      body.control_mode = 'ai_shape';   // 가루 양과 무관하게 '섞인 모양'이면 멈춤
     }
     const quiet = { PAUSE: '일시정지 신호를 보내는 중입니다…', RESUME: '다시 시작 신호를 보내는 중입니다…',
       POWDER: '가루 넣음을 기록하는 중입니다…' };
@@ -630,6 +638,13 @@ function init(root) {
       stateText = '시작 전달 중';
       detail = 'MIC 가 시작 명령을 받아 모터를 올리는 중입니다.';
       kind = 'pending';
+    } else if (active?.status === 'RUNNING' && mic?.shape) {
+      const c = mic.shape;
+      stateText = c.off ? 'AI: 섞였다고 판단 · 확인 중' : 'AI 교반 중';
+      detail = `${c.message ?? ''}` + (c.slope == null ? '' : ` · 10초 변화 ${(c.slope * 100).toFixed(1)}% · 흔들림 ${(c.spread * 100).toFixed(1)}%`)
+        + (c.power_var == null ? '' : ` · 전력 출렁임 ${(c.power_var * 100).toFixed(0)}%`)
+        + (c.temp_c == null ? '' : ` · 물 ${c.temp_c.toFixed(1)} °C`);
+      kind = c.off ? 'pending' : 'running';
     } else if (active?.status === 'RUNNING' && mic?.cycle) {
       const c = mic.cycle;
       stateText = c.off ? '자동 정지 중 · 재시작 가능' : '회차 교반 중';

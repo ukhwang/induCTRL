@@ -821,6 +821,7 @@ class Agent:
                 command_id=self.active_command["id"] if self.active_command else None,
                 detail={"last_error": self.last_error, "runner": self.runner.last_exit,
                         "cycle": self.control.cycle.view() if getattr(self.control, "cycle", None) else None,
+                        "shape": self.control.shape_view() if getattr(self.control, "shape", None) else None,
                         "pause": self._pause_info(), "powder": self._powder_info(),
                         "settle": self.control.settle_info() if self.control is not None else None,
                         "ref_auto": self._ref_info()},

@@ -83,7 +83,7 @@ def _number(value: Any, low: float, high: float) -> Optional[float]:
 def start_block_reason(payload: Dict[str, Any], control: Dict[str, Any]) -> Optional[str]:
     """맹물 값·기준값이 있어야 실험을 시작할 수 있음. 맹물 모드는 언제나, 기준 모드는 맹물 값만 있으면 됨."""
     purpose = payload.get("purpose")
-    if purpose == "clear":
+    if purpose == "clear" or payload.get("shape_ai"):   # 양 모르는 AI 는 맹물·기준값 없이도 시작
         return None
     if not isinstance(control.get("clear_water_v"), (int, float)):
         return "맹물 값이 없어요. 먼저 [맹물]을 돌려 주세요(30초)."
@@ -108,7 +108,8 @@ def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
     material = data.get("material")
     control = data.get("control_mode", data.get("controlMode", "rule"))
     cycles = control == "ai_cycles"
-    if cycles:
+    shape = control == "ai_shape"
+    if cycles or shape:
         control = "ai"
     purpose = None
     if control in ("clear", "reference"):      # 맹물 · 기준 탭 = RUNNING 과 같은 조작 + 목적 표시
@@ -132,6 +133,10 @@ def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
         if material != "caco3_top" or solute <= 0:
             return None
         payload["cycle_ai"] = True
+    if shape:
+        if material != "caco3_top":
+            return None
+        payload["shape_ai"] = True             # 가루 양은 기록용(모르면 0 도 가능)
     if label:
         payload["label"] = label
     if purpose:
@@ -589,7 +594,9 @@ class ResultsContext:
                 maximum = cycle_ai.limit(json.load(fh).get("control") or {})
         except (OSError, ValueError, TypeError, AttributeError):
             maximum = None
-        return {"model": cycle_ai.load(self.model_path), "training": self.ml_training,
+        import shape_ai
+        return {"model": cycle_ai.load(self.model_path), "shape": shape_ai.load(self.model_path),
+                "training": self.ml_training,
                 "last": self.cycle_last, "max_restirs": maximum}
 
     def ml_train(self, cycles=False) -> bool:
@@ -602,7 +609,12 @@ class ResultsContext:
         def work() -> None:
             try:
                 if cycles:
-                    result = cycle_ai.train(self.db_path, self.model_path)
+                    import shape_ai
+                    result = shape_ai.train(self.db_path, self.model_path)
+                    try:
+                        cycle_ai.train(self.db_path, self.model_path)   # 예전 회차 기준도 같이 갱신(참고용)
+                    except Exception as error:
+                        LOGGER.info("회차 학습 건너뜀: %s", error)
                 else:
                     result = mlstop.train(self.db_path, self.model_path, **self._ml_stop_rule(),
                                           **self._ml_options(), **self._recheck())
