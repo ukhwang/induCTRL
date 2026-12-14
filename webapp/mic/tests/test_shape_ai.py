@@ -136,6 +136,13 @@ class Control(unittest.TestCase):
             self.assertLess(stop, 60)
             self.assertEqual(self.ctrl.summary()["quality"], "ok")
 
+    def test_quick_settle_stops_quickly(self):
+        # 사진 실험처럼 10초 만에 잔잔해지면 20초 안에 멈춤
+        self.start()
+        done = self.run_trace(lambda s: 1.6 + 0.2 * max(0.0, 1 - s / 10.0), 200)
+        self.assertEqual(done["reason"], "shape_mixed")
+        self.assertLessEqual(self.ctrl.summary()["on_s"], 20)
+
     def test_keeps_stirring_while_still_changing_then_max_time(self):
         self.ctrl.s["max_run_seconds"] = 90
         self.start()
@@ -173,17 +180,17 @@ class Control(unittest.TestCase):
 
     def test_restir_then_stays_mixed_passes(self):
         self.start()
-        done = self.run_trace(lambda s: 1.0 if s < 45 else (1.2 if s < 52 else 1.0), 300)
+        done = self.run_trace(lambda s: 1.0 if s < 20 else (1.2 if s < 27 else 1.0), 300)
         self.assertEqual(done["reason"], "shape_mixed")
         self.assertEqual(self.ctrl.restirs, 1)
         self.assertEqual(self.ctrl.summary()["quality"], "ok")
 
     def test_cold_water_waits_longer(self):
-        self.ctrl._latest_temp = lambda: (15.0, "test")          # 25 °C 보다 10도 낮음 → +15초
+        self.ctrl._latest_temp = lambda: (15.0, "test")          # 25 °C 보다 10도 낮음 → +15초, 최대 +10초
         self.start()
-        self.run_trace(lambda s: 1.0, 40)
+        self.run_trace(lambda s: 1.0, 15)
         self.assertFalse(self.ctrl.stop_sent)
-        self.assertEqual(self.ctrl.shape["min_stir_s"], 45.0)
+        self.assertEqual(self.ctrl.shape["min_stir_s"], 20.0)
 
     def test_unsteady_power_blocks_stop(self):
         self.ctrl._power_stats = lambda now: (0.0, {"var": 0.3})
@@ -194,8 +201,10 @@ class Control(unittest.TestCase):
 
     def test_min_stir(self):
         self.start()
-        self.run_trace(lambda s: 1.0, 25)
+        self.run_trace(lambda s: 1.0, 8)
         self.assertFalse(self.ctrl.stop_sent)
+        self.run_trace(lambda s: 1.0, 10)
+        self.assertTrue(self.ctrl.stop_sent)                    # 처음부터 잔잔하면 10초 + 3초 만에 멈춤
 
 
 if __name__ == "__main__":

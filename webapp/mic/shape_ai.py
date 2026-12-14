@@ -20,17 +20,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 VERSION = "shape-v1"
-WINDOW = 10.0        # 모양을 보는 구간(초)
+WINDOW = 6.0         # 모양을 보는 구간(초). 짧을수록 잔잔해지자마자 멈춤
 EDGE = 3.0           # 기울기 계산용 앞·뒤 평균 구간(초)
 HOLD = 3.0           # 조건이 이만큼 연속이어야 멈춤(사람보다 빨리)
-MIN_STIR = 30.0      # 최소 교반(초)
+MIN_STIR = 10.0      # 최소 교반(초). 가루가 한 번은 퍼지게 하는 최소 시간
+TEMP_MAX_EXTRA = 10.0  # 찬물일 때 최소 교반에 더하는 최대 시간(초)
 CHECK = 30.0         # 멈춘 뒤 확인(초)
 MIN_LEVEL = 0.05     # V. 이보다 낮으면 비율 계산 안 함
 # 멈춘 뒤 다시 교반: 탄산칼슘은 멈추면 원래 조금씩 가라앉음 → 작은 변화로 바로 켜면 멈춤·돌기를 반복함.
 RESTIR_WAIT = 5.0    # 멈춘 뒤 이 시간은 그냥 지켜봄(물살 잦아드는 시간)
 RESTIR_SUSTAIN = 5.0 # 넘은 상태가 이만큼 계속될 때만(잠깐 튀는 건 무시)
 THRESHOLD = 0.6      # 신경망 '섞임 확률' 이 이 이상이 HOLD 초 계속되면 멈춤
-RULE_ASSIST = 10.0   # 신경망이 망설여도 기준값(10초 변화·흔들림)이 이만큼 계속 '섞임'이면 멈춤
+RULE_ASSIST = 6.0    # 신경망이 망설여도 기준값(6초 변화·흔들림)이 이만큼 계속 '섞임'이면 멈춤
 MAX_RESTARTS = 5     # 멈췄다 다시 돌기 최대 횟수(설정 shape_max_restarts 로 바꿈)
 MATERIALS = ("caco3", "caco3_top")
 # 학습 기록이 없을 때 쓰는 기본 한계(비율)
@@ -64,7 +65,7 @@ def power_var(power, now):
 
 
 def to_x(f, pvar):
-    """신경망 입력 4개: log(탁도 10초 변화 %), log(흔들림 %), 전력 출렁임, 전력 있음(0/1)."""
+    """신경망 입력 4개: log(탁도 6초 변화 %), log(흔들림 %), 전력 출렁임, 전력 있음(0/1)."""
     return [math.log(f["slope"] + 1e-4), math.log(f["spread"] + 1e-4),
             0.0 if pvar is None else min(float(pvar), 2.0), 0.0 if pvar is None else 1.0]
 
@@ -269,7 +270,7 @@ def train(db_path, model_path, progress=None):
                         "mean": clf["model"]["mean"], "std": clf["model"]["std"]}, str(dest.with_suffix(".pt")))
         except Exception:
             pass
-    msg = ("학습: 기준 실험 {}회 + RUNNING {}회 · 멈춘 순간 {}개 · 다시 START {}개 → 멈춤(10초 변화 ≤ {:.1f}%, 흔들림 ≤ {:.1f}%) · "
+    msg = ("학습: 기준 실험 {}회 + RUNNING {}회 · 멈춘 순간 {}개 · 다시 START {}개 → 멈춤(6초 변화 ≤ {:.1f}%, 흔들림 ≤ {:.1f}%) · "
            "다시 돌림(변화 ≥ {:.1f}%, {:.0f}초) · 합격(멈춘 뒤 변화 ≤ {:.1f}%)").format(
         data["ref_runs"], data["runs"], len(data["stops"]), len(data["restarts"]), lim["slope"] * 100,
         lim["spread"] * 100, lim["restart"] * 100, lim["restir_s"], lim["drift"] * 100)
@@ -329,7 +330,7 @@ def rule_mixed(f, lim):
 
 
 def mixed(f, lim, clf=None, pvar=None):
-    """신경망이 있으면 '섞임 확률 ≥ THRESHOLD', 없으면 배운 기준값(10초 변화·흔들림)."""
+    """신경망이 있으면 '섞임 확률 ≥ THRESHOLD', 없으면 배운 기준값(6초 변화·흔들림)."""
     if f is None:
         return False
     if clf is not None:

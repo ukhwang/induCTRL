@@ -889,7 +889,7 @@ def _turb_cell(r: Dict[str, Any]) -> str:
 
 
 def _stop_by_text(r):
-    """AI(모양) 실험: 멈춤을 누가 결정했는지 — 신경망 확률 / 10초 잔잔 규칙 / 시간."""
+    """AI(모양) 실험: 멈춤을 누가 결정했는지 — 신경망 확률 / 잔잔 규칙 / 시간."""
     sb = (r.get("ai") or {}).get("stop_by")
     if not isinstance(sb, dict) or not any(sb.values()):
         return ""

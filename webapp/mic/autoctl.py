@@ -994,8 +994,9 @@ class AutoControl:
                     sh["hold_since"] = now - shape_ai.HOLD
             else:
                 # 물 온도: 차가우면 물이 끈적해 가루가 늦게 퍼짐 → 최소 교반 시간을 늘림(25 °C 기준, 최대 +30초)
-                min_stir, tinfo = self._effective_min_stir()
-                sh["min_stir_s"], sh["temp_c"] = max(shape_ai.MIN_STIR, min_stir), tinfo.get("temp_c")
+                _, tinfo = self._effective_min_stir()
+                extra = min(float(tinfo.get("extra_s") or 0.0), shape_ai.TEMP_MAX_EXTRA)
+                sh["min_stir_s"], sh["temp_c"] = shape_ai.MIN_STIR + extra, tinfo.get("temp_c")
                 if now - self.started < sh["min_stir_s"]:
                     sh["message"] = "섞이는 중 (최소 {:.0f}초{})".format(
                         sh["min_stir_s"], "" if sh["temp_c"] is None else ", 물 {:.1f} °C".format(sh["temp_c"]))
@@ -1041,7 +1042,7 @@ class AutoControl:
             sh.setdefault("stop_by", {"ai": 0, "rule": 0, "time": 0})[by] += 1
             sh["last_stop_by"] = by
             sh["message"] = "{} → 멈추고 {:.0f}초 지켜보는 중{}".format(
-                {"ai": "AI(신경망) 섞임 확률로 판단", "rule": "10초 잔잔 규칙으로 판단",
+                {"ai": "AI(신경망) 섞임 확률로 판단", "rule": "잔잔 규칙으로 판단",
                  "time": "다시 교반 최대 시간"}[by], shape_ai.CHECK, faster)
             self.db.add_event(self.batch_id, EV_STOP_REQUESTED, now - self.started, self.shape_view())
             self.db.add_event(self.batch_id, EV_STOP_CONFIRMED if self.stop_ok else EV_STOP_UNCONFIRMED,
