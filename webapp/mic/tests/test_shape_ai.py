@@ -242,5 +242,34 @@ class Classifier(unittest.TestCase):
             self.assertTrue(sa.mixed(flat, sa.limits(mp), m["clf"], None))
             self.assertFalse(sa.mixed(moving, sa.limits(mp), m["clf"], None))
 
+    def test_thorough_long_runs_still_learn_flat_is_mixed(self):
+        # 오래 꼼꼼히 돌린 실험(40초에 이미 평평, 180초에 멈춤): 평평한 앞부분을 '아직' 으로 배우면 안 됨
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "d.sqlite3")
+            db = stir_db.connect(path)
+            for i, lvl in enumerate((1.0, 0.6, 1.4, 0.9)):
+                add_running(db, "r{}".format(i), lvl, pause_at=180, end=220)
+            db.close()
+            mp = str(Path(tmp) / "ml_model.json")
+            sa.train(path, mp)
+            m = sa.load(mp)
+            lim = sa.limits(mp)
+            flat = sa.features([(t, 1.0 + (0.002 if t % 2 else 0)) for t in range(60)], 59)
+            if m["clf"] is not None:
+                self.assertTrue(sa.mixed(flat, lim, m["clf"], None))
+            data = sa.collect(path)
+            neg = [x for _, x, y in data["samples"] if y == 0]
+            self.assertTrue(neg)                              # 원래는 평평한 '아직' 이 많음
+            self.assertTrue(any(sa.rule_mixed_x(x, lim) for x in neg))
+
+    def test_rule_assist_stops_when_network_hesitates(self):
+        c = Control("test_min_stir")
+        c.setUp()
+        c.start()
+        c.ctrl.shape["clf"] = {"mean": [0, 0, 0, 0], "std": [1, 1, 1, 1], "weights": [0, 0, 0, 0], "bias": -3.0}
+        done = c.run_trace(lambda s: 1.0 + max(0.0, 1 - s / 40.0), 200)
+        self.assertEqual(done["reason"], "shape_mixed")
+        self.assertLess(c.ctrl.summary()["on_s"], 90)         # 10분 끝까지 안 돌고 멈춤
+
     def test_too_few_samples_no_classifier(self):
         self.assertIsNone(sa.train_classifier([("a", [0, 0, 0, 0], 1)]))

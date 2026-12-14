@@ -998,10 +998,21 @@ class AutoControl:
                         sh["min_stir_s"], "" if sh["temp_c"] is None else ", 물 {:.1f} °C".format(sh["temp_c"]))
                     return None
             sh["p"] = shape_ai.prob(sh["clf"], f, pinfo.get("var"))
-            if not force and (not shape_ai.mixed(f, sh["limits"], sh["clf"], pinfo.get("var")) or not power_ok):
+            # 규칙 보조: 신경망이 망설여도 기준값으로 잔잔한 상태가 RULE_ASSIST 초 계속되면 섞였다고 봄
+            if shape_ai.rule_mixed(f, sh["limits"]):
+                sh["rule_since"] = sh.get("rule_since") or now
+            else:
+                sh["rule_since"] = None
+            assist = sh["clf"] is not None and sh["rule_since"] is not None \
+                and now - sh["rule_since"] >= shape_ai.RULE_ASSIST
+            ok_now = shape_ai.mixed(f, sh["limits"], sh["clf"], pinfo.get("var")) or assist
+            if not force and (not ok_now or not power_ok):
                 sh["hold_since"] = None
                 sh["message"] = "아직 탁도가 변하는 중" if power_ok else "모터 전력이 아직 출렁임"
                 return None
+            if assist and not shape_ai.mixed(f, sh["limits"], sh["clf"], pinfo.get("var")):
+                sh["hold_since"] = now - shape_ai.HOLD                        # 이미 20초 잔잔 → 바로 멈춤
+                sh["assisted"] = True
             if sh["hold_since"] is None:
                 sh["hold_since"] = now
             sh["message"] = "섞인 모양 확인 중 {:.0f}/{:.0f}초".format(now - sh["hold_since"], shape_ai.HOLD)
@@ -1017,9 +1028,10 @@ class AutoControl:
             self.motor_stops += int(self.stop_ok)
             recent = [v for t, v in pts if t >= now - 2.0]
             sh["a"] = sum(recent) / len(recent) if recent else self.last_on_value
-            sh["drift"], sh["hold_since"] = None, None
+            sh["drift"], sh["hold_since"], sh["rule_since"] = None, None, None
             self.phase = "verify"
-            sh["message"] = "섞였다고 판단 → 멈추고 {:.0f}초 지켜보는 중".format(shape_ai.CHECK)
+            sh["message"] = "{} → 멈추고 {:.0f}초 지켜보는 중".format(
+                "규칙 보조로 섞였다고 판단(20초 잔잔)" if sh.pop("assisted", False) else "섞였다고 판단", shape_ai.CHECK)
             self.db.add_event(self.batch_id, EV_STOP_REQUESTED, now - self.started, self.shape_view())
             self.db.add_event(self.batch_id, EV_STOP_CONFIRMED if self.stop_ok else EV_STOP_UNCONFIRMED,
                               self._elapsed(), self.shape_view())

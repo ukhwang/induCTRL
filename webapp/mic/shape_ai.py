@@ -29,7 +29,8 @@ MIN_LEVEL = 0.05     # V. 이보다 낮으면 비율 계산 안 함
 # 멈춘 뒤 다시 교반: 탄산칼슘은 멈추면 원래 조금씩 가라앉음 → 작은 변화로 바로 켜면 멈춤·돌기를 반복함.
 RESTIR_WAIT = 5.0    # 멈춘 뒤 이 시간은 그냥 지켜봄(물살 잦아드는 시간)
 RESTIR_SUSTAIN = 3.0 # 넘은 상태가 이만큼 계속될 때만
-THRESHOLD = 0.8      # 신경망 '섞임 확률' 이 이 이상이 HOLD 초 계속되면 멈춤
+THRESHOLD = 0.6      # 신경망 '섞임 확률' 이 이 이상이 HOLD 초 계속되면 멈춤
+RULE_ASSIST = 20.0   # 신경망이 망설여도 기준값(10초 변화·흔들림)이 이만큼 계속 '섞임'이면 멈춤
 MAX_RESTARTS = 5     # 멈췄다 다시 돌기 최대 횟수(설정 shape_max_restarts 로 바꿈)
 MATERIALS = ("caco3", "caco3_top")
 # 학습 기록이 없을 때 쓰는 기본 한계(비율)
@@ -242,6 +243,9 @@ def train(db_path, model_path, progress=None):
            pos=sum(y for _, _, y in data["samples"]))
     lim = fit(data)
     lim.pop("restart_factor", None)
+    # '아직' 샘플은 실제로 탁도가 변하던 순간만 씀. 오래 꼼꼼히 돌린 실험은 앞 60% 도 이미 잔잔해서
+    # 그대로 쓰면 신경망이 '잔잔함 = 섞임' 을 못 배우고 확률이 안 올라감.
+    data["samples"] = [r for r in data["samples"] if r[2] == 1 or not rule_mixed_x(r[1], lim)]
     clf = train_classifier(data["samples"], progress)
     model = {"version": VERSION, "trained_at": datetime.now(timezone.utc).isoformat(),
              "stops": len(data["stops"]), "drifts": len(data["drifts"]), "restarts": len(data["restarts"]),
@@ -306,6 +310,15 @@ def classifier(model_path):
 def prob(clf, f, pvar):
     import mlstop
     return None if clf is None or f is None else mlstop.predict(clf, to_x(f, pvar))
+
+
+def rule_mixed_x(x, lim):
+    slope, spread = math.exp(x[0]) - 1e-4, math.exp(x[1]) - 1e-4
+    return slope <= lim["slope"] and spread <= lim["spread"]
+
+
+def rule_mixed(f, lim):
+    return f is not None and f["slope"] <= lim["slope"] and f["spread"] <= lim["spread"]
 
 
 def mixed(f, lim, clf=None, pvar=None):
