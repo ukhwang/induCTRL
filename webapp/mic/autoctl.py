@@ -953,6 +953,7 @@ class AutoControl:
                 "min_stir_s": sh.get("min_stir_s"), "temp_c": sh.get("temp_c"), "power_var": sh.get("power_var"),
                 "restirs": self.restirs, "restir": self.phase == "restir",
                 "human_stop_s": sh.get("human_stop_s"), "first_stop_s": self.candidate_at,
+                "stop_by": sh.get("stop_by"), "last_stop_by": sh.get("last_stop_by"),
                 "p": None if sh.get("p") is None else round(sh["p"], 3), "clf_info": sh.get("clf_info")}
 
     def _shape_step(self, now):
@@ -1035,9 +1036,13 @@ class AutoControl:
             hs = sh.get("human_stop_s")
             faster = "" if self.phase == "restir" or not hs else " · 사람 평균 {:.0f}초보다 {:.0f}초 {}".format(
                 hs, abs(hs - self.candidate_at), "빠름" if self.candidate_at <= hs else "느림")
+            assisted = sh.pop("assisted", False)
+            by = "time" if force else "rule" if (assisted or sh["clf"] is None) else "ai"
+            sh.setdefault("stop_by", {"ai": 0, "rule": 0, "time": 0})[by] += 1
+            sh["last_stop_by"] = by
             sh["message"] = "{} → 멈추고 {:.0f}초 지켜보는 중{}".format(
-                "규칙 보조로 섞였다고 판단(10초 잔잔)" if sh.pop("assisted", False) else "섞였다고 판단", shape_ai.CHECK,
-                faster)
+                {"ai": "AI(신경망) 섞임 확률로 판단", "rule": "10초 잔잔 규칙으로 판단",
+                 "time": "다시 교반 최대 시간"}[by], shape_ai.CHECK, faster)
             self.db.add_event(self.batch_id, EV_STOP_REQUESTED, now - self.started, self.shape_view())
             self.db.add_event(self.batch_id, EV_STOP_CONFIRMED if self.stop_ok else EV_STOP_UNCONFIRMED,
                               self._elapsed(), self.shape_view())

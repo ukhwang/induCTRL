@@ -888,6 +888,20 @@ def _turb_cell(r: Dict[str, Any]) -> str:
                    "</form>").format(float(avg))
 
 
+def _stop_by_text(r):
+    """AI(모양) 실험: 멈춤을 누가 결정했는지 — 신경망 확률 / 10초 잔잔 규칙 / 시간."""
+    sb = (r.get("ai") or {}).get("stop_by")
+    if not isinstance(sb, dict) or not any(sb.values()):
+        return ""
+    parts = [("AI 신경망", sb.get("ai")), ("규칙", sb.get("rule")), ("시간", sb.get("time"))]
+    text = " (" + " · ".join("{} {}회".format(k, v) for k, v in parts if v) + ")"
+    ai = r.get("ai") or {}
+    hs, fs = ai.get("human_stop_s"), ai.get("first_stop_s")
+    if hs and fs is not None:
+        text += " · 사람 평균 {:.0f}초 대비 {:+.0f}초".format(hs, fs - hs)
+    return text
+
+
 def _stops_text(r: Dict[str, Any]) -> str:
     """모터가 멈춘 횟수 · 다시 교반(또는 RUNNING 다시 시작) 횟수."""
     stops = r.get("stops")
@@ -1126,7 +1140,8 @@ def render_page(runs: List[Dict[str, Any]], settings: Dict[str, Any], message: s
                                                          "" if r.get("energy_measured") else " (추정)",
                                                          "" if r.get("wh_per_100g") is None
                                                          else " · 100g당 {} Wh".format(_fmt(r["wh_per_100g"], 3))),
-                reason=e(REASON_TEXT.get(r["stop_reason"] or "", r["stop_reason"] or ("진행 중" if not r["finished"] else "—"))),
+                reason=e(REASON_TEXT.get(r["stop_reason"] or "", r["stop_reason"] or ("진행 중" if not r["finished"] else "—"))
+                         + _stop_by_text(r)),
                 status=e(r["final_status"] or ""), qid=e(r["id"])))
         rows[-1] = rows[-1].replace("<tr>", (    # 맨 왼쪽: 선택 칸(쇼핑몰 장바구니처럼)
             "<tr><td><input type='checkbox' class='pick' name='id' value='{}' form='pick-form' "

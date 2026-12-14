@@ -271,6 +271,22 @@ class Classifier(unittest.TestCase):
         done = c.run_trace(lambda s: 1.0 + max(0.0, 1 - s / 40.0), 200)
         self.assertEqual(done["reason"], "shape_mixed")
         self.assertLess(c.ctrl.summary()["on_s"], 90)         # 10분 끝까지 안 돌고 멈춤
+        self.assertEqual(c.ctrl.shape_view()["stop_by"]["rule"], 1)
+        self.assertEqual(c.ctrl.shape_view()["stop_by"]["ai"], 0)
+        import results
+        text = results._stop_by_text({"ai": dict(c.ctrl.shape_view(), human_stop_s=180)})
+        self.assertIn("규칙 1회", text)
+        self.assertIn("사람 평균 180초 대비 -", text)
+
+    def test_network_stop_is_counted_as_ai(self):
+        c = Control("test_min_stir")
+        c.setUp()
+        c.start()
+        c.ctrl.shape["clf"] = {"mean": [0, 0, 0, 0], "std": [1, 1, 1, 1], "weights": [0, 0, 0, 0], "bias": 3.0}
+        done = c.run_trace(lambda s: 1.0 + max(0.0, 1 - s / 40.0), 200)
+        self.assertEqual(done["reason"], "shape_mixed")
+        self.assertGreaterEqual(c.ctrl.shape_view()["stop_by"]["ai"], 1)
+        self.assertEqual(c.ctrl.shape_view()["stop_by"]["rule"], 0)
 
     def test_too_few_samples_no_classifier(self):
         self.assertIsNone(sa.train_classifier([("a", [0, 0, 0, 0], 1)]))
