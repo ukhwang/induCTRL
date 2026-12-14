@@ -22,15 +22,15 @@ from pathlib import Path
 VERSION = "shape-v1"
 WINDOW = 10.0        # 모양을 보는 구간(초)
 EDGE = 3.0           # 기울기 계산용 앞·뒤 평균 구간(초)
-HOLD = 5.0           # 조건이 이만큼 연속이어야 멈춤
+HOLD = 3.0           # 조건이 이만큼 연속이어야 멈춤(사람보다 빨리)
 MIN_STIR = 30.0      # 최소 교반(초)
 CHECK = 30.0         # 멈춘 뒤 확인(초)
 MIN_LEVEL = 0.05     # V. 이보다 낮으면 비율 계산 안 함
 # 멈춘 뒤 다시 교반: 탄산칼슘은 멈추면 원래 조금씩 가라앉음 → 작은 변화로 바로 켜면 멈춤·돌기를 반복함.
 RESTIR_WAIT = 5.0    # 멈춘 뒤 이 시간은 그냥 지켜봄(물살 잦아드는 시간)
-RESTIR_SUSTAIN = 3.0 # 넘은 상태가 이만큼 계속될 때만
+RESTIR_SUSTAIN = 5.0 # 넘은 상태가 이만큼 계속될 때만(잠깐 튀는 건 무시)
 THRESHOLD = 0.6      # 신경망 '섞임 확률' 이 이 이상이 HOLD 초 계속되면 멈춤
-RULE_ASSIST = 20.0   # 신경망이 망설여도 기준값(10초 변화·흔들림)이 이만큼 계속 '섞임'이면 멈춤
+RULE_ASSIST = 10.0   # 신경망이 망설여도 기준값(10초 변화·흔들림)이 이만큼 계속 '섞임'이면 멈춤
 MAX_RESTARTS = 5     # 멈췄다 다시 돌기 최대 횟수(설정 shape_max_restarts 로 바꿈)
 MATERIALS = ("caco3", "caco3_top")
 # 학습 기록이 없을 때 쓰는 기본 한계(비율)
@@ -93,7 +93,8 @@ def collect(db_path):
     - 기준 실험: 길게 섞은 뒤 자동 PAUSE 한 순간 = '확실히 섞임' 모양, 그 뒤 30초 = 섞인 뒤 자연스러운 가라앉음
     - RUNNING(작업자 판단): PAUSE 순간 = '섞였다' 모양, PAUSE→다시 START 사이 변화 = '다시 돌려야 할 만큼' 변화,
       다시 START→다음 PAUSE 시간 = 다시 돌리는 시간"""
-    out = {"stops": [], "drifts": [], "restarts": [], "restir_s": [], "runs": 0, "ref_runs": 0, "samples": []}
+    out = {"stops": [], "drifts": [], "restarts": [], "restir_s": [], "runs": 0, "ref_runs": 0, "samples": [],
+           "human_stop": []}
     uri = Path(db_path).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=3)) as db:
         for (bid,) in db.execute("SELECT batch_id FROM batches WHERE finished_at_utc IS NOT NULL ORDER BY batch_id"):
@@ -174,6 +175,8 @@ def collect(db_path):
                     used = True
             if used:
                 out["ref_runs" if purpose else "runs"] += 1
+            if used and not purpose and ends:
+                out["human_stop"].append(ends[0][1])          # 사람이 처음 멈춘 시각(START 부터)
     return out
 
 
@@ -187,7 +190,8 @@ def fit(data):
         lim["drift"] = max(FLOORS["drift"], _quantile(drifts, 0.8) * 1.5)
     # 다시 돌리는 기준: 작업자가 다시 START 한 때의 변화(중앙값). 합격 한계보다 확실히 커야 멈춤·돌기 떨림이 없음
     restarts = data.get("restarts", [])
-    lim["restart"] = max(lim["drift"] * 1.3, _quantile(restarts, 0.5)) if len(restarts) >= 3 \
+    # 크게 움직일 때만 다시 돌림(전력 아낌): 합격 한계의 2배 이상
+    lim["restart"] = max(lim["drift"] * 2.0, _quantile(restarts, 0.5)) if len(restarts) >= 3 \
         else lim["drift"] * DEFAULTS["restart_factor"]
     rs = data.get("restir_s", [])
     lim["restir_s"] = min(60.0, max(15.0, _quantile(rs, 0.5))) if len(rs) >= 3 else DEFAULTS["restir_s"]
@@ -250,6 +254,7 @@ def train(db_path, model_path, progress=None):
     model = {"version": VERSION, "trained_at": datetime.now(timezone.utc).isoformat(),
              "stops": len(data["stops"]), "drifts": len(data["drifts"]), "restarts": len(data["restarts"]),
              "runs": data["runs"], "ref_runs": data["ref_runs"], "limits": lim,
+             "human_stop_s": round(_quantile(data["human_stop"], 0.5), 1) if data["human_stop"] else None,
              "learned": len(data["stops"]) >= 3,
              "clf": None if clf is None else clf["model"],
              "clf_info": None if clf is None else {k: clf[k] for k in ("engine", "samples", "pos", "accuracy", "torch_note")}}
@@ -274,6 +279,8 @@ def train(db_path, model_path, progress=None):
             "—" if clf["accuracy"] is None else "{}%".format(clf["accuracy"]))
     else:
         msg += " · 신경망: 샘플 부족(섞임·아직 각 3개 이상 필요) → 기준값으로 판단"
+    if model["human_stop_s"]:
+        msg += " · 사람이 처음 멈춘 시간(중앙값) {:.0f}초".format(model["human_stop_s"])
     if not model["learned"]:
         msg += " (멈춘 순간 3개 미만 → 기본값)"
     report(stage="done", accuracy=None if clf is None else clf["accuracy"], message=msg)

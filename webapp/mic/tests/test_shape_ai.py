@@ -257,6 +257,7 @@ class Classifier(unittest.TestCase):
             flat = sa.features([(t, 1.0 + (0.002 if t % 2 else 0)) for t in range(60)], 59)
             if m["clf"] is not None:
                 self.assertTrue(sa.mixed(flat, lim, m["clf"], None))
+            self.assertEqual(m["human_stop_s"], 180)
             data = sa.collect(path)
             neg = [x for _, x, y in data["samples"] if y == 0]
             self.assertTrue(neg)                              # 원래는 평평한 '아직' 이 많음
