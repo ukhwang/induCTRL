@@ -640,7 +640,7 @@ function init(root) {
       kind = 'pending';
     } else if (active?.status === 'RUNNING' && mic?.shape) {
       const c = mic.shape;
-      stateText = c.off ? 'AI: 섞였다고 판단 · 확인 중' : 'AI 교반 중';
+      stateText = c.off ? 'AI: 멈추고 지켜보는 중' : c.restir ? `AI: 가라앉아서 다시 교반 (${c.restirs}회)` : 'AI 교반 중';
       detail = `${c.message ?? ''}` + (c.slope == null ? '' : ` · 10초 변화 ${(c.slope * 100).toFixed(1)}% · 흔들림 ${(c.spread * 100).toFixed(1)}%`)
         + (c.power_var == null ? '' : ` · 전력 출렁임 ${(c.power_var * 100).toFixed(0)}%`)
         + (c.temp_c == null ? '' : ` · 물 ${c.temp_c.toFixed(1)} °C`);
