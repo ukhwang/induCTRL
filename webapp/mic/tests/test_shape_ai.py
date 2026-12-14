@@ -16,10 +16,10 @@ from local_server import normalize_command, start_block_reason
 from tests.test_autoctl import Clock, FakeDb, Pwm
 
 
-def add_running(db, bid, level, pause_at=60, end=100):
+def add_running(db, bid, level, pause_at=60, end=100, pause=True):
     db.execute("INSERT INTO batches VALUES (?,?,?,?,?,?,?,?,?,?)",
                (bid, "caco3_top", "observe", "launch", None, "t", "done", "{}", "h", "CANCELLED"))
-    for kind, t in (("paused", pause_at),):
+    for kind, t in ((("paused", pause_at),) if pause else ()):
         db.execute("INSERT INTO events(batch_id,event_type,at_utc,monotonic_s,elapsed_s,detail_json) "
                    "VALUES (?,?,?,?,?,?)", (bid, kind, "t", t, t, json.dumps({"count": 1, "motor_off": True})))
     db.execute("INSERT INTO events(batch_id,event_type,at_utc,monotonic_s,elapsed_s,detail_json) VALUES (?,?,?,?,?,?)",
@@ -45,6 +45,18 @@ class Train(unittest.TestCase):
             self.assertTrue(m["learned"])
             self.assertEqual((m["runs"], m["stops"], m["drifts"]), (3, 3, 3))
             self.assertLess(m["limits"]["slope"], sa.DEFAULTS["slope"])
+
+    def test_stop_only_runs_count_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "d.sqlite3")
+            db = stir_db.connect(path)
+            for i, lvl in enumerate((1.0, 0.6, 1.4)):
+                add_running(db, "s{}".format(i), lvl, end=80, pause=False)
+            db.close()
+            sa.train(path, str(Path(tmp) / "ml_model.json"))
+            m = sa.load(str(Path(tmp) / "ml_model.json"))
+            self.assertEqual((m["runs"], m["stops"], m["drifts"]), (3, 3, 0))
+            self.assertTrue(m["learned"])
 
     def test_no_data_uses_defaults(self):
         self.assertEqual(sa.fit([], []), sa.DEFAULTS)

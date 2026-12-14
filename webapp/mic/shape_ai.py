@@ -95,6 +95,12 @@ def collect(db_path):
                     b = [v for s, v in pts if t + CHECK - 2 <= s < t + CHECK]
                     if a and b and sum(a) / len(a) >= MIN_LEVEL:
                         drifts.append(abs(sum(b) / len(b) - sum(a) / len(a)) / (sum(a) / len(a)))
+            # PAUSE 없이 STOP 한 경우(또는 마지막 재시작 뒤 STOP): 모터가 돌던 채로 멈춘 그 순간도 '섞였다'
+            if not ev[:-1] or ev[-2][0] == "resumed":
+                f = features(pts, end)
+                if f is not None:
+                    stops.append(f)
+                    used = True
             runs += int(used)
     return stops, drifts, runs
 
