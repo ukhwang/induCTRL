@@ -85,6 +85,7 @@ DEFAULT_CONTROL = {
     "ai_max_restirs": None,     # 비우면 max_restirs 와 같음(RULE·AI 공평 비교)
     "ai_recheck_seconds": 5.0,  # AI: 멈춘 뒤 확인 시간(학습 정답과 같은 창). 탄산칼슘은 원래 천천히 가라앉으니 짧게        # AI 모드 다시 교반 최대 횟수(RULE 은 max_restirs)
     "ai_min_restir_seconds": 10.0,   # AI 다시 교반 최소 시간(그 뒤엔 모델이 멈출 때를 정함)
+    "shape_max_restarts": 5,    # AI(모양): 멈췄다 다시 돌기 최대 횟수(전력 아끼며 반복, 무한 반복 방지)
     "ai_restir_max_seconds": 60.0,   # AI 다시 교반 최대 시간(모델이 계속 '아직' 이어도 여기서 멈추고 확인)
     # ── 센서 퓨전 게이트 (SENSOR_FUSION_SPEC.md 6.1). 센서가 없으면 각 게이트는 '통과'(기존 판정 그대로) ──
     "min_stir_seconds": 30.0,           # decision.min_stir_seconds 사본(control_settings 가 채움). 직접 넣지 말 것
@@ -456,6 +457,7 @@ class AutoControl:
             lim = shape_ai.limits(self.model_path)
             model = shape_ai.load(self.model_path)
             self.shape = {"limits": lim, "learned": bool(model and model.get("learned")),
+                          "clf": (model or {}).get("clf"), "clf_info": (model or {}).get("clf_info"), "p": None,
                           "runs": (model or {}).get("runs", 0), "hold_since": None, "f": None,
                           "a": None, "drift": None, "quality": None,
                           "message": "섞이는 중 (최소 {:.0f}초)".format(shape_ai.MIN_STIR)}
@@ -948,7 +950,8 @@ class AutoControl:
                 "spread": None if f.get("spread") is None else round(f["spread"], 4),
                 "drift": sh.get("drift"), "quality": sh.get("quality"), "off": self.stop_sent and self.phase != "restir",
                 "min_stir_s": sh.get("min_stir_s"), "temp_c": sh.get("temp_c"), "power_var": sh.get("power_var"),
-                "restirs": self.restirs, "restir": self.phase == "restir"}
+                "restirs": self.restirs, "restir": self.phase == "restir",
+                "p": None if sh.get("p") is None else round(sh["p"], 3), "clf_info": sh.get("clf_info")}
 
     def _shape_step(self, now):
         """양 모르는 AI: 상부 탁도 '모양'(자기 값 대비 기울기·흔들림)이 작업자가 멈춘 때처럼 되면 정지.
@@ -975,15 +978,16 @@ class AutoControl:
             pscore, pinfo = self._power_stats(now)
             sh["power_var"] = pinfo.get("var")
             power_ok = pscore is None or pscore > 0.0
+            force = False
             if self.phase == "restir":
                 age = now - self.phase_started
-                floor = max(float(self.s["ai_min_restir_seconds"]), shape_ai.WINDOW)
+                floor = max(float(self.s["ai_min_restir_seconds"]), shape_ai.WINDOW, sh["limits"]["restir_s"])
                 if age < floor:
-                    sh["message"] = "가라앉아서 다시 교반 {}/{}회 · {:.0f}초".format(
-                        self.restirs, self._max_restirs(), age)
+                    sh["message"] = "탁도가 움직여서 다시 교반 {}회 · {:.0f}/{:.0f}초".format(
+                        self.restirs, age, floor)
                     return None
                 if age >= float(self.s["ai_restir_max_seconds"]):
-                    f, power_ok = {"slope": 0.0, "spread": 0.0}, True      # 최대 시간 → 멈추고 다시 확인
+                    force = True                                              # 최대 시간 → 멈추고 다시 확인
                     sh["hold_since"] = now - shape_ai.HOLD
             else:
                 # 물 온도: 차가우면 물이 끈적해 가루가 늦게 퍼짐 → 최소 교반 시간을 늘림(25 °C 기준, 최대 +30초)
@@ -993,7 +997,8 @@ class AutoControl:
                     sh["message"] = "섞이는 중 (최소 {:.0f}초{})".format(
                         sh["min_stir_s"], "" if sh["temp_c"] is None else ", 물 {:.1f} °C".format(sh["temp_c"]))
                     return None
-            if not shape_ai.mixed(f, sh["limits"]) or not power_ok:
+            sh["p"] = shape_ai.prob(sh["clf"], f, pinfo.get("var"))
+            if not force and (not shape_ai.mixed(f, sh["limits"], sh["clf"], pinfo.get("var")) or not power_ok):
                 sh["hold_since"] = None
                 sh["message"] = "아직 탁도가 변하는 중" if power_ok else "모터 전력이 아직 출렁임"
                 return None
@@ -1027,35 +1032,40 @@ class AutoControl:
         b = sum(recent) / len(recent) if recent else None
         if a is not None and b is not None and a >= shape_ai.MIN_LEVEL:
             sh["drift"] = round(abs(b - a) / a, 4)
-        over = sh["drift"] is not None and sh["drift"] > sh["limits"]["drift"]
+        big = sh["drift"] is not None and sh["drift"] >= sh["limits"]["restart"]   # 배운 "다시 START" 변화
         age = now - self.stopped_at
+        if not big or age < shape_ai.RESTIR_WAIT:
+            sh["over_since"] = None
+        elif sh.get("over_since") is None:
+            sh["over_since"] = now
+        over = big and sh.get("over_since") is not None and now - sh["over_since"] >= shape_ai.RESTIR_SUSTAIN
         sh["message"] = "멈춘 뒤 지켜보는 중 {:.0f}/{:.0f}초{}".format(
-            age, shape_ai.CHECK, "" if sh["drift"] is None else " · 변화 {:.1f}% (허용 {:.1f}%)".format(
-                sh["drift"] * 100, sh["limits"]["drift"] * 100))
-        if over and age >= 3.0:
-            if self.restirs < self._max_restirs() and now + float(self.s["ai_min_restir_seconds"]) < \
-                    self.started + float(self.s["max_run_seconds"]):
+            age, shape_ai.CHECK, "" if sh["drift"] is None else " · 변화 {:.1f}% (다시 돌림 {:.1f}%)".format(
+                sh["drift"] * 100, sh["limits"]["restart"] * 100))
+        cap = int(self.s.get("shape_max_restarts", shape_ai.MAX_RESTARTS))
+        if over and self.restirs < cap and \
+                now + sh["limits"]["restir_s"] < self.started + float(self.s["max_run_seconds"]):
+            if True:
                 applied = self.pwm.set_speed(self.start_pct(self.payload))
                 if applied is None or applied <= 0:
                     return self._shape_finish("motor_error")
                 self.restirs += 1
                 self.phase, self.phase_started, self.last_keepalive = "restir", now, now
-                sh["hold_since"], sh["f"] = None, None
+                sh["hold_since"], sh["f"], sh["over_since"] = None, None, None
                 self.db.add_event(self.batch_id, EV_RESTIR, self._elapsed(), dict(self.shape_view(), count=self.restirs))
                 self._log("AI(모양): 멈춘 뒤 {:.1f}% 변함 → 다시 교반 {}회".format(sh["drift"] * 100, self.restirs))
                 return None
-            sh["quality"] = "fail"
-            sh["message"] = "불합격: 다시 교반 {}회 뒤에도 멈추면 {:.1f}% 변함".format(self.restirs, sh["drift"] * 100)
-            self.recheck_failed = True
-            self.db.add_event(self.batch_id, "shape_checked", self._elapsed(), self.shape_view())
-            return self._shape_finish("shape_mixed")
         if age < shape_ai.CHECK:
             return None
         if sh["drift"] is None:
             sh["quality"], sh["message"] = "fail", "확인 실패(센서 값 없음)"
-        else:
+        elif sh["drift"] <= sh["limits"]["drift"]:
             sh["quality"] = "ok"
             sh["message"] = "합격: 멈춘 뒤 {:.1f}% 변화 (다시 교반 {}회)".format(sh["drift"] * 100, self.restirs)
+        else:
+            sh["quality"] = "fail"
+            sh["message"] = "불합격: 멈춘 뒤 {:.1f}% 변화 (허용 {:.1f}%, 다시 교반 {}회)".format(
+                sh["drift"] * 100, sh["limits"]["drift"] * 100, self.restirs)
         self.recheck_failed = sh["quality"] != "ok"
         self.db.add_event(self.batch_id, "shape_checked", self._elapsed(), self.shape_view())
         return self._shape_finish("shape_mixed")
@@ -1290,8 +1300,9 @@ class AutoControl:
             else round(rated * on_s / 3600.0, 4),
             "energy_note": "INA226 측정 전력 적분" if self.power_samples >= 3 else "정격 전력 × 켜진 시간 추정",
             "label": self.payload.get("label") or "",
-            "water_l": self.payload.get("water_l"),
-            "solute_g": self.payload.get("solute_g"),
+            "water_l": None if self.payload.get("amount_unknown") else self.payload.get("water_l"),
+            "solute_g": None if self.payload.get("amount_unknown") else self.payload.get("solute_g"),
+            "amount_unknown": bool(self.payload.get("amount_unknown")),
             "fixed_s": self.s.get("fixed_seconds") if self.mode == "fixed" else None,
             "restirs": self.restirs,
             "stops": self.motor_stops,

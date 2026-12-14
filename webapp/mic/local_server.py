@@ -137,6 +137,8 @@ def normalize_command(data: Any) -> Optional[Dict[str, Any]]:
         if material != "caco3_top":
             return None
         payload["shape_ai"] = True             # 가루 양은 기록용(모르면 0 도 가능)
+        if data.get("amount_unknown"):         # AI: 물·가루 입력 안 함 → 센서만 보고 판단, 기록은 '양 모름'
+            payload.update(amount_unknown=True, water_l=1.0, solute_g=0.0)
     if label:
         payload["label"] = label
     if purpose:
