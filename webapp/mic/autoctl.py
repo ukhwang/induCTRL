@@ -979,7 +979,7 @@ class AutoControl:
             sh["f"] = f
             pscore, pinfo = self._power_stats(now)
             sh["power_var"] = pinfo.get("var")
-            power_ok = pscore is None or pscore > 0.0
+            power_ok = True                      # 전력은 보조(기록·에너지용). 정지는 탁도 모양만으로 판단
             force = False
             if self.phase == "restir":
                 age = now - self.phase_started
@@ -989,8 +989,8 @@ class AutoControl:
                     sh["message"] = "탁도가 움직여서 다시 교반 {}회 · {:.0f}/{:.0f}초".format(
                         self.restirs, age, floor)
                     return None
-                if age >= float(self.s["ai_restir_max_seconds"]):
-                    force = True                                              # 최대 시간 → 멈추고 다시 확인
+                if age >= min(float(self.s["ai_restir_max_seconds"]), shape_ai.RESTIR_MAX):
+                    force = True                                              # 최대 30초 → 멈추고 다시 확인
                     sh["hold_since"] = now - shape_ai.HOLD
             else:
                 # 물 온도: 차가우면 물이 끈적해 가루가 늦게 퍼짐 → 최소 교반 시간을 늘림(25 °C 기준, 최대 +30초)
@@ -1000,7 +1000,7 @@ class AutoControl:
                     sh["message"] = "섞이는 중 (최소 {:.0f}초{})".format(
                         sh["min_stir_s"], "" if sh["temp_c"] is None else ", 물 {:.1f} °C".format(sh["temp_c"]))
                     return None
-            sh["p"] = shape_ai.prob(sh["clf"], f, pinfo.get("var"))
+            sh["p"] = shape_ai.prob(sh["clf"], f, None)
             # 규칙 보조: 신경망이 망설여도 기준값으로 잔잔한 상태가 RULE_ASSIST 초 계속되면 섞였다고 봄
             if shape_ai.rule_mixed(f, sh["limits"]):
                 sh["rule_since"] = sh.get("rule_since") or now
@@ -1008,12 +1008,19 @@ class AutoControl:
                 sh["rule_since"] = None
             assist = sh["clf"] is not None and sh["rule_since"] is not None \
                 and now - sh["rule_since"] >= shape_ai.RULE_ASSIST
-            ok_now = shape_ai.mixed(f, sh["limits"], sh["clf"], pinfo.get("var")) or assist
+            ok_now = shape_ai.mixed(f, sh["limits"], sh["clf"], None) or assist
+            if self.phase == "restir" and not ok_now and sh.get("mixed_a") is not None:
+                # 다시 교반: 처음 '섞였다'고 멈춘 때의 탁도로 돌아오면 바로 멈춤(모양 10초 기다리지 않음)
+                last3 = [v for t, v in pts if t >= now - 3.0]
+                if last3:
+                    m3 = sum(last3) / len(last3)
+                    if abs(m3 - sh["mixed_a"]) <= max(sh["limits"]["drift"] * sh["mixed_a"], shape_ai.ABS_V):
+                        ok_now = True
             if not force and (not ok_now or not power_ok):
                 sh["hold_since"] = None
                 sh["message"] = "아직 탁도가 변하는 중" if power_ok else "모터 전력이 아직 출렁임"
                 return None
-            if assist and not shape_ai.mixed(f, sh["limits"], sh["clf"], pinfo.get("var")):
+            if assist and not shape_ai.mixed(f, sh["limits"], sh["clf"], None):
                 sh["hold_since"] = now - shape_ai.HOLD                        # 이미 20초 잔잔 → 바로 멈춤
                 sh["assisted"] = True
             if sh["hold_since"] is None:
@@ -1031,6 +1038,8 @@ class AutoControl:
             self.motor_stops += int(self.stop_ok)
             recent = [v for t, v in pts if t >= now - 2.0]
             sh["a"] = sum(recent) / len(recent) if recent else self.last_on_value
+            if sh.get("mixed_a") is None:
+                sh["mixed_a"] = sh["a"]               # 처음 섞였다고 본 탁도(다시 교반 뒤 돌아갈 목표)
             sh["drift"], sh["hold_since"], sh["rule_since"] = None, None, None
             self.phase = "verify"
             hs = sh.get("human_stop_s")
@@ -1051,8 +1060,10 @@ class AutoControl:
         b = sum(recent) / len(recent) if recent else None
         if a is not None and b is not None and a >= shape_ai.MIN_LEVEL:
             sh["drift"] = round(abs(b - a) / a, 4)
-        # 허용 %(합격 기준)보다 더 변하면 불합격으로 끝내지 않고 다시 교반(최대 횟수까지)
-        big = sh["drift"] is not None and sh["drift"] > sh["limits"]["drift"]
+            sh["drift_v"] = round(abs(b - a), 4)
+        # 허용 %(합격 기준)보다 더 변하면 다시 교반. 단 0.03 V 미만은 센서 잡음으로 봄(낮은 V 에서 % 부풀림 방지)
+        big = sh["drift"] is not None and sh["drift"] > sh["limits"]["drift"] \
+            and (sh.get("drift_v") or 0.0) >= shape_ai.ABS_V
         age = now - self.stopped_at
         if not big or age < shape_ai.RESTIR_WAIT:
             sh["over_since"] = None
@@ -1081,7 +1092,7 @@ class AutoControl:
             return None
         if sh["drift"] is None:
             sh["quality"], sh["message"] = "fail", "확인 실패(센서 값 없음)"
-        elif sh["drift"] <= sh["limits"]["drift"]:
+        elif not big:
             sh["quality"] = "ok"
             sh["message"] = "합격: 멈춘 뒤 {:.1f}% 변화 (다시 교반 {}회)".format(sh["drift"] * 100, self.restirs)
         else:
