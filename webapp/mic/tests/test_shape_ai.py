@@ -180,6 +180,37 @@ class Control(unittest.TestCase):
         self.assertEqual(self.pwm.speeds, [])
         self.assertEqual(self.ctrl.summary()["quality"], "ok")
 
+    def settle_trace(self, level, rate):
+        """모터가 꺼지면 가라앉아 rate V/초로 올라가고, 켜면 3초 만에 level 로 돌아옴."""
+        st = {"off": None, "on": None, "v": level}
+        def trace(sec):
+            off = self.ctrl.stop_sent and self.ctrl.phase != "restir"
+            if off:
+                st["on"] = None
+                st["off"] = sec if st["off"] is None else st["off"]
+                return level + rate * (sec - st["off"])
+            if st["off"] is not None:
+                st["on"], st["off"] = sec, None
+            if st["on"] is not None:
+                return max(level, level + rate * 30 - (sec - st["on"]) * 0.1)
+            return level
+        return trace
+
+    def test_low_level_noise_does_not_restir(self):
+        self.start()
+        # 3 g 처럼 탁도가 0.76 V 로 낮음: 멈춘 뒤 0.02 V(2.6%) 변화는 잡음 → 다시 안 돌림, 합격
+        done = self.run_trace(lambda s: 0.76 if s < 40 else 0.76 + min(0.02, 0.002 * (s - 40)), 300)
+        self.assertEqual(self.ctrl.restirs, 0)
+        self.assertEqual(self.ctrl.summary()["quality"], "ok")
+
+    def test_restir_stops_when_back_to_mixed_level(self):
+        self.start()
+        done = self.run_trace(self.settle_trace(0.76, 0.004), 600)
+        self.assertEqual(done["reason"], "shape_mixed")
+        self.assertGreaterEqual(self.ctrl.restirs, 1)
+        per = self.ctrl.summary()["restir_extra_s"] / self.ctrl.restirs
+        self.assertLessEqual(per, 14)          # 한 번에 10초 + 확인 3초 정도로 짧게
+
     def test_restir_then_stays_mixed_passes(self):
         self.start()
         done = self.run_trace(lambda s: 1.0 if s < 45 else (1.2 if s < 52 else 1.0), 300)
