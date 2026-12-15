@@ -340,8 +340,15 @@ class Policy:
             action = "pause"
         elif "b" in s:
             self.delta = self.recent / self.a - 1
-            hit = (steady and matches(self.recent, s["b"]) and matches(self.delta, s["delta"])
-                   and abs(self.recent - self.a) >= s["movement_v"])
+            movement = s["movement_v"]
+            center, tolerance = s["delta"]
+            # 소량 배합의 중간 재시작만 보정. 저장된 원본에 매번 한 번만 적용한다.
+            if 0 < self.profile.get("solute_g", math.inf) <= 1.0:
+                movement = max(MIN_NOISE, movement * 0.90)
+                tolerance = min(CAP, tolerance * 1.10)
+            hit = (steady and matches(self.recent, s["b"])
+                   and abs(self.delta - center) <= tolerance
+                   and abs(self.recent - self.a) >= movement)
             self.message = "재시작 직전 탁도와 변화율 확인 중"
             action = "resume"
         else:
