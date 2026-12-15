@@ -522,6 +522,42 @@ class PowerParseTests(unittest.TestCase):
         r.feed("Voltage: 0.245 V | Current: -0.365 A | Power: -0.090 W")
         self.assertAlmostEqual(r.latest()[0], 12.0 * (0.365 - 0.038), places=3)
 
+    def test_wrong_baud_after_banner_reprobes(self):
+        """인사 줄만 오고 전력 줄이 안 오면 다른 속도로 다시 찾아 값을 받습니다(2026-12-15 현장)."""
+        import time as _t
+        from autoctl import PowerReader
+
+        class Port:
+            def __init__(self, lines):
+                self.lines = list(lines)
+
+            def readline(self):
+                _t.sleep(0.01)
+                return self.lines.pop(0).encode() if self.lines else b""
+
+            def close(self):
+                pass
+
+        r = PowerReader("auto", "auto", log=lambda _m: None, supply_v=24.0, offset_a=0.038)
+        r.SILENT_S = 0.3
+        r.candidates = lambda: ["/dev/ttyUSB0"]
+
+        def open_port(port):
+            if r.baud == 9600:
+                return Port(["INA226 CONNECTED\n"] + ["\x8f\x02garbage\n"] * 200)
+            return Port(["Voltage: 0.000 V | Current: -0.400 A | Power: 0.000 W\n"] * 2000)
+        r._open_port = open_port
+        r.start()
+        try:
+            deadline = _t.monotonic() + 15
+            while r.latest() is None and _t.monotonic() < deadline:
+                _t.sleep(0.05)
+            self.assertIsNotNone(r.latest())
+            self.assertEqual(r.baud, 115200)
+            self.assertAlmostEqual(r.latest()[0], 24.0 * (0.4 - 0.038), places=3)
+        finally:
+            r.close()
+
 
 if __name__ == "__main__":
     unittest.main()
