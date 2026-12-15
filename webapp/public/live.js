@@ -195,7 +195,7 @@ function init(root) {
     paintButtons();
     const help = document.getElementById('live-mode-help');
     if (help) help.textContent = (MODE_HELP[mode] ?? '').replace('@@T@@', String(refCache?.timed_seconds ?? 600));
-    if (help && mode === 'ai' && useCycles()) help.textContent = 'AI는 같은 회차의 탁도와 변화율로 정지·재시작합니다. 최종 구간을 유지하면 종료합니다.';
+    if (help && mode === 'ai' && useCycles()) help.textContent = 'AI는 물·가루 양 없이 상부 탁도 변화 모양만 보고, 섞이면 멈추고 다시 움직이면 짧게 다시 돌립니다(최대 5번).';
     paintRule();
   }
 
