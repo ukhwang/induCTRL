@@ -348,7 +348,15 @@ function init() {
     const ok = sm.quality === 'ok';
     const sh = sm.ai?.policy === 'shape_ai' ? sm.ai : null;
     const lim = sh?.limits?.drift;
-    // AI(양 모름): 멈춘 뒤 30초 동안 상부 탁도가 몇 % 변했는지 · 허용 몇 % 인지 보여 줌
+    if (Number.isFinite(sh?.early_limit)) {
+      const percent = (value) => Number.isFinite(value) ? (value * 100).toFixed(1) + '%' : '측정 부족';
+      const basis = sh.recipe_limit ? '배합별' : '공통';
+      return `<div class="rv-em"><dt>10초 초기 안정성</dt><dd>
+        <strong>${ok ? '합격 ✓' : '불합격 ✗'}</strong> · 변화 ${percent(sh.drift_10s)}
+        (${basis} 허용 ${percent(sh.early_limit)}, 0.03 V 미만은 잡음으로 처리)
+        <br>30초 변화 ${percent(sh.drift_30s)} (별도 기록)</dd></div>`;
+    }
+    // 이전 실험은 저장 당시 30초 기준으로 표시한다.
     const why = sh
       ? (Number.isFinite(sh.drift)
         ? ` · 멈춘 뒤 30초 변화 ${(sh.drift * 100).toFixed(1)}% (허용 ${Number.isFinite(lim) ? (lim * 100).toFixed(1) : '—'}%)`

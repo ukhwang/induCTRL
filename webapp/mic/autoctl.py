@@ -456,7 +456,10 @@ class AutoControl:
             import shape_ai
             lim = shape_ai.limits(self.model_path)
             model = shape_ai.load(self.model_path)
-            self.shape = {"limits": lim, "learned": bool(model and model.get("learned")),
+            early = (model or {}).get("early_limits", {})
+            recipe = shape_ai.recipe_key(payload)
+            self.shape = {"early_limit": early.get(recipe, early.get("all", lim["drift"])),
+                          "recipe_limit": recipe in early, "limits": lim, "learned": bool(model and model.get("learned")),
                           "clf": (model or {}).get("clf"), "clf_info": (model or {}).get("clf_info"), "p": None,
                           "runs": (model or {}).get("runs", 0), "hold_since": None, "f": None,
                           "human_stop_s": (model or {}).get("human_stop_s"),
@@ -949,6 +952,8 @@ class AutoControl:
                 "learned": sh.get("learned"), "runs": sh.get("runs"),
                 "slope": None if f.get("slope") is None else round(f["slope"], 4),
                 "spread": None if f.get("spread") is None else round(f["spread"], 4),
+                "drift_10s": sh.get("drift_10s"), "drift_30s": sh.get("drift_30s"),
+                "early_limit": sh.get("early_limit"), "recipe_limit": sh.get("recipe_limit"),
                 "drift": sh.get("drift"), "quality": sh.get("quality"), "off": self.stop_sent and self.phase != "restir",
                 "min_stir_s": sh.get("min_stir_s"), "temp_c": sh.get("temp_c"), "power_var": sh.get("power_var"),
                 "restirs": self.restirs, "restir": self.phase == "restir",
@@ -1040,6 +1045,7 @@ class AutoControl:
             sh["a"] = sum(recent) / len(recent) if recent else self.last_on_value
             if sh.get("mixed_a") is None:
                 sh["mixed_a"] = sh["a"]               # 처음 섞였다고 본 탁도(다시 교반 뒤 돌아갈 목표)
+            sh["drift_10s"] = sh["drift_30s"] = sh["early_pass"] = None
             sh["drift"], sh["hold_since"], sh["rule_since"] = None, None, None
             self.phase = "verify"
             hs = sh.get("human_stop_s")
@@ -1065,6 +1071,13 @@ class AutoControl:
         big = sh["drift"] is not None and sh["drift"] > sh["limits"]["drift"] \
             and (sh.get("drift_v") or 0.0) >= shape_ai.ABS_V
         age = now - self.stopped_at
+        if age >= shape_ai.EARLY_CHECK and sh["early_pass"] is None:
+            change = shape_ai.early_change(pts, self.stopped_at, a)
+            if change is not None:
+                sh["drift_10s"] = change / a
+                sh["early_pass"] = change < shape_ai.ABS_V or sh["drift_10s"] <= sh["early_limit"]
+        if age >= shape_ai.CHECK and recent:
+            sh["drift_30s"] = sh["drift"]
         if not big or age < shape_ai.RESTIR_WAIT:
             sh["over_since"] = None
         elif sh.get("over_since") is None:
@@ -1090,15 +1103,13 @@ class AutoControl:
                 return None
         if age < shape_ai.CHECK:
             return None
-        if sh["drift"] is None:
-            sh["quality"], sh["message"] = "fail", "확인 실패(센서 값 없음)"
-        elif not big:
-            sh["quality"] = "ok"
-            sh["message"] = "합격: 멈춘 뒤 {:.1f}% 변화 (다시 교반 {}회)".format(sh["drift"] * 100, self.restirs)
+        sh["quality"] = "ok" if sh["early_pass"] else "fail"
+        if sh["early_pass"] is None:
+            sh["message"] = "10초 초기 안정성 확인 실패(측정 부족)"
         else:
-            sh["quality"] = "fail"
-            sh["message"] = "불합격: 멈춘 뒤 {:.1f}% 변화 (허용 {:.1f}%, 다시 교반 {}회)".format(
-                sh["drift"] * 100, sh["limits"]["drift"] * 100, self.restirs)
+            sh["message"] = "10초 초기 안정성 {} · 변화 {:.1f}% (허용 {:.1f}%, 다시 교반 {}회)".format(
+                "합격" if sh["early_pass"] else "불합격", sh["drift_10s"] * 100,
+                sh["early_limit"] * 100, self.restirs)
         self.recheck_failed = sh["quality"] != "ok"
         self.db.add_event(self.batch_id, "shape_checked", self._elapsed(), self.shape_view())
         return self._shape_finish("shape_mixed")

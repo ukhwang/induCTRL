@@ -8,7 +8,7 @@
   흔들림 = 10초 안 (최댓값 − 최솟값) / 지금 값
 
 멈춤: 최소 교반 시간 뒤, 두 값이 배운 한계 이하로 HOLD 초 연속.
-확인: 멈춘 뒤 CHECK 초 동안 탁도가 (배운 변화 비율) 이하로만 변하면 합격.
+마지막 정지 10초 후 초기 안정성을 평가하고 30초 변화는 별도로 기록한다.
 """
 import json
 import math
@@ -24,6 +24,7 @@ WINDOW = 10.0        # 모양을 보는 구간(초)
 EDGE = 3.0           # 기울기 계산용 앞·뒤 평균 구간(초)
 HOLD = 3.0           # 조건이 이만큼 연속이어야 멈춤(사람보다 빨리)
 MIN_STIR = 30.0      # 최소 교반(초)
+EARLY_CHECK = 10.0
 CHECK = 30.0         # 멈춘 뒤 확인(초)
 MIN_LEVEL = 0.05     # V. 이보다 낮으면 비율 계산 안 함
 # 멈춘 뒤 다시 교반: 탄산칼슘은 멈추면 원래 조금씩 가라앉음 → 작은 변화로 바로 켜면 멈춤·돌기를 반복함.
@@ -89,13 +90,34 @@ def _mean(pts, a, b):
     return sum(xs) / len(xs) if xs else None
 
 
+def recipe_key(meta):
+    if meta.get("amount_unknown"):
+        return None
+    try:
+        water, grams = float(meta.get("water_l")), float(meta.get("solute_g"))
+    except (ValueError, TypeError):
+        return None
+    if 0.05 <= water <= 1 and 0 < grams <= 200:
+        return "{:.3f}|{:.2f}".format(water, grams)
+    return None
+
+
+def early_change(pts, stopped, baseline):
+    """교반이 끝나기 직전의 평균 전압 대비 정지 후 8~10초의 변화."""
+    end = stopped + EARLY_CHECK
+    rows = [(t, v) for t, v in pts if end - 2 <= t < end and math.isfinite(v) and v > 0]
+    if not baseline or baseline < MIN_LEVEL or len(rows) < 2 or rows[-1][0] <= rows[0][0]:
+        return None
+    return abs(sum(v for _, v in rows) / len(rows) - baseline)
+
+
 def collect(db_path):
     """학습 재료(탄산칼슘만, 양은 안 봄):
     - 기준 실험: 길게 섞은 뒤 자동 PAUSE 한 순간 = '확실히 섞임' 모양, 그 뒤 30초 = 섞인 뒤 자연스러운 가라앉음
     - RUNNING(작업자 판단): PAUSE 순간 = '섞였다' 모양, PAUSE→다시 START 사이 변화 = '다시 돌려야 할 만큼' 변화,
       다시 START→다음 PAUSE 시간 = 다시 돌리는 시간"""
     out = {"stops": [], "drifts": [], "restarts": [], "restir_s": [], "runs": 0, "ref_runs": 0, "samples": [],
-           "human_stop": []}
+           "human_stop": [], "early": {}}
     uri = Path(db_path).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=3)) as db:
         for (bid,) in db.execute("SELECT batch_id FROM batches WHERE finished_at_utc IS NOT NULL ORDER BY batch_id"):
@@ -154,6 +176,16 @@ def collect(db_path):
                 nxt = float(ev[nxt_i][1]) if nxt_i is not None else end
                 if a is None or a < MIN_LEVEL:
                     continue
+                # 배치당 마지막 정지 한 건만 사용해 반복 PAUSE의 가중을 막는다.
+                if nxt_i is None and nxt - t >= EARLY_CHECK:
+                    baseline = _mean(pts, t - 2, t)
+                    change = early_change(pts, t, baseline)
+                    if change is not None:
+                        ratio = change / baseline
+                        out["early"].setdefault("all", {})[bid] = ratio
+                        key = recipe_key(meta)
+                        if key:
+                            out["early"].setdefault(key, {})[bid] = ratio
                 if nxt - t >= CHECK:
                     b = _mean(pts, t + CHECK - 2, t + CHECK)
                     if b is not None:
@@ -249,7 +281,10 @@ def train(db_path, model_path, progress=None):
     # 그대로 쓰면 신경망이 '잔잔함 = 섞임' 을 못 배우고 확률이 안 올라감.
     data["samples"] = [r for r in data["samples"] if r[2] == 1 or not rule_mixed_x(r[1], lim)]
     clf = train_classifier(data["samples"], progress)
-    model = {"version": VERSION, "trained_at": datetime.now(timezone.utc).isoformat(),
+    # 기존 변화율과 같은 산식, 10초 전용. 표본이 적으면 공통 기준으로 복귀.
+    early_limits = {key: max(FLOORS["drift"], _quantile(list(rows.values()), 0.8) * 1.5)
+                    for key, rows in data["early"].items() if len(rows) >= 3}
+    model = {"early_limits": early_limits, "version": VERSION, "trained_at": datetime.now(timezone.utc).isoformat(),
              "stops": len(data["stops"]), "drifts": len(data["drifts"]), "restarts": len(data["restarts"]),
              "runs": data["runs"], "ref_runs": data["ref_runs"], "limits": lim,
              "human_stop_s": round(_quantile(data["human_stop"], 0.5), 1) if data["human_stop"] else None,

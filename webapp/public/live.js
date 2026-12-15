@@ -195,7 +195,7 @@ function init(root) {
     paintButtons();
     const help = document.getElementById('live-mode-help');
     if (help) help.textContent = (MODE_HELP[mode] ?? '').replace('@@T@@', String(refCache?.timed_seconds ?? 600));
-    if (help && mode === 'ai' && useCycles()) help.textContent = 'AI는 물·가루 양 없이 상부 탁도 변화 모양만 보고, 섞이면 멈추고 다시 움직이면 짧게 다시 돌립니다(최대 5번).';
+    if (help && mode === 'ai' && useCycles()) help.textContent = 'AI는 상부 탁도 변화 모양을 보고, 섞이면 멈추고 다시 움직이면 짧게 다시 돌립니다(최대 5번).';
     paintRule();
   }
 
@@ -241,7 +241,7 @@ function init(root) {
       ? `기준 실험 ${sh.ref_runs ?? 0}회 + RUNNING ${sh.runs}회에서 배움 (멈춘 순간 ${sh.stops}개 · 다시 START ${sh.restarts ?? 0}개)`
       : '아직 배운 기록 없음 → 기본값 사용';
     ai.need.textContent = '가루·물 양은 몰라도 돼요. 섞이면 멈추고, 탁도가 움직이면 다시 돌려요(멈췄다 돌았다 → 전력 절약).';
-    ai.model.textContent = `멈춤: 10초 변화 ≤ ${pct(lim.slope)} · 흔들림 ≤ ${pct(lim.spread)} 5초 계속 → 멈춘 뒤 변화가 ${pct(lim.drift)} 를 넘으면 짧게 다시 교반, 안정되면 바로 멈춤 (껐다 켰다, 최대 5번) → 30초 동안 변화 ≤ ${pct(lim.drift)} 이면 합격`
+    ai.model.textContent = `정지 후 10초에 초기 안정성을 판정하고 30초 변화는 따로 기록해요. 재교반하면 마지막 정지를 기준으로 다시 판정해요.`
       + (sh?.clf_info ? ` · ${sh.clf_info.engine === 'pytorch' ? 'PyTorch 신경망' : '로지스틱 회귀'}이 멈춤 판단(섞임 확률 ≥ 80%) · 샘플 ${sh.clf_info.samples}개 · 처음 보는 실험 정확도 ${sh.clf_info.accuracy ?? '—'}%` : ' · 신경망 없음(샘플 부족) → 위 기준값으로 멈춤')
       + (sh?.trained_at ? ` · ${new Date(sh.trained_at).toLocaleString('ko-KR')}` : '');
   }
@@ -294,16 +294,18 @@ function init(root) {
     }
     paint();
   }
+  const recipeLimit = root.querySelector('#live-recipe-limit');
+  recipeLimit?.addEventListener('change', paintAi);
   function paintAi() {
     if (!ai.panel) return;
     const show = readForm().control_mode === 'ai';
-    const noAmount = show && useCycles();   // 탄산칼슘 AI: 물·가루 입력칸 숨김
+    const noAmount = show && useCycles() && !recipeLimit?.checked;
     for (const id of ['live-amount', 'live-amount-chips']) {
       const node = root.querySelector(`#${id}`);
       if (node) node.hidden = noAmount;
     }
     const unknown = root.querySelector('#live-amount-unknown');
-    if (unknown) unknown.hidden = !noAmount;
+    if (unknown) unknown.hidden = !(show && useCycles());
     if (noAmount && el.ref) el.ref.textContent = '';
     ai.panel.hidden = !show;
     const cycles = useCycles();
@@ -579,7 +581,7 @@ function init(root) {
     const body = action === 'START' ? { action, ...readForm() } : { action };
     if (body.control_mode === 'ai' && useCycles()) {
       body.control_mode = 'ai_shape';   // 가루 양과 무관하게 '섞인 모양'이면 멈춤
-      Object.assign(body, { amount_unknown: true, water_l: 1, solute_g: 0 });   // 양 입력 없음 → 센서만
+      if (!recipeLimit?.checked) Object.assign(body, { amount_unknown: true, water_l: 1, solute_g: 0 });   // 양 입력 없음 → 센서만
     }
     const quiet = { PAUSE: '일시정지 신호를 보내는 중입니다…', RESUME: '다시 시작 신호를 보내는 중입니다…',
       POWDER: '가루 넣음을 기록하는 중입니다…' };

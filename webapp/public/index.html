@@ -65,7 +65,10 @@
             </div>
           </div>
 
-          <p id="live-amount-unknown" class="sim-note" hidden>AI 모드: 물·가루 양을 입력하지 않아요. 아무 양이나 넣고 START — AI가 상부 탁도·전력·온도 센서만 보고 판단해요. 기록에는 '양 모름'으로 남아요.</p>
+          <p id="live-amount-unknown" class="sim-note" hidden>
+            <label><input type="checkbox" id="live-recipe-limit"> 물·가루 양을 입력해 배합별 10초 기준 사용</label>
+            <br>입력하지 않거나 같은 배합 기록이 3회 미만이면 공통 기준을 사용해요.
+          </p>
           <div class="field-row" id="live-amount">
             <label class="sim-field">
               <span class="label">물 (L)</span>

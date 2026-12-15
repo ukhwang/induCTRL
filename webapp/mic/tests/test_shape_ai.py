@@ -63,6 +63,22 @@ class Train(unittest.TestCase):
             self.assertEqual((m["runs"], m["stops"], m["drifts"]), (3, 3, 3))
             self.assertLess(m["limits"]["slope"], sa.DEFAULTS["slope"])
 
+    def test_early_limit_requires_three_distinct_runs_of_same_recipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "d.sqlite3")
+            db = stir_db.connect(path)
+            for i, grams in enumerate((3, 3, 3, 1, 1)):
+                bid = "dose{}".format(i)
+                add_running(db, bid, 1.0)
+                meta = dict(control_mode="fixed", material="caco3_top", water_l=1, solute_g=grams)
+                db.execute("UPDATE events SET detail_json=? WHERE event_type='run_summary' AND batch_id=?",
+                           (json.dumps(meta), bid))
+            db.commit()
+            db.close()
+            mp = str(Path(tmp) / "ml_model.json")
+            sa.train(path, mp)
+            self.assertEqual(set(sa.load(mp)["early_limits"]), {"all", "1.000|3.00"})
+
     def test_stop_only_runs_count_too(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "d.sqlite3")
@@ -141,6 +157,21 @@ class Control(unittest.TestCase):
             if done:
                 return done
         return done
+
+    def test_late_change_is_recorded_separately_after_last_stop(self):
+        self.start()
+        self.ctrl.s["shape_max_restarts"] = 0
+        self.run_trace(lambda s: 1.16 if self.ctrl.stop_sent and self.clock.t - self.ctrl.stopped_at > 15 else 1, 100)
+        result = self.ctrl.summary()
+        self.assertEqual(result["quality"], "ok")
+        self.assertAlmostEqual(result["ai"]["drift_10s"], 0)
+        self.assertAlmostEqual(result["ai"]["drift_30s"], 0.16)
+
+    def test_early_instability_not_erased_by_later_recovery(self):
+        self.start()
+        self.ctrl.s["shape_max_restarts"] = 0
+        self.run_trace(lambda s: 1.16 if self.ctrl.stop_sent and 7 <= self.clock.t - self.ctrl.stopped_at < 11 else 1, 100)
+        self.assertEqual(self.ctrl.summary()["quality"], "fail")
 
     def test_stops_when_flat_regardless_of_level(self):
         for level in (0.4, 2.2):           # 아주 탁함 / 조금 탁함 — 양 모름
