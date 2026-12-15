@@ -32,6 +32,23 @@ def add_running(db, bid, level, pause_at=60, end=100, pause=True):
 
 
 class Train(unittest.TestCase):
+    def test_power_trained_classifier_falls_back_to_saved_turbidity_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "ml_model.json")
+            model = {"version": sa.VERSION, "limits": {"spread": 0.025},
+                     "clf": {"mean": [-4, -3, 0.0, 1.0]}, "clf_info": {"samples": 50}}
+            sa.path_for(path).write_text(json.dumps(model))
+            self.assertIsNone(sa.classifier(path))
+            self.assertIsNone(sa.load(path)["clf_info"])
+            self.assertEqual(sa.limits(path)["spread"], 0.025)
+            model["clf"]["mean"][3] = 0.0
+            sa.path_for(path).write_text(json.dumps(model))
+            self.assertEqual(sa.classifier(path), model["clf"])
+
+    def test_shape_input_ignores_power(self):
+        f = {"slope": 0.01, "spread": 0.02}
+        self.assertEqual(sa.to_x(f, None), sa.to_x(f, 1.5))
+
     def test_learns_relative_limits_from_running_pauses(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "d.sqlite3")
