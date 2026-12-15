@@ -163,13 +163,22 @@ class Control(unittest.TestCase):
         self.assertEqual(self.ctrl.summary()["quality"], "fail")
         self.assertGreater(self.ctrl.summary()["restir_extra_s"], 0)
 
-    def test_small_natural_settling_does_not_restart(self):
+    def test_change_over_limit_restirs_briefly_instead_of_fail(self):
         self.start()
-        # 멈춘 뒤 6% 정도 천천히 변함(허용 5% 넘지만 2배 10% 는 안 넘음) → 다시 안 켜고 30초 뒤 판정
-        done = self.run_trace(lambda s: 1.0 if s < 45 else 1.0 + min(0.06, 0.003 * (s - 45)), 300)
+        # 멈춘 뒤 6% 변함(허용 5% 초과) → 불합격으로 끝내지 않고 짧게 다시 교반 → 안정되면 바로 멈춤 → 합격
+        done = self.run_trace(lambda s: 1.0 if s < 40 else 1.0 + min(0.06, 0.006 * (s - 40)), 300)
+        self.assertEqual(done["reason"], "shape_mixed")
+        self.assertEqual(self.ctrl.restirs, 1)
+        self.assertLessEqual(self.ctrl.summary()["restir_extra_s"], 15)   # 짧게(10초 + 확인 3초)
+        self.assertEqual(self.ctrl.summary()["quality"], "ok")
+
+    def test_change_within_limit_does_not_restart(self):
+        self.start()
+        done = self.run_trace(lambda s: 1.0 if s < 40 else 1.0 + min(0.03, 0.003 * (s - 40)), 300)
         self.assertEqual(done["reason"], "shape_mixed")
         self.assertEqual(self.ctrl.restirs, 0)
         self.assertEqual(self.pwm.speeds, [])
+        self.assertEqual(self.ctrl.summary()["quality"], "ok")
 
     def test_restir_then_stays_mixed_passes(self):
         self.start()
