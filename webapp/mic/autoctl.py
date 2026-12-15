@@ -983,7 +983,8 @@ class AutoControl:
             force = False
             if self.phase == "restir":
                 age = now - self.phase_started
-                floor = max(float(self.s["ai_min_restir_seconds"]), shape_ai.WINDOW, sh["limits"]["restir_s"])
+                # 짧게: 탁도 모양을 볼 최소 구간(10초)만 돌리고, 그 뒤 안정되면 바로 멈춤(껐다 켰다로 전력 절약)
+                floor = max(float(self.s["ai_min_restir_seconds"]), shape_ai.WINDOW)
                 if age < floor:
                     sh["message"] = "탁도가 움직여서 다시 교반 {}회 · {:.0f}/{:.0f}초".format(
                         self.restirs, age, floor)
@@ -1050,7 +1051,8 @@ class AutoControl:
         b = sum(recent) / len(recent) if recent else None
         if a is not None and b is not None and a >= shape_ai.MIN_LEVEL:
             sh["drift"] = round(abs(b - a) / a, 4)
-        big = sh["drift"] is not None and sh["drift"] >= sh["limits"]["restart"]   # 배운 "다시 START" 변화
+        # 허용 %(합격 기준)보다 더 변하면 불합격으로 끝내지 않고 다시 교반(최대 횟수까지)
+        big = sh["drift"] is not None and sh["drift"] > sh["limits"]["drift"]
         age = now - self.stopped_at
         if not big or age < shape_ai.RESTIR_WAIT:
             sh["over_since"] = None
@@ -1058,11 +1060,13 @@ class AutoControl:
             sh["over_since"] = now
         over = big and sh.get("over_since") is not None and now - sh["over_since"] >= shape_ai.RESTIR_SUSTAIN
         sh["message"] = "멈춘 뒤 지켜보는 중 {:.0f}/{:.0f}초{}".format(
-            age, shape_ai.CHECK, "" if sh["drift"] is None else " · 변화 {:.1f}% (다시 돌림 {:.1f}%)".format(
-                sh["drift"] * 100, sh["limits"]["restart"] * 100))
+            age, shape_ai.CHECK, "" if sh["drift"] is None else " · 변화 {:.1f}% (허용 {:.1f}%)".format(
+                sh["drift"] * 100, sh["limits"]["drift"] * 100))
         cap = int(self.s.get("shape_max_restarts", shape_ai.MAX_RESTARTS))
+        if big and age >= shape_ai.CHECK:
+            over = True                       # 30초 확인 끝에 허용 % 초과 → 불합격 대신 다시 교반
         if over and self.restirs < cap and \
-                now + sh["limits"]["restir_s"] < self.started + float(self.s["max_run_seconds"]):
+                now + shape_ai.WINDOW < self.started + float(self.s["max_run_seconds"]):
             if True:
                 applied = self.pwm.set_speed(self.start_pct(self.payload))
                 if applied is None or applied <= 0:

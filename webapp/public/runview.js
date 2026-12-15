@@ -27,6 +27,7 @@ const DONE_TEXT = {
 };
 const REASON = {
   mix_complete: '다 섞여서 자동 정지', fixed_time: '정해진 시간 끝', max_run_time: '최대 시간 안전 정지',
+  shape_mixed: 'AI: 섞인 모양 → 멈추고 30초 확인',
   cycle_matched: '마지막 회차 탁도 유지 (품질 미확인)',
   cycle_unconfirmed: '정지 후 탁도 범위 이탈',
   cycle_limit: '회차 제한 도달 (목표 미확인)',
@@ -345,7 +346,14 @@ function init() {
   function verdict(sm, run) {
     if (!sm || sm.control_mode === 'fixed' || !sm.quality) return '';
     const ok = sm.quality === 'ok';
-    const why = Number.isFinite(sm.stop_reach) ? ` · 멈춘 순간 도달률 ${sm.stop_reach.toFixed(0)}%` : '';
+    const sh = sm.ai?.policy === 'shape_ai' ? sm.ai : null;
+    const lim = sh?.limits?.drift;
+    // AI(양 모름): 멈춘 뒤 30초 동안 상부 탁도가 몇 % 변했는지 · 허용 몇 % 인지 보여 줌
+    const why = sh
+      ? (Number.isFinite(sh.drift)
+        ? ` · 멈춘 뒤 30초 변화 ${(sh.drift * 100).toFixed(1)}% (허용 ${Number.isFinite(lim) ? (lim * 100).toFixed(1) : '—'}%)`
+        : ' · 멈춘 뒤 확인 값 없음')
+      : Number.isFinite(sm.stop_reach) ? ` · 멈춘 순간 도달률 ${sm.stop_reach.toFixed(0)}%` : '';
     return `<div class="rv-em"><dt>판정</dt><dd><strong style="color:${ok ? '#2c5544' : '#b3261e'}">${ok ? '합격 ✓' : '불합격 ✗'}</strong>${esc(why)}</dd></div>`;
   }
 
@@ -370,7 +378,9 @@ function init() {
         <div><dt>모터 켜진 시간</dt><dd>${clock(onS)}</dd></div>
         ${sm?.ai?.policy === 'cycle_ai'
           ? `<div><dt>회차 제어</dt><dd>${sm.ai.matched ? '마지막 탁도 범위 유지' : '목표 미확인'}</dd></div>`
-          : `<div><dt>다 섞임 판정</dt><dd>${cand && Number.isFinite(cand.elapsed_s) ? clock(cand.elapsed_s) : '판정 없음'}</dd></div>`}
+          : sm?.ai?.policy === 'shape_ai'
+            ? `<div><dt>AI 섞임 판정</dt><dd>${Number.isFinite(sm.decided_at_s) ? clock(sm.decided_at_s) : '판정 없음'}</dd></div>`
+            : `<div><dt>다 섞임 판정</dt><dd>${cand && Number.isFinite(cand.elapsed_s) ? clock(cand.elapsed_s) : '판정 없음'}</dd></div>`}
         <div><dt>멈춘 이유</dt><dd>${esc(reason)}</dd></div>
         <div><dt>안정 지수 (끝)</dt><dd>${mi?.value != null ? `${fmt(mi.value, 0)} %` : '—'}</dd></div>
         <div><dt>총 사용 전력량</dt><dd>${fmt(wh, 3)} Wh${est}</dd></div>

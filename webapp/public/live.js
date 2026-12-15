@@ -241,7 +241,7 @@ function init(root) {
       ? `기준 실험 ${sh.ref_runs ?? 0}회 + RUNNING ${sh.runs}회에서 배움 (멈춘 순간 ${sh.stops}개 · 다시 START ${sh.restarts ?? 0}개)`
       : '아직 배운 기록 없음 → 기본값 사용';
     ai.need.textContent = '가루·물 양은 몰라도 돼요. 섞이면 멈추고, 탁도가 움직이면 다시 돌려요(멈췄다 돌았다 → 전력 절약).';
-    ai.model.textContent = `멈춤: 10초 변화 ≤ ${pct(lim.slope)} · 흔들림 ≤ ${pct(lim.spread)} 5초 계속 → 다시 돌림: 멈춘 뒤 변화 ≥ ${pct(lim.restart ?? lim.drift * 2)} 가 3초 계속이면 ${Math.round(lim.restir_s ?? 30)}초 이상 교반 (최대 5번) → 끝: 30초 동안 안 움직이고 변화 ≤ ${pct(lim.drift)} 이면 합격`
+    ai.model.textContent = `멈춤: 10초 변화 ≤ ${pct(lim.slope)} · 흔들림 ≤ ${pct(lim.spread)} 5초 계속 → 멈춘 뒤 변화가 ${pct(lim.drift)} 를 넘으면 짧게 다시 교반, 안정되면 바로 멈춤 (껐다 켰다, 최대 5번) → 30초 동안 변화 ≤ ${pct(lim.drift)} 이면 합격`
       + (sh?.clf_info ? ` · ${sh.clf_info.engine === 'pytorch' ? 'PyTorch 신경망' : '로지스틱 회귀'}이 멈춤 판단(섞임 확률 ≥ 80%) · 샘플 ${sh.clf_info.samples}개 · 처음 보는 실험 정확도 ${sh.clf_info.accuracy ?? '—'}%` : ' · 신경망 없음(샘플 부족) → 위 기준값으로 멈춤')
       + (sh?.trained_at ? ` · ${new Date(sh.trained_at).toLocaleString('ko-KR')}` : '');
   }

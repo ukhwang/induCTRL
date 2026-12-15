@@ -270,9 +270,9 @@ def train(db_path, model_path, progress=None):
         except Exception:
             pass
     msg = ("학습: 기준 실험 {}회 + RUNNING {}회 · 멈춘 순간 {}개 · 다시 START {}개 → 멈춤(10초 변화 ≤ {:.1f}%, 흔들림 ≤ {:.1f}%) · "
-           "다시 돌림(변화 ≥ {:.1f}%, {:.0f}초) · 합격(멈춘 뒤 변화 ≤ {:.1f}%)").format(
+           "멈춘 뒤 변화 > {:.1f}% 면 짧게 다시 돌림(안정되면 바로 멈춤, 최대 5번)").format(
         data["ref_runs"], data["runs"], len(data["stops"]), len(data["restarts"]), lim["slope"] * 100,
-        lim["spread"] * 100, lim["restart"] * 100, lim["restir_s"], lim["drift"] * 100)
+        lim["spread"] * 100, lim["drift"] * 100)
     if clf is not None:
         msg += " · {} 학습: 샘플 {}개(섞임 {}) · 처음 보는 실험 정확도 {}".format(
             "PyTorch 신경망" if clf["engine"] == "pytorch" else "로지스틱 회귀(PyTorch 없음)", clf["samples"], clf["pos"],
