@@ -73,7 +73,7 @@ def to_x(f, pvar):
 
 def sample_x(pts, power, t):
     f = features(pts, t)
-    return None if f is None else to_x(f, power_var(power, t))
+    return None if f is None else to_x(f, None)      # 전력은 보조: 학습에도 탁도 모양만 씀
 
 
 def _quantile(values, q):

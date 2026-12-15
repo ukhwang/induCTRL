@@ -225,12 +225,11 @@ class Control(unittest.TestCase):
         self.assertFalse(self.ctrl.stop_sent)
         self.assertEqual(self.ctrl.shape["min_stir_s"], 45.0)
 
-    def test_unsteady_power_blocks_stop(self):
-        self.ctrl._power_stats = lambda now: (0.0, {"var": 0.3})
+    def test_unsteady_power_does_not_block_stop(self):
+        self.ctrl._power_stats = lambda now: (0.0, {"var": 0.3})   # 전력이 출렁여도(보조) 탁도만 보고 멈춤
         self.start()
         self.run_trace(lambda s: 1.0, 80)
-        self.assertFalse(self.ctrl.stop_sent)
-        self.assertIn("전력", self.ctrl.shape["message"])
+        self.assertTrue(self.ctrl.stop_sent)
 
     def test_min_stir(self):
         self.start()
