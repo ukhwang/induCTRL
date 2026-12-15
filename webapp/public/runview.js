@@ -192,16 +192,24 @@ function init() {
       if (!res.ok) throw new Error(String(res.status));
       data = await res.json();
       state.failures = 0;
-    } catch {
+    } catch (error) {
+      console.warn('실시간 데이터 수신 오류', error);
+      viewRoot.querySelector('#rv-badge').textContent = '수신 지연 · 재시도 중';
       state.failures += 1;
       if (state.failures > 3) setHidden(true);
       return schedule(5000);
     }
     if (data?.mode !== 'sqlite') { setHidden(true); return schedule(15000); }
     setHidden(false);
-    render(data.live);
-    if (Date.now() - state.cmpAt > 20000) loadCompare();
-    schedule(document.hidden ? 10000 : 1500);
+    try {
+      render(data.live);
+      if (Date.now() - state.cmpAt > 20000) loadCompare();
+    } catch (error) {
+      console.error('실시간 화면 표시 오류', error);
+      viewRoot.querySelector('#rv-title').textContent = '화면 일부 표시 오류 · 재시도 중';
+    } finally {
+      schedule(document.hidden ? 10000 : 1500);
+    }
   }
   function schedule(ms) { setTimeout(tick, ms); }
 
@@ -219,6 +227,7 @@ function init() {
 
   function render(run) {
     if (!run) {
+      paintPower(kpi, null);
       paintKpis(kpi, null);
       viewRoot.querySelector('#rv-title').textContent = '실시간 그래프';
       viewRoot.querySelector('#rv-badge').textContent = '기록 없음';
@@ -237,6 +246,29 @@ function init() {
       cond: seriesOf(run.samples, 'conductivity'),
     };
     const end = Number.isFinite(run.elapsed_s) ? run.elapsed_s : 0;
+    const sm = run.summary ?? null;
+    const liveWh = cumulativeWh(series.power);
+    const wh = !running && Number.isFinite(sm?.energy_wh) ? sm.energy_wh : liveWh;
+    const latest = (key, pts) => {
+      if (pts.length) return pts[pts.length - 1][1];
+      const v = run.latest?.[key]?.value;
+      return Number.isFinite(v) ? v : null;
+    };
+    paintPower(kpi, {
+      power: running ? latest('power_w', series.power) : (Number.isFinite(sm?.power_avg_w) ? sm.power_avg_w : latest('power_w', series.power)),
+      powerIsAvg: !running && Number.isFinite(sm?.power_avg_w),
+      wh,
+    });
+    const phase = phaseOf(run.events);
+    viewRoot.querySelector('#rv-title').textContent = running ? '실시간 그래프' : '지난 실험 그래프';
+    const badge = viewRoot.querySelector('#rv-badge');
+    badge.textContent = !running ? '정지'
+      : phase === 'paused' ? `일시정지 · ${clock(end)}`
+      : phase === 'recheck' ? `멈추고 확인 중 · ${clock(end)}`
+        : phase === 'restir' ? `덜 섞임 → 다시 교반 · ${clock(end)}`
+          : `교반 중 · ${clock(end)}`;
+    badge.dataset.run = running ? (phase === 'recheck' || phase === 'paused' ? 'check' : 'on') : 'off';
+
     const opts = { ...miOptions(), offs: offIntervals(run.events, end) };
     if (run.reference && Number.isFinite(run.reference.turb_v)) {       // 기준값 판정 실험: 도달률로 표시
       const clearV = Number.isFinite(run.powder?.clear_v) ? run.powder.clear_v : run.reference.clear_v;
@@ -248,15 +280,6 @@ function init() {
     if (Number.isFinite(run.powder?.elapsed_s)) opts.powderS = run.powder.elapsed_s;
     state.miMode = opts.reference ? 'reference' : 'stability';
     const now = mixingIndexAt(series, end, opts);
-    const sm = run.summary ?? null;
-    const onPower = series.power;
-    const liveWh = cumulativeWh(onPower);
-    const wh = !running && Number.isFinite(sm?.energy_wh) ? sm.energy_wh : liveWh;
-    const latest = (key, pts) => {
-      if (pts.length) return pts[pts.length - 1][1];
-      const v = run.latest?.[key]?.value;
-      return Number.isFinite(v) ? v : null;
-    };
     const turbSmooth = smoothSeries(series.turb, TURB_SMOOTH_S);
     paintKpis(kpi, {
       running,
@@ -264,9 +287,6 @@ function init() {
       powder: Boolean(run.powder),
       settle: (run.events ?? []).some((e) => e.code === 'settle_started'),
       mi: now,
-      power: running ? latest('power_w', series.power) : (Number.isFinite(sm?.power_avg_w) ? sm.power_avg_w : latest('power_w', series.power)),
-      powerIsAvg: !running && Number.isFinite(sm?.power_avg_w),
-      wh,
       turb: turbSmooth.length ? turbSmooth[turbSmooth.length - 1][1] : latest('turbidity_top', []),
       temp: latest('temp_c', series.temp),
       cond: latest('conductivity', series.cond),
@@ -274,16 +294,6 @@ function init() {
         ? (Number.isFinite(run.latest?.ml_prob?.value) ? run.latest.ml_prob.value : null) : null,
       sparks: { power: series.power, turb: turbSmooth, temp: series.temp, cond: series.cond },
     });
-
-    const phase = phaseOf(run.events);
-    viewRoot.querySelector('#rv-title').textContent = running ? '실시간 그래프' : '지난 실험 그래프';
-    const badge = viewRoot.querySelector('#rv-badge');
-    badge.textContent = !running ? '정지'
-      : phase === 'paused' ? `일시정지 · ${clock(end)}`
-      : phase === 'recheck' ? `멈추고 확인 중 · ${clock(end)}`
-        : phase === 'restir' ? `덜 섞임 → 다시 교반 · ${clock(end)}`
-          : `교반 중 · ${clock(end)}`;
-    badge.dataset.run = running ? (phase === 'recheck' || phase === 'paused' ? 'check' : 'on') : 'off';
 
     lastDraw = {
       end: Math.max(end, 10),
@@ -524,6 +534,13 @@ function showNumber(node, value, digits) {
 
 const pct = (score) => (Number.isFinite(score) ? `${Math.round(score * 100)}%` : '—');
 
+function paintPower(k, v) {
+  if (!k) return;
+  k.powerLabel.textContent = v && !v.running && v.powerIsAvg ? '평균 전력' : '실시간 전력';
+  showNumber(k.power, v?.power, 2);
+  k.wh.textContent = fmt(v?.wh, 3);
+}
+
 function paintKpis(k, v) {
   if (!k) return;
   const mi = v?.mi?.value;
@@ -544,9 +561,6 @@ function paintKpis(k, v) {
   k.aiLi.hidden = ai === null;
   k.pAi.textContent = pct(ai);
 
-  k.powerLabel.textContent = v && !v.running && v.powerIsAvg ? '평균 전력' : '실시간 전력';
-  showNumber(k.power, v?.power, 2);
-  k.wh.textContent = fmt(v?.wh, 3);
   showNumber(k.turb, v?.turb, 2);
   const t = v?.mi?.turb;
   k.turbSub.textContent = t?.saturated ? '포화 — 전력으로 판단'
