@@ -2011,6 +2011,7 @@ class PowerReader(TempReader):
     """아두이노(INA226) USB 줄에서 전력(W)을 읽습니다. 포트·속도는 자동으로 찾습니다."""
 
     BAUDS = (9600, 115200, 57600)
+    SILENT_S = 10.0     # 찾은 뒤 이 시간 동안 전력 값이 한 번도 안 오면 다른 속도로 다시 찾습니다
 
     def __init__(self, port: str = "auto", baud: Any = "auto", log: Callable[[str], None] = print,
                  open_serial: Optional[Callable[[], Any]] = None, supply_v: Optional[float] = None,
@@ -2023,6 +2024,7 @@ class PowerReader(TempReader):
         self.bauds = self.BAUDS if str(baud).lower() == "auto" else (int(baud),)
         self._volt = None  # type: Optional[float]
         self._curr = None  # type: Optional[float]
+        self._silent = set()  # type: set   # 인사 줄만 오고 전력 줄은 안 오던 (포트, 속도)
 
     def _parse(self, line: str) -> Optional[float]:
         if self.supply_v is not None:
@@ -2049,11 +2051,13 @@ class PowerReader(TempReader):
             return self._volt * self._curr
         return None
 
-    def feed(self, line: str) -> None:
+    def feed(self, line: str) -> bool:
         value = self._parse(line)
         if value is not None and -1.0 <= value <= 5000.0:
             with self._lock:
                 self._latest = (round(value, 4), time.monotonic(), line.strip())
+            return True
+        return False
 
     def _serial(self) -> Any:
         if self._open is not None:
@@ -2063,6 +2067,8 @@ class PowerReader(TempReader):
         denied = []
         for port in ports:
             for baud in self.bauds:
+                if (port, baud) in self._silent:
+                    continue
                 self.baud = baud
                 try:
                     handle = self._open_port(port)
@@ -2072,27 +2078,31 @@ class PowerReader(TempReader):
                 except Exception:
                     break
                 deadline = time.monotonic() + 4.0      # 포트를 열면 아두이노가 재부팅됩니다
+                banner = None
                 while time.monotonic() < deadline:
                     try:
                         raw = handle.readline()
                     except Exception:
                         break
                     text = raw.decode("ascii", "replace") if raw else ""
-                    if text and ("INA226" in text or "SHUNT CHECK" in text.upper()) and \
-                            parse_power_line(text) is None:
-                        self.found_port = port
-                        self._log("아두이노 발견({} {}bps): '{}' — 전력 줄을 기다립니다.".format(
-                            port, baud, text.strip()))
-                        return handle
                     if text and self._parse(text) is not None:
                         self.found_port = port
                         self._log("전력 센서(아두이노) 발견: {} {}bps".format(port, baud))
-                        self.feed(raw.decode("ascii", "replace"))
+                        self.feed(text)
                         return handle
+                    if banner is None and text and ("INA226" in text or "SHUNT CHECK" in text.upper()):
+                        # 인사 줄만으로는 속도가 맞는지 모릅니다. 전력 줄을 조금 더 기다려 봅니다.
+                        banner = text.strip()
+                        deadline = max(deadline, time.monotonic() + 3.0)
+                if banner is not None:
+                    self.found_port = port
+                    self._log("아두이노 발견({} {}bps): '{}' — 전력 줄을 기다립니다.".format(port, baud, banner))
+                    return handle
                 try:
                     handle.close()
                 except Exception:
                     pass
+        self._silent.clear()   # 다음 번에는 처음부터 다시 봅니다
         if denied:
             raise PermissionError("USB 포트 권한 없음({}). 한 번만: sudo usermod -aG dialout $USER 후 재부팅".format(
                 ", ".join(denied)))
@@ -2104,10 +2114,26 @@ class PowerReader(TempReader):
             try:
                 handle = self._serial()
                 last_error = None
+                last_ok = time.monotonic()
+                sample = None
                 while not self._stop.is_set():
                     raw = handle.readline()
                     if raw:
-                        self.feed(raw.decode("ascii", "replace"))
+                        text = raw.decode("ascii", "replace")
+                        if self.feed(text):
+                            last_ok = time.monotonic()
+                            continue
+                        sample = sample or text.strip() or None
+                    if self._open is None and time.monotonic() - last_ok > self.SILENT_S:
+                        # 포트는 잡았는데 전력 값이 안 옴: 속도가 틀렸거나 줄 모양이 다름 → 다시 찾기
+                        self._silent.add((self.found_port, self.baud))
+                        self._log("전력 줄이 {:.0f}초 동안 안 들어옴({} {}bps, 받은 줄 예: {!r}) — 다른 속도로 다시 찾습니다."
+                                  .format(self.SILENT_S, self.found_port, self.baud, (sample or "")[:60]))
+                        try:
+                            handle.close()
+                        except Exception:
+                            pass
+                        break
             except Exception as error:
                 text = "{}: {}".format(type(error).__name__, error)
                 if text != last_error:
