@@ -1067,9 +1067,12 @@ class AutoControl:
         if a is not None and b is not None and a >= shape_ai.MIN_LEVEL:
             sh["drift"] = round(abs(b - a) / a, 4)
             sh["drift_v"] = round(abs(b - a), 4)
-        # 허용 %(합격 기준)보다 더 변하면 다시 교반. 단 0.03 V 미만은 센서 잡음으로 봄(낮은 V 에서 % 부풀림 방지)
-        big = sh["drift"] is not None and sh["drift"] > sh["limits"]["drift"] \
-            and (sh.get("drift_v") or 0.0) >= shape_ai.ABS_V
+        # restirs는 이미 재시작한 횟수. 세 번째부터 재시작 문턱만 한 번 높인다.
+        factor = 1.5 if self.restirs >= 2 else 1.0
+        restart_ratio = sh["limits"]["drift"] * factor
+        restart_v = shape_ai.ABS_V * factor
+        big = sh["drift"] is not None and sh["drift"] > restart_ratio \
+            and (sh.get("drift_v") or 0.0) >= restart_v
         age = now - self.stopped_at
         if age >= shape_ai.EARLY_CHECK and sh["early_pass"] is None:
             change = shape_ai.early_change(pts, self.stopped_at, a)
@@ -1084,8 +1087,8 @@ class AutoControl:
             sh["over_since"] = now
         over = big and sh.get("over_since") is not None and now - sh["over_since"] >= shape_ai.RESTIR_SUSTAIN
         sh["message"] = "멈춘 뒤 지켜보는 중 {:.0f}/{:.0f}초{}".format(
-            age, shape_ai.CHECK, "" if sh["drift"] is None else " · 변화 {:.1f}% (허용 {:.1f}%)".format(
-                sh["drift"] * 100, sh["limits"]["drift"] * 100))
+            age, shape_ai.CHECK, "" if sh["drift"] is None else " · 변화 {:.1f}% (재교반 {:.1f}% 초과, {:.3f} V 이상)".format(
+                sh["drift"] * 100, restart_ratio * 100, restart_v))
         cap = int(self.s.get("shape_max_restarts", shape_ai.MAX_RESTARTS))
         if big and age >= shape_ai.CHECK:
             over = True                       # 30초 확인 끝에 허용 % 초과 → 불합격 대신 다시 교반

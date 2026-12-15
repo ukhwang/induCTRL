@@ -211,6 +211,21 @@ class Control(unittest.TestCase):
         self.assertEqual(self.ctrl.summary()["quality"], "fail")
         self.assertGreater(self.ctrl.summary()["restir_extra_s"], 0)
 
+    def test_third_restart_requires_larger_relative_and_absolute_change(self):
+        for level, change in ((1.0, 0.06), (0.4, 0.04)):
+            with self.subTest(level=level):
+                self.setUp()
+                self.start()
+
+                def trace(sec):
+                    off = self.ctrl.stop_sent and self.ctrl.phase != "restir"
+                    return level + change if off else level
+
+                done = self.run_trace(trace, 300)
+                self.assertEqual(done["reason"], "shape_mixed")
+                self.assertEqual(self.ctrl.restirs, 2)
+                self.assertEqual(self.ctrl.summary()["quality"], "fail")
+
     def test_change_over_limit_restirs_briefly_instead_of_fail(self):
         self.start()
         # 멈춘 뒤 6% 변함(허용 5% 초과) → 불합격으로 끝내지 않고 짧게 다시 교반 → 안정되면 바로 멈춤 → 합격
