@@ -66,9 +66,8 @@ def power_var(power, now):
 
 
 def to_x(f, pvar):
-    """신경망 입력 4개: log(탁도 10초 변화 %), log(흔들림 %), 전력 출렁임, 전력 있음(0/1)."""
-    return [math.log(f["slope"] + 1e-4), math.log(f["spread"] + 1e-4),
-            0.0 if pvar is None else min(float(pvar), 2.0), 0.0 if pvar is None else 1.0]
+    """기존 4입력 모델과 호환되도록 전력 두 자리는 항상 0으로 둔다."""
+    return [math.log(f["slope"] + 1e-4), math.log(f["spread"] + 1e-4), 0.0, 0.0]
 
 
 def sample_x(pts, power, t):
@@ -118,9 +117,6 @@ def collect(db_path):
             if not pts:
                 continue
             end = float(ev[-1][1] or pts[-1][0])
-            power = [(float(t), float(v)) for t, v in db.execute(
-                "SELECT elapsed_s, value FROM readings WHERE batch_id=? AND channel='power_w' "
-                "AND status='OK' AND value IS NOT NULL ORDER BY elapsed_s, id", (bid,))]
             # 지도학습 샘플: 교반 구간마다 끝(작업자가 멈춘 순간) = 섞임(1), 앞쪽 60% = 아직(0)
             seg_start = 0.0
             marks = [(k, float(t)) for k, t, _ in ev[:-1] if t is not None]
@@ -134,12 +130,12 @@ def collect(db_path):
                 ends.append((seg_start, end))
             for a0, b0 in ends:
                 for t_pos in (b0, b0 - 2.0):
-                    x = sample_x(pts, power, t_pos)
+                    x = sample_x(pts, None, t_pos)
                     if x is not None:
                         out["samples"].append((bid, x, 1))
                 t = a0 + 12.0
                 while t <= a0 + 0.6 * (b0 - a0) and t <= b0 - 12.0:
-                    x = sample_x(pts, power, t)
+                    x = sample_x(pts, None, t)
                     if x is not None:
                         out["samples"].append((bid, x, 0))
                     t += 4.0
@@ -294,6 +290,12 @@ def load(model_path):
         with path_for(model_path).open(encoding="utf-8") as fh:
             model = json.load(fh)
         if model.get("version") == VERSION and isinstance(model.get("limits"), dict):
+            # PR 10 이전에도 버전명이 같았다. 전력과 수신 여부는 음수가
+            # 아니므로 두 입력 평균이 0인 모델만 탁도 전용으로 볼 수 있다.
+            clf = model.get("clf")
+            if clf is not None and clf.get("mean", [])[2:] != [0.0, 0.0]:
+                model["clf"] = None
+                model["clf_info"] = None
             return model
     except (OSError, ValueError, TypeError, AttributeError):
         pass
